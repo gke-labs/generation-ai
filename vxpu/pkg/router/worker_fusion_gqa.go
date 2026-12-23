@@ -29,16 +29,6 @@ const (
 	gqaAttentionMaxHeadDim = 256
 )
 
-func init() {
-	registerRewriteRule(ssaRewriteRule{
-		name:      gqaAttentionRuleName,
-		catalogOp: gqaAttentionCatalogOp,
-		opNames:   []string{"aten.scaled_dot_product_attention.default"},
-		pureOps:   []string{gqaAttentionWorkerOp},
-		match:     matchGQAAttentionDecode,
-	})
-}
-
 var (
 	sdpaArgNames   = []string{"query", "key", "value", "attn_mask", "dropout_p", "is_causal", "scale", "enable_gqa"}
 	arangeArgNames = map[string][]string{
@@ -53,258 +43,253 @@ var (
 	}
 )
 
-type sdpaCall struct {
-	// qSlot, kSlot, vSlot, and maskSlot are the four tensor arguments to SDPA.
-	qSlot, kSlot, vSlot, maskSlot uint32
-	// scale is the explicit positive attention scale, or 0 when omitted or None.
-	scale float64
-	// enableGQA reports whether SDPA enabled native grouped-query attention.
-	enableGQA bool
+// +ssa:rule=gqa_attention,catalog=vxpu::gqa_attention,pure=vxpu.gqa_attention.default,anchor=SDPA
+type gqaAttentionMatch struct {
+	// SDPA is the root scaled dot-product attention node.
+	SDPA *ssaNode `ssa:"root,op=aten.scaled_dot_product_attention.default"`
+	// Query is the 4D query tensor [B, Hq, M, D].
+	Query uint32 `ssa:"arg=SDPA.0:query,dtype=$T:fp"`
+	// Key is the 4D key cache tensor [B, Hk, S_max, D].
+	Key uint32 `ssa:"arg=SDPA.1:key,dtype=$T"`
+	// Value is the 4D value cache tensor matching Key's shape and dtype.
+	Value uint32 `ssa:"arg=SDPA.2:value,dtype=$T,shape=$Key"`
+	// Mask is the bool causal decode mask tensor.
+	Mask uint32 `ssa:"arg=SDPA.3:attn_mask,dtype=bool"`
+	// Out is the SDPA output slot matching Query's shape and dtype.
+	Out uint32 `ssa:"out=SDPA.0,dtype=$T,shape=$Query"`
+	// KRepeat optionally unwraps a repeat_kv expansion on Key.
+	KRepeat *repeatKVMatch `ssa:"sub=Key,optional"`
+	// VRepeat optionally unwraps a repeat_kv expansion on Value.
+	VRepeat *repeatKVMatch `ssa:"sub=Value,optional"`
+	// MaskLE matches an arange <= cache_position causal mask subgraph.
+	MaskLE *causalMaskLEMatch `ssa:"sub=Mask,optional"`
+	// MaskGE matches a cache_position >= arange causal mask subgraph.
+	MaskGE *causalMaskGEMatch `ssa:"sub=Mask,optional"`
 }
 
-func bindOpArgs(op *pb.FunctionOp, names ...string) ([]*pb.OpArg, bool) {
-	if op.GetUnpackOutputs() != 0 || len(op.GetArgs()) > len(names) {
-		return nil, false
-	}
-	bound := make([]*pb.OpArg, len(names))
-	for i, arg := range op.GetArgs() {
-		if arg == nil || arg.GetKind() == nil {
-			return nil, false
-		}
-		bound[i] = arg
-	}
-	for _, kw := range op.GetKwargs() {
-		idx, v := slices.Index(names, kw.GetName()), kw.GetValue()
-		if idx < 0 || bound[idx] != nil || v == nil || v.GetKind() == nil {
-			return nil, false
-		}
-		bound[idx] = v
-	}
-	return bound, true
+// +ssa:pattern,check
+type repeatKVMatch struct {
+	// Input is the repeated 4D KV slot fed into SDPA.
+	Input uint32 `ssa:"in"`
+	// Flat collapses the 5D expanded KV tensor back to 4D.
+	Flat *ssaNode `ssa:"from=Input,peel=identity,op=aten.reshape.default|aten.view.default"`
+	// Expand broadcasts the singleton KV group dimension.
+	Expand *ssaNode `ssa:"from=Flat.0:self,peel=copies,op=aten.expand.default"`
+	// ExpandOut is the 5D expanded KV slot.
+	ExpandOut uint32 `ssa:"out=Expand.0,dtype=$Input"`
+	// ExpandIn is the 5D singleton-group KV slot before expansion.
+	ExpandIn uint32 `ssa:"arg=Expand.0:self,dtype=$Input"`
+	// Unsqueeze inserts the singleton group axis into the 4D KV cache.
+	Unsqueeze *ssaNode `ssa:"from=ExpandIn,peel=identity,op=aten.unsqueeze.default|aten.view.default|aten.reshape.default"`
+	// Base is the underlying 4D KV cache slot after peeling identity aliases and slices.
+	Base uint32 `ssa:"arg=Unsqueeze.0:self,peel=identity,dtype=$Input"`
 }
 
-func isKind[T any](a *pb.OpArg) bool { _, ok := a.GetKind().(T); return ok }
-func isPosDtype(dt string) bool      { return dt == "int32" || dt == "int64" }
-func allOnes(s []int64) bool         { return !slices.ContainsFunc(s, func(d int64) bool { return d != 1 }) }
-func intArgEq(a *pb.OpArg, w int64) bool {
-	v, ok := a.GetKind().(*pb.OpArg_IntVal)
-	return ok && v.IntVal == w
+// +ssa:pattern,crossbarrier
+type causalMaskLEMatch struct {
+	// Mask is the bool attention mask slot feeding SDPA.
+	Mask uint32 `ssa:"in,dtype=bool"`
+	// Cmp compares key positions <= query positions.
+	Cmp *ssaNode `ssa:"from=Mask,peel=shapes,op=aten.le.Tensor"`
+	// MaskPeel holds the pure shape, copy, and cast ops between Mask and Cmp.
+	MaskPeel []*ssaNode `ssa:"peel=Cmp"`
+	// Arange generates the contiguous [0, S_max) key positions.
+	Arange *ssaNode `ssa:"from=Cmp.0:self,peel=shapes,op=aten.arange.default|aten.arange.start|aten.arange.start_step"`
+	// KVPeel holds the pure shape, copy, and cast ops between Cmp and Arange.
+	KVPeel []*ssaNode `ssa:"peel=Arange"`
+	// CachePos is the cache_position slot after peeling pure shape, copy, and cast ops.
+	CachePos uint32 `ssa:"arg=Cmp.1:other,peel=shapes"`
+	// QPPeel holds the pure shape, copy, and cast ops between Cmp and CachePos.
+	QPPeel []*ssaNode `ssa:"peel=CachePos"`
 }
-func isZeroArg(a *pb.OpArg) bool {
-	f, ok := a.GetKind().(*pb.OpArg_FloatVal)
-	return (ok && !math.IsNaN(f.FloatVal) && f.FloatVal == 0) || intArgEq(a, 0)
+
+// +ssa:pattern,crossbarrier
+type causalMaskGEMatch struct {
+	// Mask is the bool attention mask slot feeding SDPA.
+	Mask uint32 `ssa:"in,dtype=bool"`
+	// Cmp compares query positions >= key positions.
+	Cmp *ssaNode `ssa:"from=Mask,peel=shapes,op=aten.ge.Tensor"`
+	// MaskPeel holds the pure shape, copy, and cast ops between Mask and Cmp.
+	MaskPeel []*ssaNode `ssa:"peel=Cmp"`
+	// CachePos is the cache_position slot after peeling pure shape, copy, and cast ops.
+	CachePos uint32 `ssa:"arg=Cmp.0:self,peel=shapes"`
+	// QPPeel holds the pure shape, copy, and cast ops between Cmp and CachePos.
+	QPPeel []*ssaNode `ssa:"peel=CachePos"`
+	// Arange generates the contiguous [0, S_max) key positions.
+	Arange *ssaNode `ssa:"from=Cmp.1:other,peel=shapes,op=aten.arange.default|aten.arange.start|aten.arange.start_step"`
+	// KVPeel holds the pure shape, copy, and cast ops between Cmp and Arange.
+	KVPeel []*ssaNode `ssa:"peel=Arange"`
 }
+
+func isPosDtype(dt string) bool { return dt == "int32" || dt == "int64" }
+func allOnes(s []int64) bool    { return !slices.ContainsFunc(s, func(d int64) bool { return d != 1 }) }
 func isWideningPosCast(inDt, outDt string) bool {
 	return isPosDtype(inDt) && (inDt == outDt || (inDt == "int32" && outDt == "int64"))
 }
+func isZeroArg(a *pb.OpArg) bool {
+	f, ok := a.GetKind().(*pb.OpArg_FloatVal)
+	return (ok && !math.IsNaN(f.FloatVal) && f.FloatVal == 0) || argIntEq(a, 0)
+}
 func sdpaIsPure(op *pb.FunctionOp) bool {
-	b, ok := bindOpArgs(op, sdpaArgNames...)
+	b, ok := bindOp(op, "aten.scaled_dot_product_attention.default", 0, sdpaArgNames...)
 	return ok && (b[4] == nil || isZeroArg(b[4]))
 }
 
-func parseSDPA(op *pb.FunctionOp) (sdpaCall, bool) {
-	b, ok := bindOpArgs(op, sdpaArgNames...)
+func parseSDPAScalars(op *pb.FunctionOp) (float64, bool, bool) {
+	b, ok := bindOp(op, "aten.scaled_dot_product_attention.default", 0, sdpaArgNames...)
 	if !ok {
-		return sdpaCall{}, false
+		return 0, false, false
 	}
-	q, okQ := b[0].GetKind().(*pb.OpArg_ValueSlot)
-	k, okK := b[1].GetKind().(*pb.OpArg_ValueSlot)
-	v, okV := b[2].GetKind().(*pb.OpArg_ValueSlot)
-	m, okM := b[3].GetKind().(*pb.OpArg_ValueSlot)
-	c, okC := b[5].GetKind().(*pb.OpArg_BoolVal)
-	gqa, okG := b[7].GetKind().(*pb.OpArg_BoolVal)
-	if !okQ || !okK || !okV || !okM || (b[4] != nil && !isZeroArg(b[4])) || (b[5] != nil && (!okC || c.BoolVal)) || (b[7] != nil && !okG) {
-		return sdpaCall{}, false
+	causal, okC := argBool(b[5])
+	gqa, okG := argBool(b[7])
+	if (b[4] != nil && !isZeroArg(b[4])) || (b[5] != nil && (!okC || causal)) || (b[7] != nil && !okG) {
+		return 0, false, false
 	}
-	call := sdpaCall{qSlot: q.ValueSlot, kSlot: k.ValueSlot, vSlot: v.ValueSlot, maskSlot: m.ValueSlot, enableGQA: b[7] != nil && gqa.BoolVal}
-	if b[6] != nil && !isKind[*pb.OpArg_NoneVal](b[6]) {
+	var scale float64
+	if !isNoneArg(b[6]) {
 		if f, ok := b[6].GetKind().(*pb.OpArg_FloatVal); ok && !math.IsNaN(f.FloatVal) && !math.IsInf(f.FloatVal, 0) && f.FloatVal > 0 {
-			call.scale = f.FloatVal
-		} else if i, ok := b[6].GetKind().(*pb.OpArg_IntVal); ok && i.IntVal > 0 && i.IntVal <= 1<<53 {
-			call.scale = float64(i.IntVal)
+			scale = f.FloatVal
+		} else if i, ok := argInt(b[6]); ok && i > 0 && i <= 1<<53 {
+			scale = float64(i)
 		} else {
-			return sdpaCall{}, false
+			return 0, false, false
 		}
 	}
-	return call, true
+	return scale, b[7] != nil && gqa, true
 }
 
-// matchGQAAttentionDecode rewrites static-KV-cache decode SDPA into
-// vxpu.gqa_attention.default when the mask is a pure contiguous
-// arange(S_max) <= cache_position predicate and the tensors satisfy the
-// vxpu::gqa_attention kernel contract (B*M <= 8, head_dim <= 256, Hq % Hkv == 0,
-// matching floating dtypes, dropout_p == 0, is_causal == false).
-func matchGQAAttentionDecode(g *ssaGraph, sdpa *ssaNode) *ssaRewrite {
-	call, ok := parseSDPA(sdpa.op)
-	if !ok {
-		return nil
+func (r *repeatKVMatch) check(g *ssaGraph, _ *ssaNode) ([]*ssaNode, bool) {
+	_, okF := g.matchTransparentStep(r.Flat.op, r.Flat.outputs[0], peelShapeOps)
+	_, okE := g.matchTransparentStep(r.Expand.op, r.ExpandOut, peelShapeOps)
+	_, okU := g.matchTransparentStep(r.Unsqueeze.op, r.Unsqueeze.outputs[0], peelShapeOps)
+	inShape, es := g.meta(r.Input).GetShape(), g.meta(r.ExpandOut).GetShape()
+	if !okF || !okE || !okU || len(inShape) != 4 || len(es) != 5 {
+		return nil, false
 	}
-	qs, dt, ks, out := g.meta(call.qSlot).GetShape(), g.meta(call.qSlot).GetDtype(), g.meta(call.kSlot).GetShape(), sdpa.outputs[0]
-	if !fusedAddRMSNormDtypes[dt] || len(qs) != 4 || len(ks) != 4 || !metaMatches(g.meta(out), qs, dt) ||
-		!metaMatches(g.meta(call.kSlot), ks, dt) || !metaMatches(g.meta(call.vSlot), ks, dt) {
-		return nil
+	bsz, hk, sMax, headDim := inShape[0], inShape[1], inShape[2], inShape[3]
+	return nil, bsz > 0 && sMax > 0 && headDim > 0 && es[0] == bsz && es[1] > 0 && es[2] > 1 &&
+		es[1]*es[2] == hk && es[3] == sMax && es[4] == headDim &&
+		slices.Equal(g.meta(r.ExpandIn).GetShape(), []int64{bsz, es[1], 1, sMax, headDim}) &&
+		slices.Equal(g.meta(r.Base).GetShape(), []int64{bsz, es[1], sMax, headDim})
+}
+
+// rewrite lowers static-KV-cache decode SDPA into vxpu.gqa_attention.default
+// when the mask is a pure contiguous arange(S_max) <= cache_position predicate
+// and the tensors satisfy the vxpu::gqa_attention kernel contract.
+func (m *gqaAttentionMatch) rewrite(g *ssaGraph, rw *ssaRewrite) bool {
+	scale, enableGQA, ok := parseSDPAScalars(m.SDPA.op)
+	qs, ks := g.meta(m.Query).GetShape(), g.meta(m.Key).GetShape()
+	if !ok || len(qs) != 4 || len(ks) != 4 {
+		return false
 	}
-	bsz, hq, m, headDim, hk, sMax := qs[0], qs[1], qs[2], qs[3], ks[1], ks[2]
-	if bsz <= 0 || hq <= 0 || m <= 0 || headDim <= 0 || hk <= 0 || sMax <= 0 || ks[0] != bsz || ks[3] != headDim ||
-		(hk != hq && (!call.enableGQA || hq%hk != 0)) || m > gqaAttentionMaxRows || bsz > gqaAttentionMaxRows/m || headDim > gqaAttentionMaxHeadDim {
-		return nil
+	bsz, hq, qLen, headDim, hk, sMax := qs[0], qs[1], qs[2], qs[3], ks[1], ks[2]
+	if bsz <= 0 || hq <= 0 || qLen <= 0 || headDim <= 0 || hk <= 0 || sMax <= 0 || ks[0] != bsz || ks[3] != headDim ||
+		(hk != hq && (!enableGQA || hq%hk != 0)) || qLen > gqaAttentionMaxRows || bsz > gqaAttentionMaxRows/qLen || headDim > gqaAttentionMaxHeadDim {
+		return false
 	}
-	kCache, vCache, matched := call.kSlot, call.vSlot, []*ssaNode{sdpa}
-	if ku, kn, okK := unwrapRepeatKV(g, call.kSlot, sdpa, bsz, hk, sMax, headDim, dt); okK {
-		if vu, vn, okV := unwrapRepeatKV(g, call.vSlot, sdpa, bsz, hk, sMax, headDim, dt); okV &&
-			slices.Equal(g.meta(ku).GetShape(), g.meta(vu).GetShape()) && hq%g.meta(ku).GetShape()[1] == 0 {
-			kCache, vCache, matched = ku, vu, append(append(matched, kn...), vn...)
-		}
+	kCache, vCache := m.Key, m.Value
+	if m.KRepeat != nil && m.VRepeat != nil &&
+		slices.Equal(g.meta(m.KRepeat.Base).GetShape(), g.meta(m.VRepeat.Base).GetShape()) &&
+		hq%g.meta(m.KRepeat.Base).GetShape()[1] == 0 {
+		kCache, vCache = m.KRepeat.Base, m.VRepeat.Base
 	}
-	cpSlot, maskNodes, ok := matchCausalDecodeMask(g, call.maskSlot, bsz, hq, m, sMax)
-	if !ok || !g.definedBefore(cpSlot, sdpa) || !maskSafeAt(g, cpSlot, maskNodes, sdpa) {
-		return nil
+	cpSlot, maskNodes, ok := m.validateCausalMask(g, bsz, hq, qLen, sMax)
+	if !ok || !g.definedBefore(cpSlot, m.SDPA) || !maskSafeAt(g, cpSlot, maskNodes, m.SDPA) {
+		return false
 	}
-	for _, n := range maskNodes {
-		if n.barrierEpoch == sdpa.barrierEpoch {
-			matched = append(matched, n)
-		}
-	}
-	scale := call.scale
 	if scale == 0 {
 		scale = 1.0 / math.Sqrt(float64(headDim))
 	}
-	slot := func(s uint32) *pb.OpArg { return &pb.OpArg{Kind: &pb.OpArg_ValueSlot{ValueSlot: s}} }
-	rw := g.newRewrite(sdpa, matched...)
 	outs := rw.emit(&pb.FunctionOp{
 		Op:           gqaAttentionWorkerOp,
-		Args:         []*pb.OpArg{slot(call.qSlot), slot(kCache), slot(vCache), slot(cpSlot), {Kind: &pb.OpArg_FloatVal{FloatVal: scale}}},
-		ProvenanceId: sdpa.op.GetProvenanceId(),
-	}, g.meta(out))
-	rw.replaceSlot(out, outs[0])
-	return rw
+		Args:         []*pb.OpArg{opSlotArg(m.Query), opSlotArg(kCache), opSlotArg(vCache), opSlotArg(cpSlot), {Kind: &pb.OpArg_FloatVal{FloatVal: scale}}},
+		ProvenanceId: m.SDPA.op.GetProvenanceId(),
+	}, g.meta(m.Out))
+	rw.replaceSlot(m.Out, outs[0])
+	return true
 }
 
-func stepShapeOp(g *ssaGraph, p *ssaNode, cur uint32, allowCopy bool, allowCast func(string, string) bool) (uint32, bool, bool) {
-	if p == nil || !p.pure || p.op.GetUnpackOutputs() != 0 {
-		return 0, false, false
-	}
-	op, outMeta := p.op, g.meta(cur)
-	if allowCast != nil {
-		if s, ok := parsePureCast(op); ok && sameValidShape(g.meta(s), outMeta, false) && allowCast(g.meta(s).GetDtype(), outMeta.GetDtype()) {
-			return s, true, true
-		}
-	}
-	s, ok := firstSlotArg(op)
-	if !ok || g.meta(s).GetDtype() != outMeta.GetDtype() {
-		return 0, false, false
-	}
-	same, inR, outR := sameValidShape(g.meta(s), outMeta, true), len(g.meta(s).GetShape()), len(outMeta.GetShape())
-	switch op.GetOp() {
-	case "aten.alias.default", "aten.detach.default":
-		return s, true, same && len(op.GetArgs()) == 1 && len(op.GetKwargs()) == 0
-	case "aten.contiguous.default", "aten.clone.default":
-		return s, true, allowCopy && same && len(op.GetArgs()) == 1 && !slices.ContainsFunc(op.GetKwargs(), func(kw *pb.NamedOpArg) bool { return kw.GetName() != "memory_format" })
-	case "aten.slice.Tensor":
-		b, ok := bindOpArgs(op, "self", "dim", "start", "end", "step")
-		return s, true, same && ok && (b[2] == nil || isKind[*pb.OpArg_NoneVal](b[2]) || intArgEq(b[2], 0)) && (b[4] == nil || intArgEq(b[4], 1))
-	case "aten.view.default", "aten.reshape.default":
-		return s, same, len(op.GetArgs()) == 2 && len(op.GetKwargs()) == 0
-	case "aten.unsqueeze.default":
-		b, ok := bindOpArgs(op, "self", "dim")
-		return s, false, ok && b[0] != nil && isKind[*pb.OpArg_IntVal](b[1]) && inR+1 == outR
-	case "aten.expand.default":
-		b, ok := bindOpArgs(op, "self", "size", "implicit")
-		return s, false, ok && b[0] != nil && b[1] != nil && inR <= outR && (b[2] == nil || isKind[*pb.OpArg_BoolVal](b[2]))
-	}
-	return 0, false, false
-}
-
-func peelChain(g *ssaGraph, start uint32, anchor *ssaNode, allowCopy bool, stop func(*ssaNode, uint32) bool, allowCast func(string, string) bool, allowShape func(string, []int64, []int64) bool) (uint32, *ssaNode, []*ssaNode) {
-	var nodes []*ssaNode
-	for cur := start; ; {
-		p := g.producer(cur)
-		if p == nil || !p.pure || (anchor != nil && !g.noBarrierBetween(p, anchor)) {
-			return cur, nil, nodes
-		}
-		if stop != nil && stop(p, cur) {
-			return cur, p, nodes
-		}
-		src, id, ok := stepShapeOp(g, p, cur, allowCopy, allowCast)
-		if !ok || (!id && (allowShape == nil || !allowShape(p.op.GetOp(), g.meta(src).GetShape(), g.meta(cur).GetShape()))) {
-			return cur, nil, nodes
-		}
-		nodes, cur = append(nodes, p), src
-	}
-}
-
-func unwrapRepeatKV(g *ssaGraph, slot uint32, anchor *ssaNode, bsz, hk, sMax, headDim int64, dtype string) (uint32, []*ssaNode, bool) {
-	var nodes []*ssaNode
-	step := func(s uint32, cp bool, ops ...string) (uint32, uint32, bool) {
-		cur, _, ns := peelChain(g, s, anchor, cp, nil, nil, nil)
-		p := g.producer(cur)
-		src, _, ok := stepShapeOp(g, p, cur, false, nil)
-		if !g.noBarrierBetween(p, anchor) || !ok || !slices.Contains(ops, p.op.GetOp()) {
-			return 0, 0, false
-		}
-		nodes = append(append(nodes, ns...), p)
-		return cur, src, true
-	}
-	_, flatSrc, ok := step(slot, false, "aten.reshape.default", "aten.view.default")
-	if !ok {
+func (m *gqaAttentionMatch) validateCausalMask(g *ssaGraph, bsz, hq, qLen, sMax int64) (uint32, []*ssaNode, bool) {
+	var cmp, arange *ssaNode
+	var maskPeel, kvPeel, qpPeel []*ssaNode
+	var cpSlot uint32
+	switch {
+	case m.MaskLE != nil:
+		cmp, arange, maskPeel, kvPeel, qpPeel, cpSlot = m.MaskLE.Cmp, m.MaskLE.Arange, m.MaskLE.MaskPeel, m.MaskLE.KVPeel, m.MaskLE.QPPeel, m.MaskLE.CachePos
+	case m.MaskGE != nil:
+		cmp, arange, maskPeel, kvPeel, qpPeel, cpSlot = m.MaskGE.Cmp, m.MaskGE.Arange, m.MaskGE.MaskPeel, m.MaskGE.KVPeel, m.MaskGE.QPPeel, m.MaskGE.CachePos
+	default:
 		return 0, nil, false
 	}
-	expOut, expSrc, ok := step(flatSrc, true, "aten.expand.default")
-	es := g.meta(expOut).GetShape()
-	if !ok || len(es) != 5 || g.meta(expOut).GetDtype() != dtype || es[0] != bsz || es[1] <= 0 || es[2] <= 1 ||
-		es[1]*es[2] != hk || es[3] != sMax || es[4] != headDim || !metaMatches(g.meta(expSrc), []int64{bsz, es[1], 1, sMax, headDim}, dtype) {
-		return 0, nil, false
-	}
-	_, src, ok := step(expSrc, false, "aten.unsqueeze.default", "aten.view.default", "aten.reshape.default")
-	if !ok || !metaMatches(g.meta(src), []int64{bsz, es[1], sMax, headDim}, dtype) {
-		return 0, nil, false
-	}
-	base, _, tail := peelChain(g, src, anchor, false, nil, nil, nil)
-	return base, append(nodes, tail...), true
-}
-
-func matchCausalDecodeMask(g *ssaGraph, maskSlot uint32, bsz, hq, m, sMax int64) (uint32, []*ssaNode, bool) {
-	ms := g.meta(maskSlot).GetShape()
-	hasTail := func(s []int64) bool { return len(s) >= 2 && len(s) <= 4 && s[len(s)-2] == m && s[len(s)-1] == sMax }
-	if g.meta(maskSlot).GetDtype() != "bool" || !hasTail(ms) || (len(ms) == 3 && ms[0] != 1 && ms[0] != hq) ||
+	ms, cs := g.meta(m.Mask).GetShape(), g.meta(cmp.outputs[0]).GetShape()
+	hasTail := func(s []int64) bool { return len(s) >= 2 && len(s) <= 4 && s[len(s)-2] == qLen && s[len(s)-1] == sMax }
+	lhs, rhs, okBin := matchBinaryOp(cmp.op, cmp.op.GetOp())
+	if !okBin || !hasTail(ms) || !hasTail(cs) || !allOnes(cs[:len(cs)-2]) ||
+		(len(ms) == 3 && ms[0] != 1 && ms[0] != hq) ||
 		(len(ms) == 4 && ((ms[0] != 1 && ms[0] != bsz) || (ms[1] != 1 && ms[1] != hq))) {
 		return 0, nil, false
 	}
-	cur, cmp, nodes := peelChain(g, maskSlot, nil, true,
-		func(p *ssaNode, _ uint32) bool {
-			return p.op.GetOp() == "aten.le.Tensor" || p.op.GetOp() == "aten.ge.Tensor"
-		},
-		func(inDt, outDt string) bool { return inDt == "bool" && outDt == "bool" },
-		func(opName string, in, out []int64) bool {
-			return hasTail(in) && (opName == "aten.unsqueeze.default" || opName == "aten.expand.default" || (allOnes(out[:len(out)-2]) && allOnes(in[:len(in)-2])))
-		},
-	)
-	if cs := g.meta(cur).GetShape(); cmp == nil || cmp.op.GetUnpackOutputs() != 0 || len(cmp.op.GetArgs()) != 2 || len(cmp.op.GetKwargs()) != 0 || !hasTail(cs) || !allOnes(cs[:len(cs)-2]) {
-		return 0, nil, false
-	}
-	lhs, okL := cmp.op.GetArgs()[0].GetKind().(*pb.OpArg_ValueSlot)
-	rhs, okR := cmp.op.GetArgs()[1].GetKind().(*pb.OpArg_ValueSlot)
-	if !okL || !okR {
-		return 0, nil, false
-	}
-	kvSlot, qpSlot := lhs.ValueSlot, rhs.ValueSlot
+	kvSlot, qpSlot := lhs, rhs
 	if cmp.op.GetOp() == "aten.ge.Tensor" {
-		kvSlot, qpSlot = qpSlot, kvSlot
+		kvSlot, qpSlot = rhs, lhs
 	}
 	isKV := func(s []int64) bool {
 		return len(s) >= 1 && len(s) <= 4 && s[len(s)-1] == sMax && allOnes(s[:len(s)-1])
 	}
-	if ks := g.meta(kvSlot).GetShape(); !isPosDtype(g.meta(kvSlot).GetDtype()) || len(ks) < 1 || len(ks) > 4 || ks[len(ks)-1] != sMax {
+	isQueryAxis := func(s []int64, allowExp bool) bool {
+		return (len(s) == 1 && s[0] == qLen && qLen == 1) ||
+			(len(s) >= 2 && len(s) <= 4 && s[len(s)-2] == qLen && s[len(s)-1] > 0 && (allowExp || s[len(s)-1] == 1) && allOnes(s[:len(s)-2]))
+	}
+	isSingleM := func(s []int64) bool {
+		i := slices.Index(s, qLen)
+		return len(s) >= 1 && len(s) <= 4 && i >= 0 && allOnes(s[:i]) && allOnes(s[i+1:])
+	}
+	if ks := g.meta(kvSlot).GetShape(); !isPosDtype(g.meta(kvSlot).GetDtype()) || len(ks) < 1 || len(ks) > 4 || ks[len(ks)-1] != sMax ||
+		!isPosDtype(g.meta(qpSlot).GetDtype()) || !isQueryAxis(g.meta(qpSlot).GetShape(), true) ||
+		!matchZeroStepArange(arange.op, g.meta(arange.outputs[0]), sMax) {
 		return 0, nil, false
 	}
-	_, arange, kvNodes := peelChain(g, kvSlot, nil, true,
-		func(p *ssaNode, cur uint32) bool { return matchZeroStepArange(p.op, g.meta(cur), sMax) },
-		isWideningPosCast, func(opName string, in, out []int64) bool {
-			return isKV(in) && (opName == "aten.expand.default" || isKV(out))
-		},
-	)
-	cpSlot, qpNodes, okQ := matchCachePosOperand(g, qpSlot, m)
-	return cpSlot, append(append(append(append(nodes, cmp), kvNodes...), arange), qpNodes...), arange != nil && okQ
+	maskCast := func(inDt, outDt string) bool { return inDt == "bool" && outDt == "bool" }
+	maskShape := func(opName string, in, out []int64) bool {
+		return hasTail(in) && (opName == "aten.unsqueeze.default" || opName == "aten.expand.default" || (allOnes(out[:len(out)-2]) && allOnes(in[:len(in)-2])))
+	}
+	kvShape := func(opName string, in, out []int64) bool {
+		return isKV(in) && (opName == "aten.expand.default" || isKV(out))
+	}
+	qpShape := func(opName string, in, out []int64) bool {
+		return (opName == "aten.expand.default" && isQueryAxis(in, false)) || (opName != "aten.expand.default" && isSingleM(out) && isSingleM(in))
+	}
+	if slices.ContainsFunc(maskPeel, func(p *ssaNode) bool { return !validPeelNode(g, p, maskCast, maskShape) }) ||
+		slices.ContainsFunc(kvPeel, func(p *ssaNode) bool { return !validPeelNode(g, p, isWideningPosCast, kvShape) }) {
+		return 0, nil, false
+	}
+	validQP := qpPeel
+	for i, p := range qpPeel {
+		if !validPeelNode(g, p, isWideningPosCast, qpShape) {
+			cpSlot, validQP = p.outputs[0], qpPeel[:i]
+			break
+		}
+	}
+	if !isPosDtype(g.meta(cpSlot).GetDtype()) || !slices.Equal(g.meta(cpSlot).GetShape(), []int64{qLen}) {
+		return 0, nil, false
+	}
+	return cpSlot, slices.Concat(maskPeel, []*ssaNode{cmp}, kvPeel, []*ssaNode{arange}, validQP), true
+}
+
+func validPeelNode(g *ssaGraph, p *ssaNode, allowCast func(string, string) bool, allowShape func(string, []int64, []int64) bool) bool {
+	outMeta := g.meta(p.outputs[0])
+	if src, ok := parsePureCast(p.op); ok {
+		return allowCast(g.meta(src).GetDtype(), outMeta.GetDtype())
+	}
+	src, ok := firstSlotArg(p.op)
+	if !ok {
+		return false
+	}
+	inS, outS := g.meta(src).GetShape(), outMeta.GetShape()
+	if p.op.GetOp() != "aten.expand.default" && slices.Equal(inS, outS) {
+		return true
+	}
+	return allowShape(p.op.GetOp(), inS, outS)
 }
 
 func matchZeroStepArange(op *pb.FunctionOp, meta *pb.SlotMeta, sMax int64) bool {
@@ -314,31 +299,12 @@ func matchZeroStepArange(op *pb.FunctionOp, meta *pb.SlotMeta, sMax int64) bool 
 	}
 	b, ok := bindOpArgs(op, names...)
 	n, endIdx := len(names), min(1, len(names)-5)
-	if !ok || !intArgEq(b[endIdx], sMax) || (n >= 6 && !intArgEq(b[0], 0)) || (n == 7 && b[2] != nil && !intArgEq(b[2], 1)) {
+	if !ok || !argIntEq(b[endIdx], sMax) || (n >= 6 && !argIntEq(b[0], 0)) || (n == 7 && b[2] != nil && !argIntEq(b[2], 1)) {
 		return false
 	}
 	lay, okL := b[n-3].GetKind().(*pb.OpArg_LayoutVal)
-	pin, okP := b[n-1].GetKind().(*pb.OpArg_BoolVal)
-	return (b[n-3] == nil || isKind[*pb.OpArg_NoneVal](b[n-3]) || (okL && lay.LayoutVal == "strided")) &&
-		(b[n-1] == nil || isKind[*pb.OpArg_NoneVal](b[n-1]) || (okP && !pin.BoolVal))
-}
-
-func matchCachePosOperand(g *ssaGraph, slot uint32, m int64) (uint32, []*ssaNode, bool) {
-	isQueryAxis := func(s []int64, allowExp bool) bool {
-		return (len(s) == 1 && s[0] == m && m == 1) ||
-			(len(s) >= 2 && len(s) <= 4 && s[len(s)-2] == m && s[len(s)-1] > 0 && (allowExp || s[len(s)-1] == 1) && allOnes(s[:len(s)-2]))
-	}
-	isSingleM := func(s []int64) bool {
-		i := slices.Index(s, m)
-		return len(s) >= 1 && len(s) <= 4 && i >= 0 && allOnes(s[:i]) && allOnes(s[i+1:])
-	}
-	if !isQueryAxis(g.meta(slot).GetShape(), true) || !isPosDtype(g.meta(slot).GetDtype()) {
-		return 0, nil, false
-	}
-	cur, _, nodes := peelChain(g, slot, nil, true, nil, isWideningPosCast, func(opName string, in, out []int64) bool {
-		return (opName == "aten.expand.default" && isQueryAxis(in, false)) || (opName != "aten.expand.default" && isSingleM(out) && isSingleM(in))
-	})
-	return cur, nodes, isPosDtype(g.meta(cur).GetDtype()) && slices.Equal(g.meta(cur).GetShape(), []int64{m})
+	pin, okP := argBool(b[n-1])
+	return (isNoneArg(b[n-3]) || (okL && lay.LayoutVal == "strided")) && (isNoneArg(b[n-1]) || (okP && !pin))
 }
 
 func aliasRoot(g *ssaGraph, slot uint32, visit func(...uint32)) uint32 {

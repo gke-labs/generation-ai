@@ -21,6 +21,7 @@ import "slices"
 func init() {
 	registerRewriteRule(ssaRewriteRule{name: "fused_add_rmsnorm", catalogOp: "vxpu::fused_add_rmsnorm", opNames: []string{"aten.rms_norm.default"}, pureOps: []string{"vxpu.fused_add_rmsnorm.default"}, match: matchFusedAddRMSNorm})
 	registerRewriteRule(ssaRewriteRule{name: "moe_topk_softmax", catalogOp: "vxpu::moe_topk_softmax", opNames: []string{"aten.topk.default"}, pureOps: []string{"vxpu.moe_topk_softmax.default"}, matchBounded: matchMoeTopKSoftmax})
+	registerRewriteRule(ssaRewriteRule{name: "gqa_attention", catalogOp: "vxpu::gqa_attention", opNames: []string{"aten.scaled_dot_product_attention.default"}, pureOps: []string{"vxpu.gqa_attention.default"}, match: matchGqaAttention})
 }
 
 var generatedRuleDescriptors = []SSARuleDescriptor{
@@ -31,8 +32,21 @@ var generatedRuleDescriptors = []SSARuleDescriptor{
 	{Name: "moe_topk_softmax", CatalogOp: "vxpu::moe_topk_softmax", PureOp: "vxpu.moe_topk_softmax.default", Anchor: "TopK", Bounded: true, RootOps: []string{"aten.topk.default"}, Nodes: []SSANodeDescriptor{
 		{Field: "TopK", Ops: []string{"aten.topk.default"}, Edge: "root", Peel: "", Optional: false},
 		{Field: "Softmax", Ops: []string{"aten._softmax.default", "aten.softmax.int"}, Edge: "from:TopK.0:self", Peel: "aliases", Optional: false},
-		{Field: "Sum", Ops: []string{"aten.sum.dim_IntList"}, Edge: "use:TopK.0", Peel: "", Optional: true},
-		{Field: "Div", Ops: []string{"aten.div.Tensor", "aten.div.Tensor_mode"}, Edge: "use:TopK.0", Peel: "", Optional: true},
+		{Field: "Renorm.Sum", Ops: []string{"aten.sum.dim_IntList"}, Edge: "use:TopK.0", Peel: "", Optional: true},
+		{Field: "Renorm.Div", Ops: []string{"aten.div.Tensor", "aten.div.Tensor_mode"}, Edge: "use:TopK.0", Peel: "", Optional: true},
+	}},
+	{Name: "gqa_attention", CatalogOp: "vxpu::gqa_attention", PureOp: "vxpu.gqa_attention.default", Anchor: "SDPA", Bounded: false, RootOps: []string{"aten.scaled_dot_product_attention.default"}, Nodes: []SSANodeDescriptor{
+		{Field: "SDPA", Ops: []string{"aten.scaled_dot_product_attention.default"}, Edge: "root", Peel: "", Optional: false},
+		{Field: "KRepeat.Flat", Ops: []string{"aten.reshape.default", "aten.view.default"}, Edge: "from:SDPA.1:key", Peel: "identity", Optional: true},
+		{Field: "KRepeat.Expand", Ops: []string{"aten.expand.default"}, Edge: "from:KRepeat.Flat.0:self", Peel: "copies", Optional: true},
+		{Field: "KRepeat.Unsqueeze", Ops: []string{"aten.unsqueeze.default", "aten.view.default", "aten.reshape.default"}, Edge: "from:KRepeat.Expand.0:self", Peel: "identity", Optional: true},
+		{Field: "VRepeat.Flat", Ops: []string{"aten.reshape.default", "aten.view.default"}, Edge: "from:SDPA.2:value", Peel: "identity", Optional: true},
+		{Field: "VRepeat.Expand", Ops: []string{"aten.expand.default"}, Edge: "from:VRepeat.Flat.0:self", Peel: "copies", Optional: true},
+		{Field: "VRepeat.Unsqueeze", Ops: []string{"aten.unsqueeze.default", "aten.view.default", "aten.reshape.default"}, Edge: "from:VRepeat.Expand.0:self", Peel: "identity", Optional: true},
+		{Field: "MaskLE.Cmp", Ops: []string{"aten.le.Tensor"}, Edge: "from:SDPA.3:attn_mask", Peel: "shapes", Optional: true},
+		{Field: "MaskLE.Arange", Ops: []string{"aten.arange.default", "aten.arange.start", "aten.arange.start_step"}, Edge: "from:MaskLE.Cmp.0:self", Peel: "shapes", Optional: true},
+		{Field: "MaskGE.Cmp", Ops: []string{"aten.ge.Tensor"}, Edge: "from:SDPA.3:attn_mask", Peel: "shapes", Optional: true},
+		{Field: "MaskGE.Arange", Ops: []string{"aten.arange.default", "aten.arange.start", "aten.arange.start_step"}, Edge: "from:MaskGE.Cmp.1:other", Peel: "shapes", Optional: true},
 	}},
 }
 
@@ -111,8 +125,8 @@ func matchMoeTopKSoftmax(g *ssaGraph, root *ssaNode, maxRows int64, hasMaxRows b
 	}
 	m.Probs = slotProbs
 	baseProbs, peelProbs := g.stripTransparent(m.Probs, root, peelAliases)
-	m.Probs = baseProbs
 	matched = append(matched, peelProbs...)
+	m.Probs = baseProbs
 	if g.meta(m.Probs) == nil || !fusedAddRMSNormDtypes[g.meta(m.Probs).GetDtype()] {
 		return nil
 	}
@@ -131,8 +145,8 @@ func matchMoeTopKSoftmax(g *ssaGraph, root *ssaNode, maxRows int64, hasMaxRows b
 	}
 	m.SoftIn = slotSoftIn
 	baseSoftIn, peelSoftIn := g.stripTransparent(m.SoftIn, root, peelAliases)
-	m.SoftIn = baseSoftIn
 	matched = append(matched, peelSoftIn...)
+	m.SoftIn = baseSoftIn
 	if g.meta(m.SoftIn) == nil || !fusedAddRMSNormDtypes[g.meta(m.SoftIn).GetDtype()] || g.meta(m.Probs) == nil || !slices.Equal(g.meta(m.SoftIn).GetShape(), g.meta(m.Probs).GetShape()) {
 		return nil
 	}
@@ -201,4 +215,242 @@ useSum:
 		}
 	}
 	return nil, nil, false
+}
+func matchGqaAttention(g *ssaGraph, root *ssaNode) *ssaRewrite {
+	var m gqaAttentionMatch
+	var matched []*ssaNode
+	if root.op.GetOp() != "aten.scaled_dot_product_attention.default" || root.op.GetUnpackOutputs() != 0 {
+		return nil
+	}
+	m.SDPA = root
+	matched = append(matched, root)
+	slotQuery, okSlotQuery := opSlot(m.SDPA.op, 0, "query")
+	if !okSlotQuery {
+		return nil
+	}
+	m.Query = slotQuery
+	if g.meta(m.Query) == nil || !fusedAddRMSNormDtypes[g.meta(m.Query).GetDtype()] {
+		return nil
+	}
+	slotKey, okSlotKey := opSlot(m.SDPA.op, 1, "key")
+	if !okSlotKey {
+		return nil
+	}
+	m.Key = slotKey
+	if g.meta(m.Key) == nil || g.meta(m.Query) == nil || g.meta(m.Key).GetDtype() != g.meta(m.Query).GetDtype() {
+		return nil
+	}
+	slotValue, okSlotValue := opSlot(m.SDPA.op, 2, "value")
+	if !okSlotValue {
+		return nil
+	}
+	m.Value = slotValue
+	if g.meta(m.Value) == nil || g.meta(m.Query) == nil || g.meta(m.Value).GetDtype() != g.meta(m.Query).GetDtype() || g.meta(m.Key) == nil || !slices.Equal(g.meta(m.Value).GetShape(), g.meta(m.Key).GetShape()) {
+		return nil
+	}
+	slotMask, okSlotMask := opSlot(m.SDPA.op, 3, "attn_mask")
+	if !okSlotMask {
+		return nil
+	}
+	m.Mask = slotMask
+	if g.meta(m.Mask) == nil || g.meta(m.Mask).GetDtype() != "bool" {
+		return nil
+	}
+	m.Out = m.SDPA.outputs[0]
+	if g.meta(m.Out) == nil || g.meta(m.Query) == nil || g.meta(m.Out).GetDtype() != g.meta(m.Query).GetDtype() || !slices.Equal(g.meta(m.Out).GetShape(), g.meta(m.Query).GetShape()) {
+		return nil
+	}
+	if subKRepeat, snKRepeat, ok := matchRepeatKV(g, m.Key, root); ok {
+		m.KRepeat = subKRepeat
+		matched = append(matched, snKRepeat...)
+	}
+	if subVRepeat, snVRepeat, ok := matchRepeatKV(g, m.Value, root); ok {
+		m.VRepeat = subVRepeat
+		matched = append(matched, snVRepeat...)
+	}
+	if subMaskLE, snMaskLE, ok := matchCausalMaskLE(g, m.Mask, root); ok {
+		m.MaskLE = subMaskLE
+		for _, n := range snMaskLE {
+			if n.barrierEpoch == root.barrierEpoch {
+				matched = append(matched, n)
+			}
+		}
+	}
+	if subMaskGE, snMaskGE, ok := matchCausalMaskGE(g, m.Mask, root); ok {
+		m.MaskGE = subMaskGE
+		for _, n := range snMaskGE {
+			if n.barrierEpoch == root.barrierEpoch {
+				matched = append(matched, n)
+			}
+		}
+	}
+	rw := g.newRewrite(m.SDPA, matched...)
+	if m.rewrite(g, rw) {
+		return rw
+	}
+	return nil
+}
+func matchRepeatKV(g *ssaGraph, inSlot uint32, at *ssaNode) (*repeatKVMatch, []*ssaNode, bool) {
+	var m repeatKVMatch
+	var matched []*ssaNode
+	m.Input = inSlot
+	baseFlat, peelFlat := g.stripTransparent(m.Input, at, peelIdentity)
+	matched = append(matched, peelFlat...)
+	nodeFlat := g.producer(baseFlat)
+	if !g.noBarrierBetween(nodeFlat, at) {
+		return nil, nil, false
+	}
+	if !slices.Contains([]string{"aten.reshape.default", "aten.view.default"}, nodeFlat.op.GetOp()) || nodeFlat.op.GetUnpackOutputs() != 0 {
+		return nil, nil, false
+	}
+	m.Flat = nodeFlat
+	matched = append(matched, nodeFlat)
+	slotExpand, okSlotExpand := opSlot(m.Flat.op, 0, "self")
+	if !okSlotExpand {
+		return nil, nil, false
+	}
+	baseExpand, peelExpand := g.stripTransparent(slotExpand, at, peelCopies)
+	matched = append(matched, peelExpand...)
+	nodeExpand := g.producer(baseExpand)
+	if !g.noBarrierBetween(nodeExpand, at) {
+		return nil, nil, false
+	}
+	if nodeExpand.op.GetOp() != "aten.expand.default" || nodeExpand.op.GetUnpackOutputs() != 0 {
+		return nil, nil, false
+	}
+	m.Expand = nodeExpand
+	matched = append(matched, nodeExpand)
+	m.ExpandOut = m.Expand.outputs[0]
+	if g.meta(m.ExpandOut) == nil || g.meta(m.Input) == nil || g.meta(m.ExpandOut).GetDtype() != g.meta(m.Input).GetDtype() {
+		return nil, nil, false
+	}
+	slotExpandIn, okSlotExpandIn := opSlot(m.Expand.op, 0, "self")
+	if !okSlotExpandIn {
+		return nil, nil, false
+	}
+	m.ExpandIn = slotExpandIn
+	if g.meta(m.ExpandIn) == nil || g.meta(m.Input) == nil || g.meta(m.ExpandIn).GetDtype() != g.meta(m.Input).GetDtype() {
+		return nil, nil, false
+	}
+	baseUnsqueeze, peelUnsqueeze := g.stripTransparent(m.ExpandIn, at, peelIdentity)
+	matched = append(matched, peelUnsqueeze...)
+	nodeUnsqueeze := g.producer(baseUnsqueeze)
+	if !g.noBarrierBetween(nodeUnsqueeze, at) {
+		return nil, nil, false
+	}
+	if !slices.Contains([]string{"aten.unsqueeze.default", "aten.view.default", "aten.reshape.default"}, nodeUnsqueeze.op.GetOp()) || nodeUnsqueeze.op.GetUnpackOutputs() != 0 {
+		return nil, nil, false
+	}
+	m.Unsqueeze = nodeUnsqueeze
+	matched = append(matched, nodeUnsqueeze)
+	slotBase, okSlotBase := opSlot(m.Unsqueeze.op, 0, "self")
+	if !okSlotBase {
+		return nil, nil, false
+	}
+	m.Base = slotBase
+	baseBase, peelBase := g.stripTransparent(m.Base, at, peelIdentity)
+	matched = append(matched, peelBase...)
+	m.Base = baseBase
+	if g.meta(m.Base) == nil || g.meta(m.Input) == nil || g.meta(m.Base).GetDtype() != g.meta(m.Input).GetDtype() {
+		return nil, nil, false
+	}
+	if extra, ok := m.check(g, at); ok {
+		res := m
+		return &res, append(matched, extra...), true
+	}
+	return nil, nil, false
+}
+func matchCausalMaskLE(g *ssaGraph, inSlot uint32, _ *ssaNode) (*causalMaskLEMatch, []*ssaNode, bool) {
+	var m causalMaskLEMatch
+	var matched []*ssaNode
+	m.Mask = inSlot
+	if g.meta(m.Mask) == nil || g.meta(m.Mask).GetDtype() != "bool" {
+		return nil, nil, false
+	}
+	baseCmp, peelCmp := g.stripTransparent(m.Mask, nil, peelShapes|peelCrossBarrier)
+	matched = append(matched, peelCmp...)
+	nodeCmp := g.producer(baseCmp)
+	if nodeCmp == nil || !nodeCmp.pure {
+		return nil, nil, false
+	}
+	if nodeCmp.op.GetOp() != "aten.le.Tensor" || nodeCmp.op.GetUnpackOutputs() != 0 {
+		return nil, nil, false
+	}
+	m.Cmp = nodeCmp
+	matched = append(matched, nodeCmp)
+	m.MaskPeel = peelCmp
+	slotArange, okSlotArange := opSlot(m.Cmp.op, 0, "self")
+	if !okSlotArange {
+		return nil, nil, false
+	}
+	baseArange, peelArange := g.stripTransparent(slotArange, nil, peelShapes|peelCrossBarrier)
+	matched = append(matched, peelArange...)
+	nodeArange := g.producer(baseArange)
+	if nodeArange == nil || !nodeArange.pure {
+		return nil, nil, false
+	}
+	if !slices.Contains([]string{"aten.arange.default", "aten.arange.start", "aten.arange.start_step"}, nodeArange.op.GetOp()) || nodeArange.op.GetUnpackOutputs() != 0 {
+		return nil, nil, false
+	}
+	m.Arange = nodeArange
+	matched = append(matched, nodeArange)
+	m.KVPeel = peelArange
+	slotCachePos, okSlotCachePos := opSlot(m.Cmp.op, 1, "other")
+	if !okSlotCachePos {
+		return nil, nil, false
+	}
+	m.CachePos = slotCachePos
+	baseCachePos, peelCachePos := g.stripTransparent(m.CachePos, nil, peelShapes|peelCrossBarrier)
+	matched = append(matched, peelCachePos...)
+	m.CachePos = baseCachePos
+	m.QPPeel = peelCachePos
+	res := m
+	return &res, matched, true
+}
+func matchCausalMaskGE(g *ssaGraph, inSlot uint32, _ *ssaNode) (*causalMaskGEMatch, []*ssaNode, bool) {
+	var m causalMaskGEMatch
+	var matched []*ssaNode
+	m.Mask = inSlot
+	if g.meta(m.Mask) == nil || g.meta(m.Mask).GetDtype() != "bool" {
+		return nil, nil, false
+	}
+	baseCmp, peelCmp := g.stripTransparent(m.Mask, nil, peelShapes|peelCrossBarrier)
+	matched = append(matched, peelCmp...)
+	nodeCmp := g.producer(baseCmp)
+	if nodeCmp == nil || !nodeCmp.pure {
+		return nil, nil, false
+	}
+	if nodeCmp.op.GetOp() != "aten.ge.Tensor" || nodeCmp.op.GetUnpackOutputs() != 0 {
+		return nil, nil, false
+	}
+	m.Cmp = nodeCmp
+	matched = append(matched, nodeCmp)
+	m.MaskPeel = peelCmp
+	slotCachePos, okSlotCachePos := opSlot(m.Cmp.op, 0, "self")
+	if !okSlotCachePos {
+		return nil, nil, false
+	}
+	m.CachePos = slotCachePos
+	baseCachePos, peelCachePos := g.stripTransparent(m.CachePos, nil, peelShapes|peelCrossBarrier)
+	matched = append(matched, peelCachePos...)
+	m.CachePos = baseCachePos
+	m.QPPeel = peelCachePos
+	slotArange, okSlotArange := opSlot(m.Cmp.op, 1, "other")
+	if !okSlotArange {
+		return nil, nil, false
+	}
+	baseArange, peelArange := g.stripTransparent(slotArange, nil, peelShapes|peelCrossBarrier)
+	matched = append(matched, peelArange...)
+	nodeArange := g.producer(baseArange)
+	if nodeArange == nil || !nodeArange.pure {
+		return nil, nil, false
+	}
+	if !slices.Contains([]string{"aten.arange.default", "aten.arange.start", "aten.arange.start_step"}, nodeArange.op.GetOp()) || nodeArange.op.GetUnpackOutputs() != 0 {
+		return nil, nil, false
+	}
+	m.Arange = nodeArange
+	matched = append(matched, nodeArange)
+	m.KVPeel = peelArange
+	res := m
+	return &res, matched, true
 }

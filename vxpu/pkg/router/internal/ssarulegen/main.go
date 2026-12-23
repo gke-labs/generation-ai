@@ -55,11 +55,18 @@ const generatedHeader = `// Copyright 2026 Google LLC
 // when it is a bare boolean flag.
 var (
 	ruleKeys = map[string]bool{"rule": true, "catalog": true, "pure": true, "anchor": true, "bounded": false}
-	patKeys  = map[string]bool{"check": false}
+	patKeys  = map[string]bool{"check": false, "crossbarrier": false}
 	kindKeys = map[string]map[string]bool{
 		"node": {"root": false, "from": true, "use": true, "op": true, "unpack": true, "peel": true},
 		"slot": {"in": false, "arg": true, "out": true, "peel": true, "dtype": true, "shape": true, "uses": true},
 		"sub":  {"sub": true, "optional": false},
+		"peel": {"peel": true},
+	}
+	peelModes = map[string]string{
+		"aliases":  "peelAliases",
+		"identity": "peelIdentity",
+		"copies":   "peelCopies",
+		"shapes":   "peelShapes",
 	}
 )
 
@@ -81,7 +88,7 @@ type ruleSpec struct {
 type fieldSpec struct {
 	// name is the Go struct field name.
 	name string
-	// kind is "node", "slot", or "sub".
+	// kind is "node", "slot", "sub", or "peel".
 	kind string
 	// goType is the scalar or pointer element Go type name.
 	goType string
@@ -110,6 +117,19 @@ type emitter struct {
 	dtypeSlot map[string]string
 	// priorUses maps a slot field name to consumer node fields already bound from it.
 	priorUses map[string][]string
+	// usesSlices records whether emitted matcher code calls functions from the slices package.
+	usesSlices bool
+}
+
+type descScope struct {
+	// spec is the rule or pattern struct at this descriptor level.
+	spec *ruleSpec
+	// prefix is the dotted sub-pattern field prefix, empty at the rule root.
+	prefix string
+	// subTarget is the parent slot field name bound to this pattern's in slot.
+	subTarget string
+	// parent is the enclosing descriptor scope, or nil at the rule root.
+	parent *descScope
 }
 
 func hasKey(m map[string]string, k string) bool { _, ok := m[k]; return ok }
@@ -290,6 +310,12 @@ func parseStruct(typeName string, st *ast.StructType, marker string) (*ruleSpec,
 		if err != nil {
 			return nil, fmt.Errorf("%s.%s: %w", typeName, fld.Names[0].Name, err)
 		}
+		if isRule && hasKey(fs.tags, "in") {
+			return nil, fmt.Errorf("%s.%s: in slot is only valid in +ssa:pattern", typeName, fs.name)
+		}
+		if !isRule && hasKey(fs.tags, "root") {
+			return nil, fmt.Errorf("%s.%s: root node is only valid in +ssa:rule", typeName, fs.name)
+		}
 		s.fields, s.byName[fs.name] = append(s.fields, fs), fs
 		if hasKey(fs.tags, "root") {
 			roots, s.root = roots+1, fs
@@ -308,17 +334,36 @@ func parseStruct(typeName string, st *ast.StructType, marker string) (*ruleSpec,
 	return s, nil
 }
 
+func countKeys(m map[string]string, keys ...string) int {
+	n := 0
+	for _, k := range keys {
+		if hasKey(m, k) {
+			n++
+		}
+	}
+	return n
+}
+
 func parseField(name string, expr ast.Expr, tag string) (*fieldSpec, error) {
 	fs := &fieldSpec{name: name}
-	if star, ok := expr.(*ast.StarExpr); ok {
-		if id, ok := star.X.(*ast.Ident); ok {
+	switch t := expr.(type) {
+	case *ast.StarExpr:
+		if id, ok := t.X.(*ast.Ident); ok {
 			fs.goType, fs.kind = id.Name, "sub"
 			if id.Name == "ssaNode" {
 				fs.kind = "node"
 			}
 		}
-	} else if id, ok := expr.(*ast.Ident); ok && id.Name == "uint32" {
-		fs.goType, fs.kind = "uint32", "slot"
+	case *ast.ArrayType:
+		if star, ok := t.Elt.(*ast.StarExpr); t.Len == nil && ok {
+			if id, ok := star.X.(*ast.Ident); ok && id.Name == "ssaNode" {
+				fs.goType, fs.kind = "[]*ssaNode", "peel"
+			}
+		}
+	case *ast.Ident:
+		if t.Name == "uint32" {
+			fs.goType, fs.kind = "uint32", "slot"
+		}
 	}
 	if fs.kind == "" {
 		return nil, fmt.Errorf("unsupported ssa field type")
@@ -327,7 +372,14 @@ func parseField(name string, expr ast.Expr, tag string) (*fieldSpec, error) {
 	if fs.tags, err = parseTags(tag, kindKeys[fs.kind]); err != nil {
 		return nil, err
 	}
-	if fs.kind == "node" {
+	switch fs.kind {
+	case "node":
+		if countKeys(fs.tags, "root", "from", "use") != 1 {
+			return nil, fmt.Errorf("node requires exactly one of root, from=, or use=")
+		}
+		if fs.tags["peel"] != "" && fs.tags["from"] == "" {
+			return nil, fmt.Errorf("peel= on node requires from=")
+		}
 		for _, op := range strings.Split(fs.tags["op"], "|") {
 			if op = strings.TrimSpace(op); op == "" || strings.ContainsAny(op, " ()") {
 				return nil, fmt.Errorf("invalid op name %q", op)
@@ -341,6 +393,10 @@ func parseField(name string, expr ast.Expr, tag string) (*fieldSpec, error) {
 			}
 			fs.unpack = uint32(n)
 		}
+	case "slot":
+		if countKeys(fs.tags, "in", "arg", "out") != 1 {
+			return nil, fmt.Errorf("slot requires exactly one of in, arg=, or out=")
+		}
 	}
 	if u := fs.tags["uses"]; u != "" {
 		n, err := strconv.Atoi(u)
@@ -349,7 +405,7 @@ func parseField(name string, expr ast.Expr, tag string) (*fieldSpec, error) {
 		}
 		fs.uses = n
 	}
-	if p := fs.tags["peel"]; p != "" && p != "aliases" {
+	if p := fs.tags["peel"]; fs.kind != "peel" && p != "" && peelModes[p] == "" {
 		return nil, fmt.Errorf("unsupported peel %q", p)
 	}
 	return fs, nil
@@ -370,14 +426,17 @@ func emitPackage(pkgName string, specs []*ruleSpec) ([]byte, error) {
 			return nil, err
 		}
 	}
+	usesSlices := false
 	for _, s := range specs {
-		if err := emitMatcher(&body, s, patterns); err != nil {
+		used, err := emitMatcher(&body, s, patterns)
+		if err != nil {
 			return nil, err
 		}
+		usesSlices = usesSlices || used
 	}
 	out.WriteString(generatedHeader)
 	ln(&out, "package %s", pkgName)
-	if strings.Contains(body.String(), "slices.") {
+	if usesSlices {
 		ln(&out, `import "slices"`)
 	}
 	out.Write(body.Bytes())
@@ -398,16 +457,8 @@ func emitInitAndDescs(w *bytes.Buffer, rules []*ruleSpec, patterns map[string]*r
 			r.opts["rule"], r.opts["catalog"], r.root.ops, pure, fn, matcherName(r.typeName))
 		ln(&descBuf, "{Name: %q, CatalogOp: %q, PureOp: %q, Anchor: %q, Bounded: %v, RootOps: %#v, Nodes: []SSANodeDescriptor{",
 			r.opts["rule"], r.opts["catalog"], r.opts["pure"], r.opts["anchor"], hasKey(r.opts, "bounded"), r.root.ops)
-		emitDescNodes(&descBuf, r, nil, "", false)
-		for _, f := range r.fields {
-			if f.kind != "sub" {
-				continue
-			}
-			pat := patterns[f.goType]
-			if pat == nil {
-				return fmt.Errorf("%s.%s: %q is not a +ssa:pattern", r.typeName, f.name, f.goType)
-			}
-			emitDescNodes(&descBuf, pat, r, f.tags["sub"], true)
+		if err := emitDescNodes(&descBuf, &descScope{spec: r}, patterns, false); err != nil {
+			return err
 		}
 		ln(&descBuf, "}},")
 	}
@@ -420,45 +471,72 @@ func emitInitAndDescs(w *bytes.Buffer, rules []*ruleSpec, patterns map[string]*r
 	return nil
 }
 
-// resolveSlot maps a slot field name to its defining node reference and peel mode.
-func resolveSlot(s, parent *ruleSpec, name, subTarget string) (string, string) {
-	sf := s.byName[name]
-	if sf == nil || sf.kind != "slot" {
-		return name, ""
+func qualifyRef(prefix, ref string) string {
+	if prefix == "" {
+		return ref
 	}
-	if hasKey(sf.tags, "in") && parent != nil && subTarget != "" {
-		return resolveSlot(parent, nil, subTarget, "")
+	return prefix + "." + ref
+}
+
+// resolveSlot maps a slot field name to its qualified defining node reference and peel mode.
+func resolveSlot(sc *descScope, name string) (string, string) {
+	sf := sc.spec.byName[name]
+	if sf == nil || sf.kind != "slot" {
+		return qualifyRef(sc.prefix, name), ""
+	}
+	if hasKey(sf.tags, "in") && sc.parent != nil && sc.subTarget != "" {
+		ref, peel := resolveSlot(sc.parent, sc.subTarget)
+		if sf.tags["peel"] != "" {
+			peel = sf.tags["peel"]
+		}
+		return ref, peel
 	}
 	if ref := sf.tags["arg"] + sf.tags["out"]; ref != "" {
-		return ref, sf.tags["peel"]
+		return qualifyRef(sc.prefix, ref), sf.tags["peel"]
 	}
-	return name, sf.tags["peel"]
+	return qualifyRef(sc.prefix, name), sf.tags["peel"]
 }
 
-func emitDescNodes(w *bytes.Buffer, s, parent *ruleSpec, subTarget string, optional bool) {
-	for _, f := range s.fields {
-		if f.kind != "node" {
-			continue
-		}
-		edge, peel := "root", f.tags["peel"]
-		for _, dir := range []string{"from", "use"} {
-			if target := f.tags[dir]; target != "" {
-				ref, slotPeel := resolveSlot(s, parent, target, subTarget)
-				edge = dir + ":" + ref
-				if peel == "" {
-					peel = slotPeel
+func emitDescNodes(w *bytes.Buffer, sc *descScope, patterns map[string]*ruleSpec, optional bool) error {
+	for _, f := range sc.spec.fields {
+		switch f.kind {
+		case "node":
+			edge, peel := "root", f.tags["peel"]
+			for _, dir := range []string{"from", "use"} {
+				if target := f.tags[dir]; target != "" {
+					ref, slotPeel := resolveSlot(sc, target)
+					edge = dir + ":" + ref
+					if peel == "" {
+						peel = slotPeel
+					}
 				}
 			}
+			ln(w, "{Field: %q, Ops: %#v, Edge: %q, Peel: %q, Optional: %v},", qualifyRef(sc.prefix, f.name), f.ops, edge, peel, optional)
+		case "sub":
+			pat := patterns[f.goType]
+			if pat == nil {
+				return fmt.Errorf("%s.%s: %q is not a +ssa:pattern", sc.spec.typeName, f.name, f.goType)
+			}
+			for cur := sc; cur != nil; cur = cur.parent {
+				if cur.spec == pat {
+					return fmt.Errorf("%s.%s: cyclic sub-pattern %q", sc.spec.typeName, f.name, f.goType)
+				}
+			}
+			child := &descScope{spec: pat, prefix: qualifyRef(sc.prefix, f.name), subTarget: f.tags["sub"], parent: sc}
+			if err := emitDescNodes(w, child, patterns, true); err != nil {
+				return err
+			}
 		}
-		ln(w, "{Field: %q, Ops: %#v, Edge: %q, Peel: %q, Optional: %v},", f.name, f.ops, edge, peel, optional)
 	}
+	return nil
 }
 
-func emitMatcher(w *bytes.Buffer, spec *ruleSpec, patterns map[string]*ruleSpec) error {
+func emitMatcher(w *bytes.Buffer, spec *ruleSpec, patterns map[string]*ruleSpec) (bool, error) {
 	anchor := "at"
 	if spec.isRule {
 		anchor = "root"
 	}
+	cross := hasKey(spec.opts, "crossbarrier")
 	e := &emitter{
 		out: w, spec: spec, anchor: anchor,
 		seen: map[string]bool{}, dtypeSlot: map[string]string{}, priorUses: map[string][]string{},
@@ -468,6 +546,8 @@ func emitMatcher(w *bytes.Buffer, spec *ruleSpec, patterns map[string]*ruleSpec)
 		ln(w, "func %s(g *ssaGraph, root *ssaNode, maxRows int64, hasMaxRows bool) *ssaRewrite {", matcherName(spec.typeName))
 	case spec.isRule:
 		ln(w, "func %s(g *ssaGraph, root *ssaNode) *ssaRewrite {", matcherName(spec.typeName))
+	case cross && !hasKey(spec.opts, "check"):
+		ln(w, "func %s(g *ssaGraph, inSlot uint32, _ *ssaNode) (*%s, []*ssaNode, bool) {", matcherName(spec.typeName), spec.typeName)
 	default:
 		ln(w, "func %s(g *ssaGraph, inSlot uint32, at *ssaNode) (*%s, []*ssaNode, bool) {", matcherName(spec.typeName), spec.typeName)
 	}
@@ -479,22 +559,34 @@ func emitMatcher(w *bytes.Buffer, spec *ruleSpec, patterns map[string]*ruleSpec)
 			err = e.emitNode(f)
 		case "slot":
 			err = e.emitSlot(f)
+		case "peel":
+			target := f.tags["peel"]
+			tf := spec.byName[target]
+			if !e.seen[target] || tf == nil || (tf.kind != "node" && tf.kind != "slot") || tf.tags["peel"] == "" {
+				err = fmt.Errorf("peel capture %q must reference a prior peeled node or slot", target)
+			} else {
+				ln(w, "m.%s = peel%s", f.name, target)
+			}
 		case "sub":
 			target := f.tags["sub"]
-			if patterns[f.goType] == nil || !e.hasPrior(target, "slot") || !hasKey(f.tags, "optional") {
+			pat := patterns[f.goType]
+			if pat == nil || !e.hasPrior(target, "slot") || !hasKey(f.tags, "optional") {
 				err = fmt.Errorf("invalid optional sub-pattern %s(%s)", f.goType, target)
+			} else if hasKey(pat.opts, "crossbarrier") && !cross {
+				ln(w, "if sub%s, sn%s, ok := %s(g, m.%s, %s); ok { m.%s = sub%s; for _, n := range sn%s { if n.barrierEpoch == %s.barrierEpoch { matched = append(matched, n) } } }",
+					f.name, f.name, matcherName(f.goType), target, e.anchor, f.name, f.name, f.name, e.anchor)
 			} else {
 				ln(w, "if sub%s, sn%s, ok := %s(g, m.%s, %s); ok { m.%s = sub%s; matched = append(matched, sn%s...) }",
 					f.name, f.name, matcherName(f.goType), target, e.anchor, f.name, f.name, f.name)
 			}
 		}
 		if err != nil {
-			return fmt.Errorf("%s.%s: %w", spec.typeName, f.name, err)
+			return false, fmt.Errorf("%s.%s: %w", spec.typeName, f.name, err)
 		}
 		e.seen[f.name] = true
 	}
 	e.emitReturn()
-	return nil
+	return e.usesSlices, nil
 }
 
 func (e *emitter) hasPrior(name, kind string) bool {
@@ -513,6 +605,15 @@ func (e *emitter) fail() string {
 }
 
 func (e *emitter) failIf(cond string) { ln(e.out, "if %s { %s }", cond, e.fail()) }
+
+func (e *emitter) emitPeel(name, src, mode string) string {
+	at, expr := e.anchor, peelModes[mode]
+	if hasKey(e.spec.opts, "crossbarrier") {
+		at, expr = "nil", expr+"|peelCrossBarrier"
+	}
+	ln(e.out, "base%s, peel%s := g.stripTransparent(%s, %s, %s); matched = append(matched, peel%s...)", name, name, src, at, expr, name)
+	return "base" + name
+}
 
 func (e *emitter) emitReturn() {
 	switch {
@@ -549,6 +650,7 @@ func (e *emitter) emitArgSlot(name, ref string) (string, error) {
 
 func (e *emitter) emitNode(f *fieldSpec) error {
 	cand := "node" + f.name
+	cross := hasKey(e.spec.opts, "crossbarrier")
 	switch {
 	case hasKey(f.tags, "root"):
 		cand = "root"
@@ -563,11 +665,14 @@ func (e *emitter) emitNode(f *fieldSpec) error {
 		} else if !e.hasPrior(from, "slot") {
 			return fmt.Errorf("unknown prior slot %q", from)
 		}
-		if f.tags["peel"] == "aliases" {
-			ln(e.out, "base%s, peel%s := g.stripTransparent(%s, %s, peelAliases); matched = append(matched, peel%s...)", f.name, f.name, src, e.anchor, f.name)
-			src = "base" + f.name
+		if mode := f.tags["peel"]; mode != "" {
+			src = e.emitPeel(f.name, src, mode)
 		}
-		ln(e.out, "%s := g.producer(%s); if !g.noBarrierBetween(%s, %s) { %s }", cand, src, cand, e.anchor, e.fail())
+		if cross {
+			ln(e.out, "%s := g.producer(%s); if %s == nil || !%s.pure { %s }", cand, src, cand, cand, e.fail())
+		} else {
+			ln(e.out, "%s := g.producer(%s); if !g.noBarrierBetween(%s, %s) { %s }", cand, src, cand, e.anchor, e.fail())
+		}
 	case f.tags["use"] != "":
 		use := f.tags["use"]
 		if !e.hasPrior(use, "slot") {
@@ -580,7 +685,11 @@ func (e *emitter) emitNode(f *fieldSpec) error {
 		ln(e.out, "m%s, saved%s := m, len(matched)", f.name, f.name)
 		ln(e.out, "%s: for _, %s := range uses%s { m, matched = m%s, matched[:saved%s]", label, cand, use, f.name, f.name)
 		e.scopes = append(e.scopes, label)
-		conds := []string{fmt.Sprintf("!g.noBarrierBetween(%s, %s)", cand, e.anchor)}
+		barrierCond := fmt.Sprintf("!g.noBarrierBetween(%s, %s)", cand, e.anchor)
+		if cross {
+			barrierCond = fmt.Sprintf("!%s.pure", cand)
+		}
+		conds := []string{barrierCond}
 		for _, prev := range e.priorUses[use] {
 			conds = append(conds, fmt.Sprintf("%s == m.%s", cand, prev))
 		}
@@ -591,6 +700,7 @@ func (e *emitter) emitNode(f *fieldSpec) error {
 	}
 	opCond := fmt.Sprintf("%s.op.GetOp() != %q", cand, f.ops[0])
 	if len(f.ops) > 1 {
+		e.usesSlices = true
 		opCond = fmt.Sprintf("!slices.Contains(%#v, %s.op.GetOp())", f.ops, cand)
 	}
 	e.failIf(fmt.Sprintf("%s || %s.op.GetUnpackOutputs() != %d", opCond, cand, f.unpack))
@@ -620,9 +730,8 @@ func (e *emitter) emitSlot(f *fieldSpec) error {
 	default:
 		return fmt.Errorf("slot requires in, arg=, or out=")
 	}
-	if f.tags["peel"] == "aliases" {
-		ln(e.out, "base%s, peel%s := g.stripTransparent(m.%s, %s, peelAliases); m.%s = base%s; matched = append(matched, peel%s...)",
-			f.name, f.name, f.name, e.anchor, f.name, f.name, f.name)
+	if mode := f.tags["peel"]; mode != "" {
+		ln(e.out, "m.%s = %s", f.name, e.emitPeel(f.name, "m."+f.name, mode))
 	}
 	if f.uses > 0 {
 		e.failIf(fmt.Sprintf("g.useCount(m.%s) != %d", f.name, f.uses))
@@ -672,6 +781,7 @@ func (e *emitter) emitSlotMeta(f *fieldSpec) error {
 			return fmt.Errorf("unknown prior slot %q in shape=", sh)
 		}
 		addMeta(ref)
+		e.usesSlices = true
 		conds = append(conds, fmt.Sprintf("!slices.Equal(%s.GetShape(), g.meta(m.%s).GetShape())", me, ref))
 	}
 	e.failIf(strings.Join(conds, " || "))

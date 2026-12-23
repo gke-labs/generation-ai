@@ -635,6 +635,44 @@ func TestSSAGraph_DefUseAndTransparentHelpers(t *testing.T) {
 	if base, peeled := g.stripTransparent(5, postBarrier, peelViews); base != 5 || len(peeled) != 0 {
 		t.Fatalf("stripTransparent(5, post, peelViews) = (%d, len=%d), want (5, len=0)", base, len(peeled))
 	}
+	if base, peeled := g.stripTransparent(5, nil, peelShapes); base != 5 || len(peeled) != 0 {
+		t.Fatalf("stripTransparent(5, nil, peelShapes) = (%d, len=%d), want fail-closed (5, len=0)", base, len(peeled))
+	}
+	if base, peeled := g.stripTransparent(5, preBarrier, peelCopies); base != 2 || len(peeled) != 3 {
+		t.Fatalf("stripTransparent(5, pre, peelCopies) = (%d, len=%d), want (2, len=3)", base, len(peeled))
+	}
+	if base, peeled := g.stripTransparent(6, postBarrier, peelShapes); base != 6 || len(peeled) != 0 {
+		t.Fatalf("stripTransparent(6, post, peelShapes) = (%d, len=%d), want (6, len=0)", base, len(peeled))
+	}
+	if base, peeled := g.stripTransparent(6, postBarrier, peelShapes|peelCrossBarrier); base != 0 || len(peeled) != 5 {
+		t.Fatalf("stripTransparent(6, post, peelShapes|peelCrossBarrier) = (%d, len=%d), want (0, len=5)", base, len(peeled))
+	}
+
+	shapeReq := &pb.DefineFunctionRequest{
+		NumInputs: 1,
+		Ops: []*pb.FunctionOp{
+			{Op: "aten.slice.Tensor", Args: []*pb.OpArg{slotArg(0), intArg(0), intArg(0), intArg(2)}},            // 1: short end (reject)
+			{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{slotArg(0), intArg(3)}},                             // 2: out-of-bounds dim (reject)
+			{Op: "aten.expand.default", Args: []*pb.OpArg{slotArg(0), seqArg(intArg(-1), intArg(4), intArg(2))}}, // 3: -1 on leading axis (reject)
+			{Op: "aten.expand.default", Args: []*pb.OpArg{slotArg(0), seqArg(intArg(3), intArg(-1), intArg(2))}}, // 4: valid expand with -1
+		},
+		OutputSlots: []uint32{1, 2, 3, 4},
+		SlotMeta: []*pb.SlotMeta{
+			bf16, bf16, testSlotMeta("bfloat16", 4, 2, 1), testSlotMeta("bfloat16", 3, 4, 2), testSlotMeta("bfloat16", 3, 4, 2),
+		},
+	}
+	sg, ok := newSSAGraph(shapeReq)
+	if !ok {
+		t.Fatalf("newSSAGraph(shapeReq) failed")
+	}
+	for _, slot := range []uint32{1, 2, 3} {
+		if base, peeled := sg.stripTransparent(slot, nil, peelShapes|peelCrossBarrier); base != slot || len(peeled) != 0 {
+			t.Fatalf("stripTransparent(slot=%d) = (%d, len=%d), want rejection", slot, base, len(peeled))
+		}
+	}
+	if base, peeled := sg.stripTransparent(4, nil, peelShapes|peelCrossBarrier); base != 0 || len(peeled) != 1 {
+		t.Fatalf("stripTransparent(slot=4) = (%d, len=%d), want (0, len=1)", base, len(peeled))
+	}
 }
 
 func TestSSARewriter_MultiRuleAttribution(t *testing.T) {

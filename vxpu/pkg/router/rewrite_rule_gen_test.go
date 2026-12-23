@@ -22,8 +22,8 @@ import (
 )
 
 func TestGeneratedRuleDescriptors(t *testing.T) {
-	if got := GeneratedRuleDescriptors(); len(got) != 2 {
-		t.Fatalf("len(GeneratedRuleDescriptors()) = %d, want 2", len(got))
+	if got := GeneratedRuleDescriptors(); len(got) != 3 {
+		t.Fatalf("len(GeneratedRuleDescriptors()) = %d, want 3", len(got))
 	}
 	norm := GeneratedRuleDescriptor(fusedAddRMSNormRuleName)
 	if norm == nil {
@@ -52,8 +52,30 @@ func TestGeneratedRuleDescriptors(t *testing.T) {
 	if moe.Nodes[1].Edge != "from:TopK.0:self" || moe.Nodes[1].Peel != "aliases" || moe.Nodes[1].Optional {
 		t.Fatalf("unexpected moe_topk_softmax softmax edge: %+v", moe.Nodes[1])
 	}
-	if !moe.Nodes[2].Optional || moe.Nodes[2].Edge != "use:TopK.0" || !moe.Nodes[3].Optional || moe.Nodes[3].Edge != "use:TopK.0" {
+	if !moe.Nodes[2].Optional || moe.Nodes[2].Field != "Renorm.Sum" || moe.Nodes[2].Edge != "use:TopK.0" ||
+		!moe.Nodes[3].Optional || moe.Nodes[3].Field != "Renorm.Div" || moe.Nodes[3].Edge != "use:TopK.0" {
 		t.Fatalf("unexpected moe_topk_softmax optional renorm nodes: %+v", moe.Nodes[2:])
+	}
+
+	gqa := GeneratedRuleDescriptor(gqaAttentionRuleName)
+	if gqa == nil {
+		t.Fatalf("missing descriptor for %q", gqaAttentionRuleName)
+	}
+	if gqa.CatalogOp != gqaAttentionCatalogOp || gqa.PureOp != gqaAttentionWorkerOp || gqa.Anchor != "SDPA" || gqa.Bounded {
+		t.Fatalf("unexpected gqa_attention descriptor header: %+v", gqa)
+	}
+	if !slices.Equal(gqa.RootOps, []string{"aten.scaled_dot_product_attention.default"}) || len(gqa.Nodes) != 11 {
+		t.Fatalf("unexpected gqa_attention root/nodes: %+v", gqa)
+	}
+	if gqa.Nodes[1].Field != "KRepeat.Flat" || gqa.Nodes[1].Edge != "from:SDPA.1:key" || gqa.Nodes[1].Peel != "identity" || !gqa.Nodes[1].Optional ||
+		gqa.Nodes[2].Field != "KRepeat.Expand" || gqa.Nodes[2].Edge != "from:KRepeat.Flat.0:self" || gqa.Nodes[2].Peel != "copies" ||
+		gqa.Nodes[4].Field != "VRepeat.Flat" || gqa.Nodes[4].Edge != "from:SDPA.2:value" ||
+		gqa.Nodes[5].Field != "VRepeat.Expand" || gqa.Nodes[5].Edge != "from:VRepeat.Flat.0:self" ||
+		gqa.Nodes[7].Field != "MaskLE.Cmp" || gqa.Nodes[7].Edge != "from:SDPA.3:attn_mask" || gqa.Nodes[7].Peel != "shapes" ||
+		gqa.Nodes[8].Field != "MaskLE.Arange" || gqa.Nodes[8].Edge != "from:MaskLE.Cmp.0:self" ||
+		gqa.Nodes[9].Field != "MaskGE.Cmp" || gqa.Nodes[9].Edge != "from:SDPA.3:attn_mask" ||
+		gqa.Nodes[10].Field != "MaskGE.Arange" || gqa.Nodes[10].Edge != "from:MaskGE.Cmp.1:other" {
+		t.Fatalf("unexpected gqa_attention sub-pattern edges: %+v", gqa.Nodes)
 	}
 }
 
