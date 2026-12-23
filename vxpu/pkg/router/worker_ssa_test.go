@@ -23,6 +23,16 @@ import (
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 )
 
+func rewriteDefineFunction(req *pb.DefineFunctionRequest, device string) (*pb.DefineFunctionRequest, int) {
+	rewritten, summary := rewriteDefineFunctionForDevice(req, device)
+	return rewritten, countRewrites(summary)
+}
+
+func rewriteDefineFunctionWithRules(req *pb.DefineFunctionRequest, rules []ssaRewriteRule) (*pb.DefineFunctionRequest, int) {
+	rewritten, summary := rewriteDefineFunctionWithRuleSummary(req, rules)
+	return rewritten, countRewrites(summary)
+}
+
 func testSlotMeta(dtype string, shape ...int64) *pb.SlotMeta {
 	return &pb.SlotMeta{Dtype: dtype, Shape: shape}
 }
@@ -499,5 +509,92 @@ func TestSSAGraph_DefUseAndTransparentHelpers(t *testing.T) {
 	}
 	if base, peeled := g.stripTransparent(5, postBarrier, peelViews); base != 5 || len(peeled) != 0 {
 		t.Fatalf("stripTransparent(5, post, peelViews) = (%d, len=%d), want (5, len=0)", base, len(peeled))
+	}
+}
+
+func TestSSARewriter_MultiRuleAttribution(t *testing.T) {
+	bf16 := testSlotMeta("bfloat16", 2, 4)
+	// Graph: neg(x) -> relu -> neg(y) -> silu, where:
+	//   - rule_b rewrites aten.neg.default -> aten.relu.default (fires twice in pass 1)
+	//   - rule_unused never fires
+	//   - rule_a rewrites aten.relu.default(aten.relu.default(z)) -> aten.gelu.default(z)
+	//     (fires once in pass 2 after rule_b turns neg(x) into relu(x))
+	// Summary must preserve registration order: rule_a (1), rule_b (2), omitting rule_unused.
+	req := &pb.DefineFunctionRequest{
+		SessionId: "sess-attr",
+		Name:      "multi_rule",
+		NumInputs: 2,
+		Ops: []*pb.FunctionOp{
+			{Op: "aten.neg.default", Args: []*pb.OpArg{slotArg(0)}},  // 2
+			{Op: "aten.relu.default", Args: []*pb.OpArg{slotArg(2)}}, // 3
+			{Op: "aten.neg.default", Args: []*pb.OpArg{slotArg(1)}},  // 4
+			{Op: "aten.silu.default", Args: []*pb.OpArg{slotArg(4)}}, // 5
+		},
+		OutputSlots: []uint32{3, 5},
+		SlotMeta:    []*pb.SlotMeta{bf16, bf16, bf16, bf16, bf16, bf16},
+	}
+
+	rules := []ssaRewriteRule{
+		{
+			name:    "collapse_double_relu",
+			opNames: []string{"aten.relu.default"},
+			match: func(g *ssaGraph, n *ssaNode) *ssaRewrite {
+				inSlot, ok := firstSlotArg(n.op)
+				if !ok {
+					return nil
+				}
+				prod := g.producer(inSlot)
+				if prod == nil || prod.op.GetOp() != "aten.relu.default" {
+					return nil
+				}
+				baseSlot, ok := firstSlotArg(prod.op)
+				if !ok {
+					return nil
+				}
+				rw := g.newRewrite(n, prod, n)
+				outs := rw.emit(&pb.FunctionOp{Op: "aten.gelu.default", Args: []*pb.OpArg{slotArg(baseSlot)}}, g.meta(n.outputs[0]))
+				rw.replaceSlot(n.outputs[0], outs[0])
+				return rw
+			},
+		},
+		{
+			name:    "unfired_rule",
+			opNames: []string{"aten.sqrt.default"},
+			match:   func(*ssaGraph, *ssaNode) *ssaRewrite { return nil },
+		},
+		{
+			name:    "neg_to_relu",
+			opNames: []string{"aten.neg.default"},
+			match: func(g *ssaGraph, n *ssaNode) *ssaRewrite {
+				inSlot, ok := firstSlotArg(n.op)
+				if !ok {
+					return nil
+				}
+				rw := g.newRewrite(n, n)
+				outs := rw.emit(&pb.FunctionOp{Op: "aten.relu.default", Args: []*pb.OpArg{slotArg(inSlot)}}, g.meta(n.outputs[0]))
+				rw.replaceSlot(n.outputs[0], outs[0])
+				return rw
+			},
+		},
+	}
+
+	got, summary := rewriteDefineFunctionWithRuleSummary(req, rules)
+	wantSummary := []*pb.FunctionRewriteRuleInfo{
+		{Rule: "collapse_double_relu", AppliedCount: 1},
+		{Rule: "neg_to_relu", AppliedCount: 2},
+	}
+	if len(summary) != len(wantSummary) {
+		t.Fatalf("summary = %v, want %v", summary, wantSummary)
+	}
+	for i := range wantSummary {
+		if !proto.Equal(summary[i], wantSummary[i]) {
+			t.Fatalf("summary[%d] = %v, want %v", i, summary[i], wantSummary[i])
+		}
+	}
+	if gotTotal := countRewrites(summary); gotTotal != 3 {
+		t.Fatalf("countRewrites(summary) = %d, want 3", gotTotal)
+	}
+	if len(got.GetOps()) != 3 || got.GetOps()[0].GetOp() != "aten.gelu.default" {
+		t.Fatalf("rewritten ops = %v, want gelu + relu + silu", got.GetOps())
 	}
 }

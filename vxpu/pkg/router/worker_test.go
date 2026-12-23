@@ -63,10 +63,11 @@ type fakeTensor struct {
 }
 
 type fakeWorkerSession struct {
-	device     string
-	managed    bool
-	nextHandle uint64
-	tensors    map[uint64]fakeTensor
+	device         string
+	managed        bool
+	nextHandle     uint64
+	nextFuncHandle uint64
+	tensors        map[uint64]fakeTensor
 }
 
 type fakeTensorWorker struct {
@@ -646,11 +647,18 @@ func (w *fakeTensorWorker) DefineFunction(_ context.Context, req *pb.DefineFunct
 	if err := w.recordCallLocked("DefineFunction"); err != nil {
 		return nil, err
 	}
-	if _, ok := w.sessions[req.GetSessionId()]; !ok {
+	sess, ok := w.sessions[req.GetSessionId()]
+	if !ok {
 		return nil, status.Errorf(codes.NotFound, "session %q not found", req.GetSessionId())
 	}
+	sess.nextFuncHandle++
 	w.definedReqs = append(w.definedReqs, proto.CloneOf(req))
-	return &pb.DefineFunctionResponse{}, nil
+	return &pb.DefineFunctionResponse{
+		Handle:     sess.nextFuncHandle,
+		Name:       req.GetName(),
+		NumInputs:  req.GetNumInputs(),
+		NumOutputs: uint32(len(req.GetOutputSlots())),
+	}, nil
 }
 
 func (w *fakeTensorWorker) LoadCompiledFunction(_ context.Context, req *pb.LoadCompiledFunctionRequest) (*pb.LoadCompiledFunctionResponse, error) {

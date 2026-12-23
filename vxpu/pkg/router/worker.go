@@ -84,6 +84,9 @@ type workerSession struct {
 	// device is the resolved PyTorch device assigned to the session.
 	device string
 
+	// deviceProperties holds optional CUDA device properties reported by CreateSession.
+	deviceProperties *pb.DeviceProperties
+
 	// keepAlive is the idle expiry duration for this session.
 	keepAlive time.Duration
 
@@ -329,6 +332,7 @@ func (s *Server) pruneWorkerSessionsForEndpoint(ctx context.Context, agentHost, 
 		return true
 	})
 	for _, sid := range dropped {
+		s.releaseFunctionTraceSession(sid)
 		s.deleteWorkerSessionCR(ctx, sid)
 	}
 }
@@ -627,10 +631,14 @@ type resolvedWorkerSession struct {
 	backendSessionID string
 	// agentHost is the supervising vxpu-agent host, or empty for external executors.
 	agentHost string
+	// endpoint is the backend TensorWorker gRPC address for this session.
+	endpoint string
 	// servingModelKey is the serving instance key to touch on RPC activity, if any.
 	servingModelKey string
 	// device is the target worker device string (for example "cuda:0" or "cpu"), or empty when unknown.
 	device string
+	// deviceProperties holds optional CUDA device properties reported at CreateSession time.
+	deviceProperties *pb.DeviceProperties
 	// isServingSession reports whether the caller passed a routed "modelKey:backendSessionID".
 	isServingSession bool
 }
@@ -675,6 +683,7 @@ func (s *Server) resolveWorkerSession(ctx context.Context, sessionID string) (re
 			client:           pb.NewTensorWorkerClient(conn),
 			backendSessionID: backendSessionID,
 			agentHost:        target.agentHost,
+			endpoint:         target.endpoint,
 			servingModelKey:  target.modelKey,
 			device:           s.servingTargetDevice(ctx, target),
 			isServingSession: true,
@@ -696,8 +705,10 @@ func (s *Server) resolveWorkerSession(ctx context.Context, sessionID string) (re
 		session:          sess,
 		backendSessionID: sessionID,
 		agentHost:        sess.agentHost,
+		endpoint:         sess.endpoint,
 		servingModelKey:  sess.servingModelKey,
 		device:           sess.device,
+		deviceProperties: sess.deviceProperties,
 	}, nil
 }
 
@@ -850,6 +861,7 @@ func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest
 
 	now := s.workerSessionNowTime()
 	sess := newWorkerSession(endpoint, agentHost, podName, resp.GetDevice(), s.effectiveWorkerSessionKeepAlive(), now, now)
+	sess.deviceProperties = proto.CloneOf(resp.GetDeviceProperties())
 	if servingModelKey != "" {
 		sess.servingModelKey = servingModelKey
 	}
@@ -900,7 +912,9 @@ func (s *Server) CloseSession(ctx context.Context, req *pb.CloseSessionRequest) 
 	if err != nil {
 		return nil, err
 	}
-	resp, err := pb.NewTensorWorkerClient(conn).CloseSession(ctx, req)
+	workerClient := pb.NewTensorWorkerClient(conn)
+	s.captureSessionStatsBeforeClose(ctx, sessionID, workerClient)
+	resp, err := workerClient.CloseSession(ctx, req)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			s.deleteWorkerSession(ctx, sessionID)
@@ -999,13 +1013,14 @@ func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionReque
 		fwd = proto.CloneOf(req)
 		fwd.SessionId = rs.backendSessionID
 	}
-	if rewritten, fused := rewriteDefineFunction(fwd, rs.device); fused > 0 {
+	rewritten, rewrites := rewriteDefineFunctionForDevice(fwd, rs.device)
+	if len(rewrites) > 0 {
 		klog.FromContext(ctx).V(1).Info(
 			"Fused DefineFunction op graph",
 			"session_id", sessionID,
 			"device", rs.device,
 			"name", fwd.GetName(),
-			"fused_ops", fused,
+			"fused_ops", countRewrites(rewrites),
 		)
 		fwd = rewritten
 	}
@@ -1017,6 +1032,9 @@ func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionReque
 		return nil, err
 	}
 	rs.touch(s)
+	if tracer := s.functionTracer.Load(); tracer != nil {
+		s.recordDefineFunctionTrace(ctx, tracer, sessionID, rs, req, fwd, rewrites, resp)
+	}
 	return resp, nil
 }
 
@@ -1111,6 +1129,9 @@ func (s *Server) GetSessionStats(ctx context.Context, req *pb.GetSessionStatsReq
 	rs.touch(s)
 	if rs.isServingSession {
 		resp.SessionId = sessionID
+	}
+	if tracer := s.functionTracer.Load(); tracer != nil {
+		tracer.recordSessionStats(ctx, sessionID, resp, s.workerSessionNowTime())
 	}
 	return resp, nil
 }

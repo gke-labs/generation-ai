@@ -1435,7 +1435,17 @@ Because `slot_meta` is advisory and
 `CallFunction` does not re-check it at runtime, mislabeled graphs rely on
 `validate_fused_add_rmsnorm_args` failing closed with `ValueError` at runtime,
 and hoisting RMSNorm across pure intervening ops can shift runtime error
-ordering. For routed serving session IDs
+ordering. Operators opt in to capturing `DefineFunction` opstreams and observed
+timings with `--function-trace-dir`, `VXPU_FUNCTION_TRACE_DIR`, or
+`Server.UseFunctionTraceDir`. When enabled, the router atomically writes one
+`FunctionTraceArtifact` `protojson` file for each defined function. Each
+artifact records the target device and hardware label, the pre-rewrite and
+post-rewrite `DefineFunctionRequest` graphs with `SlotMeta` and
+`FunctionProvenance`, and a summary of applied rewrite rules. The router
+updates the artifact on disk with the latest `FunctionStatsInfo` whenever
+`GetSessionStats` runs or immediately before `CloseSession` closes the backend
+session. Capture stays off by default and performs no disk I/O or extra RPCs
+when unset. For routed serving session IDs
 (`modelKey:backendSessionID`), `GetSessionStats` dispatches directly to the
 serving executor's `TensorWorker` endpoint without querying Kubernetes
 `WorkerSession` objects. For `LoadModelWeights`, the router resolves the

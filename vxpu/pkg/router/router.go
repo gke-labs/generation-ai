@@ -185,6 +185,8 @@ type Server struct {
 	workerSessionGen atomic.Uint64
 	// workerSessionLoop runs the periodic background WorkerSession reconciliation loop.
 	workerSessionLoop reconcileLoop
+	// functionTracer captures opt-in DefineFunction opstreams and session stats when non-nil.
+	functionTracer atomic.Pointer[functionTraceCapture]
 	// pricingOptions holds the default owned-hardware pricing assumptions used in hardware estimates.
 	pricingOptions machines.PricingOptions
 	// pkgBuildDedup deduplicates concurrent local-agent package compilations.
@@ -1608,8 +1610,8 @@ func (s *Server) recordInstanceSession(key, backendSessionID string) {
 	if key == "" || backendSessionID == "" {
 		return
 	}
+	var evicted []string
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.instanceMetrics == nil {
 		s.instanceMetrics = make(map[string]instanceLiveMetrics)
 	}
@@ -1621,12 +1623,21 @@ func (s *Server) recordInstanceSession(key, backendSessionID string) {
 			continue
 		}
 		if len(next) >= maxTrackedServingSessions {
-			break
+			evicted = append(evicted, existing)
+			continue
 		}
 		next = append(next, existing)
 	}
 	m.recentSessionIDs = next
 	s.instanceMetrics[key] = m
+	s.mu.Unlock()
+	if len(evicted) > 0 {
+		if tracer := s.functionTracer.Load(); tracer != nil {
+			for _, sid := range evicted {
+				tracer.releaseSession(key + ":" + sid)
+			}
+		}
+	}
 }
 
 func (s *Server) removeInstanceSession(key, backendSessionID string) {
@@ -1634,28 +1645,29 @@ func (s *Server) removeInstanceSession(key, backendSessionID string) {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	m, ok := s.instanceMetrics[key]
-	if !ok || len(m.recentSessionIDs) == 0 {
-		return
-	}
-	next := make([]string, 0, len(m.recentSessionIDs))
-	removed := false
-	for _, existing := range m.recentSessionIDs {
-		if existing == backendSessionID {
-			removed = true
-			continue
+	if ok && len(m.recentSessionIDs) > 0 {
+		next := make([]string, 0, len(m.recentSessionIDs))
+		removed := false
+		for _, existing := range m.recentSessionIDs {
+			if existing == backendSessionID {
+				removed = true
+				continue
+			}
+			next = append(next, existing)
 		}
-		next = append(next, existing)
+		if removed {
+			if len(next) == 0 {
+				next = nil
+			}
+			m.recentSessionIDs = next
+			s.instanceMetrics[key] = m
+		}
 	}
-	if !removed {
-		return
+	s.mu.Unlock()
+	if tracer := s.functionTracer.Load(); tracer != nil {
+		tracer.releaseSession(key + ":" + backendSessionID)
 	}
-	if len(next) == 0 {
-		next = nil
-	}
-	m.recentSessionIDs = next
-	s.instanceMetrics[key] = m
 }
 
 func (s *Server) instanceSessionIDs(key string) []string {
@@ -1754,17 +1766,19 @@ func (s *Server) resetInstanceLatencyMetrics(key string) {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	m, ok := s.instanceMetrics[key]
-	if !ok {
-		return
+	if ok {
+		m.requests = 0
+		m.weightedDecodeMs = 0
+		m.weightedTokens = 0
+		m.lastMsPerToken = 0
+		m.recentSessionIDs = nil
+		s.instanceMetrics[key] = m
 	}
-	m.requests = 0
-	m.weightedDecodeMs = 0
-	m.weightedTokens = 0
-	m.lastMsPerToken = 0
-	m.recentSessionIDs = nil
-	s.instanceMetrics[key] = m
+	s.mu.Unlock()
+	if tracer := s.functionTracer.Load(); tracer != nil {
+		tracer.releaseSessionPrefix(key + ":")
+	}
 }
 
 func (s *Server) resetInstanceMetrics(key string) {
@@ -1772,8 +1786,11 @@ func (s *Server) resetInstanceMetrics(key string) {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	delete(s.instanceMetrics, key)
+	s.mu.Unlock()
+	if tracer := s.functionTracer.Load(); tracer != nil {
+		tracer.releaseSessionPrefix(key + ":")
+	}
 }
 
 // PeerMappingMethods helper for tests to directly query and inject mapping
