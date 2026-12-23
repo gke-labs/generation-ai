@@ -36,6 +36,15 @@ from .layers import (
     dequantize_fp8,
     fp8_linear,
 )
+from .qwen2_5 import (
+    Qwen2_5Attention,
+    Qwen2_5Cache,
+    Qwen2_5Config,
+    Qwen2_5DecoderLayer,
+    Qwen2_5ForCausalLM,
+    Qwen2_5Model,
+    load_qwen2_5_from_hf,
+)
 from .qwen4 import (
     FullAttention,
     GatedDeltaNet,
@@ -66,6 +75,12 @@ __all__ = [
     "NGramEmbedding",
     "PLELayer",
     "QSAIndexer",
+    "Qwen2_5Attention",
+    "Qwen2_5Cache",
+    "Qwen2_5Config",
+    "Qwen2_5DecoderLayer",
+    "Qwen2_5ForCausalLM",
+    "Qwen2_5Model",
     "Qwen4Cache",
     "Qwen4Config",
     "Qwen4ForCausalLM",
@@ -81,6 +96,7 @@ __all__ = [
     "dequantize_fp8",
     "fp8_linear",
     "load_direct_tensors",
+    "load_qwen2_5_from_hf",
     "load_qwen4_from_hf",
     "open_tensor_source",
     "set_module_tensor",
