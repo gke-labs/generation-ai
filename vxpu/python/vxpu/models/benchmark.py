@@ -35,6 +35,7 @@ import torch.nn as nn
 from .hf_loader import HF_DTYPES
 
 SCHEMA_VERSION: int = 1
+DEFAULT_VXPU_TIMEOUT_S: float = 600.0
 _GAP_EDGES: tuple[tuple[float, str], ...] = (
     (0.01, "<0.01"), (0.05, "0.01-0.05"), (0.1, "0.05-0.1"),
     (0.25, "0.1-0.25"), (0.5, "0.25-0.5"), (1.0, "0.5-1.0"), (2.0, "1.0-2.0"),
@@ -545,6 +546,12 @@ def _build_parser() -> argparse.ArgumentParser:
         p.add_argument("--dtype", default="bfloat16", choices=sorted(HF_DTYPES), help="Model compute dtype.")
         p.add_argument("--vxpu-router", default="", help="Optional router address when --device is vxpu.")
         p.add_argument("--vxpu-remote-device", default="cuda", help="Remote worker device when --device is vxpu.")
+        p.add_argument(
+            "--vxpu-timeout",
+            type=float,
+            default=DEFAULT_VXPU_TIMEOUT_S,
+            help="RPC timeout in seconds when --device is vxpu.",
+        )
         if name == "record":
             p.add_argument("--output", required=True, help="Output path for the gzip-compressed JSON golden trace.")
             p.add_argument("--prompt-ids", default="", help="Comma-separated token IDs (semicolon-separated for batches).")
@@ -577,6 +584,9 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"Invalid vxpu device index: {dev_str!r}")
     else:
         torch.device(dev_str)
+    vxpu_timeout = float(args.vxpu_timeout)
+    if not math.isfinite(vxpu_timeout) or vxpu_timeout <= 0.0:
+        raise ValueError(f"--vxpu-timeout must be a finite positive number, got {args.vxpu_timeout}")
 
     input_ids: torch.Tensor | None = None
     mask: torch.Tensor | None = None
@@ -598,7 +608,13 @@ def main(argv: list[str] | None = None) -> int:
         if is_vxpu:
             import torch_vxpu
 
-            stack.enter_context(torch_vxpu.connect(args.vxpu_router or None, device=str(args.vxpu_remote_device)))
+            stack.enter_context(
+                torch_vxpu.connect(
+                    args.vxpu_router or None,
+                    device=str(args.vxpu_remote_device),
+                    timeout=vxpu_timeout,
+                )
+            )
         device = torch.device(dev_str)
         model = load_qwen4_from_hf(str(args.model_dir), device=device, dtype=HF_DTYPES[str(args.dtype)])
         model.eval()

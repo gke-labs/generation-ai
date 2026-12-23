@@ -26,6 +26,7 @@ import os
 import tempfile
 from typing import Any, cast
 import unittest
+from unittest import mock
 
 import safetensors.torch as safetensors_torch
 import torch
@@ -358,6 +359,55 @@ class BenchmarkTest(unittest.TestCase):
             benchmark.main(["replay", "--model-dir", missing_model, "--trace", "/nonexistent/trace.json.gz", "--device", "vxpu_foo"])
         with self.assertRaises(ValueError):
             benchmark.main(["replay", "--model-dir", missing_model, "--trace", "/nonexistent/trace.json.gz", "--device", "vxpu:abc"])
+        for bad_timeout in ("0", "-5", "nan", "inf"):
+            with self.assertRaises(ValueError):
+                benchmark.main([
+                    "replay", "--model-dir", missing_model, "--trace", "/nonexistent/trace.json.gz",
+                    "--device", "vxpu", "--vxpu-timeout", bad_timeout,
+                ])
+
+    def test_cli_vxpu_timeout_default_and_override(self) -> None:
+        class _StopAfterConnect(Exception):
+            pass
+
+        calls: list[tuple[str | None, str, float]] = []
+
+        def fake_connect(router: str | None = None, *, device: str = "cpu", timeout: float = 30.0) -> Any:
+            calls.append((router, device, timeout))
+            raise _StopAfterConnect()
+
+        model = _build_tiny_model(seed=1)
+        prompt = torch.tensor([[1, 2, 3]], dtype=torch.long)
+        trace = benchmark.record_golden(model, prompt, num_steps=2, device=torch.device("cpu"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_path = os.path.join(tmp, "trace.json.gz")
+            benchmark.save_trace(trace, trace_path)
+            with mock.patch("torch_vxpu.connect", side_effect=fake_connect):
+                with self.assertRaises(_StopAfterConnect):
+                    benchmark.main([
+                        "replay", "--model-dir", tmp, "--trace", trace_path, "--device", "vxpu", "--compile",
+                    ])
+                with self.assertRaises(_StopAfterConnect):
+                    benchmark.main([
+                        "replay", "--model-dir", tmp, "--trace", trace_path, "--device", "vxpu",
+                        "--vxpu-router", "localhost:50051", "--vxpu-remote-device", "cpu", "--vxpu-timeout", "123.5",
+                    ])
+                with self.assertRaises(_StopAfterConnect):
+                    benchmark.main([
+                        "record", "--model-dir", tmp, "--output", os.path.join(tmp, "out.json.gz"),
+                        "--prompt-ids", "1,2,3", "--device", "vxpu", "--vxpu-timeout", "90",
+                    ])
+
+        self.assertGreaterEqual(benchmark.DEFAULT_VXPU_TIMEOUT_S, 600.0)
+        self.assertEqual(
+            calls,
+            [
+                (None, "cuda", benchmark.DEFAULT_VXPU_TIMEOUT_S),
+                ("localhost:50051", "cpu", 123.5),
+                (None, "cuda", 90.0),
+            ],
+        )
 
     def test_cli_record_replay_and_nonzero_exit_on_regression(self) -> None:
         ref_model = _build_tiny_model(seed=11)
