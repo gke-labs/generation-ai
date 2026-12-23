@@ -854,6 +854,27 @@ message GetSessionStatsRequest {
   string session_id = 1;
 }
 
+// FunctionCompileStatus reports the compilation outcome observed for a session
+// function.
+enum FunctionCompileStatus {
+  // FUNCTION_COMPILE_STATUS_UNSPECIFIED indicates an unset or unknown compile
+  // status, such as a serving step function whose compilation is managed
+  // outside DefineFunction.
+  FUNCTION_COMPILE_STATUS_UNSPECIFIED = 0;
+  // FUNCTION_COMPILE_STATUS_DISABLED indicates that compilation is not enabled
+  // for this function (for example, DefineFunctionRequest.compile is false).
+  FUNCTION_COMPILE_STATUS_DISABLED = 1;
+  // FUNCTION_COMPILE_STATUS_UNCOMPILED indicates that compilation is configured
+  // for this function, but no compiled execution has completed yet.
+  FUNCTION_COMPILE_STATUS_UNCOMPILED = 2;
+  // FUNCTION_COMPILE_STATUS_COMPILED indicates that the function executed
+  // through its compiled backend without falling back to eager execution.
+  FUNCTION_COMPILE_STATUS_COMPILED = 3;
+  // FUNCTION_COMPILE_STATUS_EAGER_FALLBACK indicates that compilation or
+  // compiled execution failed and the worker fell back to eager execution.
+  FUNCTION_COMPILE_STATUS_EAGER_FALLBACK = 4;
+}
+
 // FunctionStatsInfo reports execution statistics for one function in a session.
 // Latencies measure GPU stream-event duration on CUDA sessions and host wall
 // time on CPU and XLA sessions. The worker excludes failed calls and omits
@@ -890,6 +911,16 @@ message FunctionStatsInfo {
   // WarmMeanMs is the mean execution latency in milliseconds across all
   // completed warm calls, or 0 when WarmCallCount is 0.
   double warm_mean_ms = 11;
+  // CompileStatus reports whether the function ran compiled, stayed disabled or
+  // uncompiled, or fell back to eager execution.
+  FunctionCompileStatus compile_status = 12;
+  // CompileBackend names the compiler backend attempted or used for this
+  // function (for example "inductor", "openxla", "tpu", or "aoti"), or is empty
+  // when compilation is disabled or inapplicable.
+  string compile_backend = 13;
+  // CompileError holds a concise truncated error message when compilation or
+  // compiled execution fell back to eager execution, or is empty otherwise.
+  string compile_error = 14;
 }
 
 // TierOccupancyInfo reports live tensor handle count and byte occupancy for one
