@@ -89,3 +89,14 @@ func shapeLeadingMatch(got, ref []int64, last int64) bool {
 	return len(ref) > 0 && len(got) == len(ref) &&
 		slices.Equal(got[:len(ref)-1], ref[:len(ref)-1]) && got[len(got)-1] == last
 }
+
+func argIntEq(a *pb.OpArg, want int64) bool { i, ok := argInt(a); return ok && i == want }
+
+func isKind[T any](a *pb.OpArg) bool { _, ok := a.GetKind().(T); return a != nil && ok }
+
+func bindOpArgs(op *pb.FunctionOp, names ...string) ([]*pb.OpArg, bool) {
+	if op == nil {
+		return nil, false
+	}
+	return bindOp(op, op.GetOp(), 0, names...)
+}

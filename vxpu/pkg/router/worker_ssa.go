@@ -38,6 +38,21 @@ const (
 	peelViews
 	// peelCasts peels pure same-device dtype cast ops with matching non-negative shapes.
 	peelCasts
+	// peelFullSlice peels pure full-range same-shape aten.slice.Tensor ops.
+	peelFullSlice
+	// peelSameCopies peels pure same-shape aten.contiguous.default and aten.clone.default ops.
+	peelSameCopies
+	// peelShapeOps peels pure shape-changing view, reshape, unsqueeze, and expand ops.
+	peelShapeOps
+	// peelCrossBarrier permits stripTransparent to cross mutation barriers while still requiring pure nodes.
+	peelCrossBarrier
+
+	// peelIdentity peels same-shape aliases and full-range slices.
+	peelIdentity = peelAliases | peelFullSlice
+	// peelCopies adds same-shape contiguous and clone ops to peelIdentity.
+	peelCopies = peelIdentity | peelSameCopies
+	// peelShapes peels identity, copy, shape-changing, and pure cast ops.
+	peelShapes = peelCopies | peelShapeOps | peelCasts
 )
 
 var (
@@ -558,14 +573,19 @@ func (g *ssaGraph) alwaysAliases(from, target uint32) bool {
 	return true
 }
 
-// stripTransparent peels pure alias, view, or cast ops permitted by mode without
-// crossing a mutation barrier relative to at. It returns the base slot and the
-// peeled nodes from outermost to innermost.
+// stripTransparent peels pure alias, view, shape, or cast ops permitted by mode.
+// Unless peelCrossBarrier is set, peeling stops at mutation barriers relative to
+// at and fails closed when at is nil. It returns the base slot and peeled nodes
+// from outermost to innermost.
 func (g *ssaGraph) stripTransparent(slot uint32, at *ssaNode, mode ssaPeelMode) (uint32, []*ssaNode) {
 	var peeled []*ssaNode
 	for cur := slot; ; {
 		p := g.producer(cur)
-		if !g.noBarrierBetween(p, at) {
+		if mode&peelCrossBarrier != 0 {
+			if p == nil || !p.pure {
+				return cur, peeled
+			}
+		} else if !g.noBarrierBetween(p, at) {
 			return cur, peeled
 		}
 		src, ok := g.matchTransparentStep(p.op, cur, mode)
@@ -586,26 +606,99 @@ func (g *ssaGraph) matchTransparentStep(op *pb.FunctionOp, cur uint32, mode ssaP
 			return firstSlotArg(op)
 		}
 	}
-	if mode&peelAliases != 0 {
-		if src, ok := firstSlotArg(op); ok && len(op.GetKwargs()) == 0 {
-			switch op.GetOp() {
-			case "aten.alias.default", "aten.detach.default":
-				if len(op.GetArgs()) == 1 {
-					return src, true
-				}
-			case "aten.view.default", "aten.reshape.default":
-				if len(op.GetArgs()) == 2 && sameValidShape(g.meta(src), g.meta(cur), true) {
-					return src, true
-				}
-			}
-		}
-	}
 	if mode&peelCasts != 0 {
 		if src, ok := parsePureCast(op); ok && sameValidShape(g.meta(src), g.meta(cur), false) {
 			return src, true
 		}
 	}
+	src, ok := firstSlotArg(op)
+	if !ok {
+		return 0, false
+	}
+	inMeta, outMeta := g.meta(src), g.meta(cur)
+	same := sameValidShape(inMeta, outMeta, true)
+	if mode&peelAliases != 0 && same && len(op.GetKwargs()) == 0 {
+		switch op.GetOp() {
+		case "aten.alias.default", "aten.detach.default":
+			if len(op.GetArgs()) == 1 {
+				return src, true
+			}
+		case "aten.view.default", "aten.reshape.default":
+			if len(op.GetArgs()) == 2 {
+				return src, true
+			}
+		}
+	}
+	if mode&(peelFullSlice|peelSameCopies|peelShapeOps) != 0 && matchShapePeelStep(op, inMeta, outMeta, same, mode) {
+		return src, true
+	}
 	return 0, false
+}
+
+func matchShapePeelStep(op *pb.FunctionOp, inMeta, outMeta *pb.SlotMeta, same bool, mode ssaPeelMode) bool {
+	if mode&peelFullSlice != 0 && op.GetOp() == "aten.slice.Tensor" && same {
+		inS := inMeta.GetShape()
+		b, ok := bindOp(op, "aten.slice.Tensor", 0, "self", "dim", "start", "end", "step")
+		if ok && len(inS) > 0 {
+			d, okD := 0, true
+			if b[1] != nil {
+				d, okD = argNormDim(b[1], len(inS))
+			}
+			end, okEnd := argInt(b[3])
+			if okD && (isNoneArg(b[2]) || argIntEq(b[2], 0)) && (isNoneArg(b[3]) || (okEnd && end >= inS[d])) && (b[4] == nil || argIntEq(b[4], 1)) {
+				return true
+			}
+		}
+	}
+	if mode&peelSameCopies != 0 && same && len(op.GetArgs()) == 1 &&
+		(op.GetOp() == "aten.contiguous.default" || op.GetOp() == "aten.clone.default") &&
+		!slices.ContainsFunc(op.GetKwargs(), func(kw *pb.NamedOpArg) bool { return kw.GetName() != "memory_format" }) {
+		return true
+	}
+	if mode&peelShapeOps == 0 || inMeta == nil || outMeta == nil || inMeta.GetDtype() == "" || inMeta.GetDtype() != outMeta.GetDtype() {
+		return false
+	}
+	inS, outS := inMeta.GetShape(), outMeta.GetShape()
+	switch op.GetOp() {
+	case "aten.view.default", "aten.reshape.default":
+		return len(op.GetArgs()) == 2 && len(op.GetKwargs()) == 0
+	case "aten.unsqueeze.default":
+		b, ok := bindOp(op, "aten.unsqueeze.default", 0, "self", "dim")
+		if !ok || b[0] == nil || len(inS)+1 != len(outS) {
+			return false
+		}
+		d, okD := argNormDim(b[1], len(outS))
+		return okD && outS[d] == 1 && slices.Equal(inS[:d], outS[:d]) && slices.Equal(inS[d:], outS[d+1:])
+	case "aten.expand.default":
+		b, ok := bindOp(op, "aten.expand.default", 0, "self", "size", "implicit")
+		if !ok || b[0] == nil || b[1] == nil || len(inS) > len(outS) || (b[2] != nil && !isKind[*pb.OpArg_BoolVal](b[2])) {
+			return false
+		}
+		seq, okSeq := b[1].GetKind().(*pb.OpArg_SequenceVal)
+		if !okSeq || len(seq.SequenceVal.GetItems()) != len(outS) {
+			return false
+		}
+		off := len(outS) - len(inS)
+		for j, item := range seq.SequenceVal.GetItems() {
+			sz, okSz := argInt(item)
+			if !okSz {
+				return false
+			}
+			if j < off {
+				if sz < 0 || sz != outS[j] {
+					return false
+				}
+			} else if sz == -1 {
+				if inS[j-off] < 0 || inS[j-off] != outS[j] {
+					return false
+				}
+			} else if sz < 0 || sz != outS[j] || (inS[j-off] != 1 && inS[j-off] != outS[j]) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func sameValidShape(a, b *pb.SlotMeta, matchDtype bool) bool {
