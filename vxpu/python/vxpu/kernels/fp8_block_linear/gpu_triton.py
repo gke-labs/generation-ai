@@ -1,0 +1,197 @@
+# pyright: strict
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Fused Triton CUDA variant (gpu_triton) of vxpu::fp8_block_linear."""
+
+from typing import Any, Optional, cast
+
+import torch
+
+from .. import variant
+from .._triton_util import (
+    launch_device_context,
+    load_triton_kernel,
+    make_triton_applies,
+    register_triton_op,
+    require_cuda_triton,
+    wrap_triton,
+)
+from . import DEFAULT_BLOCK_K, DEFAULT_BLOCK_N, validate_fp8_block_linear_args
+
+_MIN_FP8_CAPABILITY: tuple[int, int] = (8, 9)
+
+_gemm_kernel: Any = load_triton_kernel(__package__, "fp8_block_gemm_kernel")
+_base_triton_applies = make_triton_applies(_gemm_kernel)
+
+
+def _applies(plan: Any, **ctx: Any) -> bool:
+    """Returns True when Triton, CUDA, and SM >= 8.9 FP8 hardware are available."""
+    if not _base_triton_applies(plan, **ctx):
+        return False
+    major, minor = torch.cuda.get_device_capability()
+    return (major, minor) >= _MIN_FP8_CAPABILITY
+
+
+def _select_gemm_blocks(
+    M: int | torch.SymInt, block_n: int, block_k: int, is_fp32: bool
+) -> tuple[int, int, int, bool, int]:
+    """Selects (BM, BN, BK, uniform_scale, num_stages) for tiled FP8 GEMM."""
+    if type(M) is not int:
+        bm = 32 if is_fp32 else 64
+    elif M <= 16:
+        bm = 16
+    elif M <= 32 or is_fp32:
+        bm = 32
+    else:
+        bm = 64
+
+    bn = 64
+    for candidate in (64, 32, 16):
+        if block_n % candidate == 0:
+            bn = candidate
+            break
+
+    bk_candidates = (32, 16) if is_fp32 else (64, 32, 16)
+    bk = bk_candidates[0]
+    for candidate in bk_candidates:
+        if block_k % candidate == 0:
+            bk = candidate
+            break
+
+    uniform_scale = (block_n % bn == 0) and (block_k % bk == 0)
+    num_stages = 2 if is_fp32 else 3
+    return bm, bn, bk, uniform_scale, num_stages
+
+
+def _launch_fp8_block_linear(
+    x2: torch.Tensor,
+    w_c: torch.Tensor,
+    sc_c: torch.Tensor,
+    bias_c: torch.Tensor | None,
+    y: torch.Tensor,
+    M: int | torch.SymInt,
+    N: int,
+    K: int,
+    sk: int,
+    block_n: int,
+    block_k: int,
+    *,
+    traced: bool,
+) -> None:
+    """Launches the fused block-scaled FP8 GEMM Triton kernel."""
+    has_bias = bias_c is not None
+    # Pass a read-only input tensor as dummy pointer when HAS_BIAS is False so
+    # wrap_triton never sees None or an aliased output buffer.
+    bias_arg = bias_c if bias_c is not None else sc_c
+
+    gemm_kernel: Any = wrap_triton(_gemm_kernel, traced=traced)
+    is_fp32 = x2.dtype == torch.float32
+    bm, bn, bk, uniform_scale, num_stages = _select_gemm_blocks(M, block_n, block_k, is_fp32)
+    grid = (((M + bm - 1) // bm) * ((N + bn - 1) // bn),)
+    gemm_kernel[grid](
+        x2,
+        w_c,
+        sc_c,
+        bias_arg,
+        y,
+        M,
+        N,
+        K,
+        sk,
+        BLOCK_N_SCALE=block_n,
+        BLOCK_K_SCALE=block_k,
+        BM=bm,
+        BN=bn,
+        BK=bk,
+        GROUP_M=8,
+        UNIFORM_SCALE=uniform_scale,
+        HAS_BIAS=has_bias,
+        IS_FP32=is_fp32,
+        num_warps=4,
+        num_stages=num_stages,
+    )
+
+
+def _run_fp8_block_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    bias: torch.Tensor | None,
+    block_n: int,
+    block_k: int,
+    *,
+    traced: bool = False,
+) -> torch.Tensor:
+    """Validates inputs and executes block-scaled FP8 linear eagerly or through wrap_triton."""
+    require_cuda_triton(x, _gemm_kernel)
+
+    K, N = validate_fp8_block_linear_args(x, weight, weight_scale_inv, bias, block_n, block_k)
+    is_2d = x.ndim == 2
+    x2 = x if is_2d else x.reshape(-1, K)
+    if not x2.is_contiguous():
+        x2 = x2.contiguous()
+    M: int | torch.SymInt = x2.shape[0]
+    y = torch.empty((M, N), dtype=x.dtype, device=x.device)
+    if type(M) is int and M == 0:
+        return y if is_2d else y.reshape(tuple(x.shape[:-1]) + (N,))
+
+    w_c = weight if weight.is_contiguous() else weight.contiguous()
+    sc_c = weight_scale_inv if weight_scale_inv.is_contiguous() else weight_scale_inv.contiguous()
+    bias_c = None if bias is None else (bias if bias.is_contiguous() else bias.contiguous())
+    sk = int(sc_c.shape[1])
+
+    with launch_device_context(x.device, traced=traced):
+        _launch_fp8_block_linear(
+            x2, w_c, sc_c, bias_c, y, M, N, K, sk, block_n, block_k, traced=traced
+        )
+    return y if is_2d else y.reshape(tuple(x.shape[:-1]) + (N,))
+
+
+@register_triton_op("vxpu_triton::fp8_block_linear")
+def _fp8_block_linear_triton_op(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    block_n: int,
+    block_k: int,
+) -> torch.Tensor:
+    return _run_fp8_block_linear(x, weight, weight_scale_inv, bias, block_n, block_k, traced=True)
+
+
+@variant(
+    when="fused Triton CUDA block-scaled FP8 linear applying weight_scale_inv in registers (SM >= 8.9)",
+    applies=_applies,
+)
+def gpu_triton(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    block_n: int = DEFAULT_BLOCK_N,
+    block_k: int = DEFAULT_BLOCK_K,
+    *,
+    tk: Any = None,
+) -> torch.Tensor:
+    """Computes block-scaled FP8 linear on CUDA without materializing dequantized weights in HBM."""
+    if tk is not None:
+        op_ns: Any = getattr(torch.ops, "vxpu_triton")
+        return cast(
+            torch.Tensor,
+            op_ns.fp8_block_linear(x, weight, weight_scale_inv, bias, int(block_n), int(block_k)),
+        )
+    return _run_fp8_block_linear(
+        x, weight, weight_scale_inv, bias, int(block_n), int(block_k), traced=False
+    )

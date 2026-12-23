@@ -166,7 +166,11 @@ def site_bytes(gm: Any, node: torch.fx.Node) -> plan_pb2.SiteBytes:
     out_val = node.meta.get("val")
     if out_val is not None:
         out_leaves, _ = pytree.tree_flatten(out_val)
-        activations += sum(t.numel() * t.element_size() for t in out_leaves if isinstance(t, torch.Tensor))
+        activations += sum(
+            t.numel() * t.element_size()
+            for t in out_leaves
+            if isinstance(t, torch.Tensor) and all(isinstance(d, int) for d in t.shape)
+        )
 
     return plan_pb2.SiteBytes(weights=weights, activations=activations, state=state)
 
