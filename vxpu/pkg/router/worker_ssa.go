@@ -316,6 +316,13 @@ func (g *ssaGraph) uses(slot uint32) []*ssaNode {
 	return out
 }
 
+func (g *ssaGraph) useCount(slot uint32) int {
+	if int(slot) >= len(g.slots) {
+		return 0
+	}
+	return len(g.slots[slot].uses)
+}
+
 func (g *ssaGraph) isGraphOutput(slot uint32) bool {
 	return int(slot) < len(g.slots) && g.slots[slot].outputCount > 0
 }
