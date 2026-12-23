@@ -1594,6 +1594,7 @@ class _CompiledFunction:
     output_input_aliases: tuple[frozenset[int], ...] = ()
     input_alias_groups: tuple[frozenset[int], ...] = ()
     passthrough_input_slots: tuple[int, ...] = ()
+    safe_reshape_ops: frozenset[int] = frozenset()
     device: torch.device = field(default_factory=_default_cpu_device)
     compile_mode: str = _COMPILE_MODE_DEFAULT
     has_while_loop: bool = False
@@ -4147,6 +4148,81 @@ def _merge_slot_origins(slot_origins: list[frozenset[int]], slots: Iterable[int]
             slot_origins[idx] = origins | merged
 
 
+_VIEW_TO_RESHAPE_OPS: frozenset[str] = frozenset({"aten.view.default", "aten._unsafe_view.default"})
+
+
+def _view_self_slot(op: _CompiledOp) -> int | None:
+    if op.args:
+        return op.args[0].slot
+    for name, arg in op.kwargs:
+        if name == "self":
+            return arg.slot
+    return None
+
+
+def _safe_reshape_op_indices(
+    ops: Sequence[_CompiledOp],
+    output_slots: Sequence[int],
+    total_inputs: int,
+    slot_origins: Sequence[frozenset[int]],
+    alias_children: Sequence[Sequence[int]],
+    written_slots: Iterable[int],
+) -> frozenset[int]:
+    """Returns view op indices that can safely lower as aten.reshape.default.
+
+    Inductor can assign different internal strides to earlier ops than eager
+    CUDA, which causes client-emitted aten.view.default and
+    aten._unsafe_view.default nodes to fail compilation. Lowering a view to
+    aten.reshape.default stays zero-copy when strides match. It preserves exact
+    semantics whenever no in-place mutation or function output can observe
+    storage aliasing across the view.
+    """
+    candidates = [
+        (op_idx, op.output_start)
+        for op_idx, op in enumerate(ops)
+        if op.op_name in _VIEW_TO_RESHAPE_OPS
+        and op.unpack_outputs == 0
+        and all(k in ("self", "size") for k, _ in op.kwargs)
+        and _view_self_slot(op) is not None
+    ]
+    if not candidates:
+        return frozenset()
+
+    mutated_origins = {origin for slot in written_slots for origin in slot_origins[slot]}
+    num_slots = len(slot_origins)
+    reaches_output = [False] * num_slots
+    outputs_by_origin: dict[int, set[int]] = {}
+    for out_slot in output_slots:
+        reaches_output[out_slot] = True
+        for origin in slot_origins[out_slot]:
+            outputs_by_origin.setdefault(origin, set()).add(out_slot)
+    for slot in range(num_slots - 1, -1, -1):
+        if not reaches_output[slot] and any(reaches_output[c] for c in alias_children[slot]):
+            reaches_output[slot] = True
+
+    safe: set[int] = set()
+    for op_idx, v_slot in candidates:
+        origins = slot_origins[v_slot]
+        if origins & mutated_origins:
+            continue
+        if reaches_output[v_slot]:
+            if any(o < total_inputs for o in origins):
+                continue
+            origin_outputs = {s for o in origins for s in outputs_by_origin.get(o, ())}
+            if len(origin_outputs) > 1:
+                downstream: set[int] = {v_slot}
+                stack = [v_slot]
+                while stack:
+                    for child in alias_children[stack.pop()]:
+                        if child not in downstream:
+                            downstream.add(child)
+                            stack.append(child)
+                if not origin_outputs.issubset(downstream):
+                    continue
+        safe.add(op_idx)
+    return frozenset(safe)
+
+
 def _validate_slot_meta(
     slot_meta_protos: Sequence[worker_pb2.SlotMeta],
     num_slots: int,
@@ -4372,6 +4448,8 @@ def _apply_while_loop_dataflow(
     defined_at: dict[int, int],
     last_use: dict[int, int],
     slot_origins: list[frozenset[int]],
+    alias_children: list[list[int]],
+    all_written_slots: set[int],
     mutated_inputs: set[int],
 ) -> tuple[_CompiledOp, int, bool]:
     """Propagates carried-state aliasing, mutations, and liveness for a WhileLoopOp."""
@@ -4391,29 +4469,41 @@ def _apply_while_loop_dataflow(
         slot_origins[wl.carried_slots[k]] | frozenset({num_slots + k})
         for k in range(num_carried)
     ]
+    carried_sources: list[set[int]] = [{wl.carried_slots[k]} for k in range(num_carried)]
     for _ in range(num_carried):
         changed = False
         for k in range(num_carried):
             updated = carried_origins[k]
+            src_updated = carried_sources[k]
             for local_idx in wl.body.output_input_aliases[k]:
                 if local_idx < num_carried:
                     updated = updated | carried_origins[local_idx]
+                    src_updated = src_updated | carried_sources[local_idx]
                 else:
-                    updated = updated | slot_origins[wl.invariant_slots[local_idx - num_carried]]
-            if updated != carried_origins[k]:
+                    inv_slot = wl.invariant_slots[local_idx - num_carried]
+                    updated = updated | slot_origins[inv_slot]
+                    src_updated = src_updated | {inv_slot}
+            if updated != carried_origins[k] or src_updated != carried_sources[k]:
                 carried_origins[k] = updated
+                carried_sources[k] = src_updated
                 changed = True
         if not changed:
             break
     for local_idx in wl.body.mutates_input_slots:
-        origins = (
-            carried_origins[local_idx]
-            if local_idx < num_carried
-            else slot_origins[used_slots[local_idx]]
-        )
+        if local_idx < num_carried:
+            origins = carried_origins[local_idx]
+            all_written_slots.update(carried_sources[local_idx])
+            all_written_slots.add(num_slots + local_idx)
+        else:
+            origins = slot_origins[used_slots[local_idx]]
+            all_written_slots.add(used_slots[local_idx])
         mutated_inputs.update(i for i in origins if i < total_inputs)
+    alias_children.extend([] for _ in range(num_carried))
     for k in range(num_carried):
-        defined_at[num_slots + k] = op_idx
+        out_slot = num_slots + k
+        defined_at[out_slot] = op_idx
+        for src_slot in carried_sources[k]:
+            alias_children[src_slot].append(out_slot)
         slot_origins.append(carried_origins[k])
     return op, num_slots + num_carried, wl.cond.deterministic and wl.body.deterministic
 
@@ -4439,6 +4529,8 @@ def _compile_subgraph(
     ops: list[_CompiledOp] = []
     # Track slot origins so writes through views taint inputs and XLA outputs link aliases.
     slot_origins: list[frozenset[int]] = [frozenset({i}) for i in range(total_inputs)]
+    alias_children: list[list[int]] = [[] for _ in range(total_inputs)]
+    all_written_slots: set[int] = set()
     mutated_inputs: set[int] = set()
     all_ops_deterministic = True
     has_while_loop = False
@@ -4458,7 +4550,16 @@ def _compile_subgraph(
                 depth,
             )
             op, num_slots, loop_det = _apply_while_loop_dataflow(
-                op_idx, op, total_inputs, num_slots, defined_at, last_use, slot_origins, mutated_inputs
+                op_idx,
+                op,
+                total_inputs,
+                num_slots,
+                defined_at,
+                last_use,
+                slot_origins,
+                alias_children,
+                all_written_slots,
+                mutated_inputs,
             )
             if not loop_det:
                 all_ops_deterministic = False
@@ -4488,8 +4589,20 @@ def _compile_subgraph(
             for kw_name, kw_arg in op.kwargs:
                 if kw_name in traits.write_kwarg_names:
                     _collect_compiled_arg_slots(kw_arg, written_slots)
+        all_written_slots.update(written_slots)
         produced = op.unpack_outputs if op.unpack_outputs > 0 else 1
-        if not traits.may_alias:
+        alias_children.extend([] for _ in range(produced))
+        if (
+            op.op_name in ("aten._unsafe_view", "aten._unsafe_view.default")
+            and not written_slots
+            and op.unpack_outputs == 0
+            and (src_slot := _view_self_slot(op)) is not None
+        ):
+            # aten._unsafe_view omits alias_info in its schema, so link its alias edge explicitly.
+            defined_at[op.output_start] = op_idx
+            alias_children[src_slot].append(op.output_start)
+            slot_origins.append(slot_origins[src_slot])
+        elif not traits.may_alias:
             if written_slots:
                 mutated_inputs.update(
                     i for s in written_slots for i in slot_origins[s] if i < total_inputs
@@ -4507,6 +4620,7 @@ def _compile_subgraph(
             )
             if conservative:
                 if written_slots:
+                    all_written_slots.update(used_slots)
                     mutated_inputs.update(
                         i for s in used_slots for i in slot_origins[s] if i < total_inputs
                     )
@@ -4518,6 +4632,8 @@ def _compile_subgraph(
                 )
                 for slot in range(op.output_start, op.output_start + produced):
                     defined_at[slot] = op_idx
+                    for src_slot in used_slots:
+                        alias_children[src_slot].append(slot)
                     slot_origins.append(out_origin)
             else:
                 schema_aliased = [
@@ -4547,6 +4663,7 @@ def _compile_subgraph(
                             for arg_sets, arg_slots in aliased_args:
                                 if _return_aliases_sets(ret, arg_sets):
                                     for src_slot in arg_slots:
+                                        alias_children[src_slot].append(slot)
                                         matched.update(slot_origins[src_slot])
                     slot_origins.append(frozenset(matched) if matched else frozenset({slot}))
         num_slots += produced
@@ -4587,6 +4704,9 @@ def _compile_subgraph(
         frozenset(o for o in origins if o < total_inputs) for origins in output_origins
     )
     passthrough_inputs = tuple(dict.fromkeys(slot for slot in output_slots if slot < total_inputs))
+    safe_reshape_ops = _safe_reshape_op_indices(
+        compiled_ops, output_slots, total_inputs, slot_origins, alias_children, all_written_slots
+    )
     return _CompiledFunction(
         name=name,
         num_inputs=num_inputs,
@@ -4602,6 +4722,7 @@ def _compile_subgraph(
         output_input_aliases=output_input_aliases,
         input_alias_groups=input_alias_groups,
         passthrough_input_slots=passthrough_inputs,
+        safe_reshape_ops=safe_reshape_ops,
         device=device,
         compile_mode=compile_mode,
         has_while_loop=has_while_loop,
@@ -4905,11 +5026,12 @@ def _build_fx_graph_module(
 ) -> torch.fx.GraphModule:
     """Builds an FX GraphModule for fn, lowering while_loop ops to higher_order.while_loop."""
     root = torch.nn.Module()
+    reshape_fn = resolve_aten_op("aten.reshape.default") if fn.safe_reshape_ops else None
     graph = torch.fx.Graph()
     step_node = graph.placeholder("loop_step") if max_iterations > 0 else None
     nodes: list[torch.fx.Node] = [graph.placeholder(f"in_{i}") for i in range(fn.total_inputs)]
     loop_seq = 0
-    for op in fn.ops:
+    for op_idx, op in enumerate(fn.ops):
         if op.while_loop is not None:
             _emit_fx_while_loop(root, graph, nodes, op.while_loop, loop_seq)
             loop_seq += 1
@@ -4918,8 +5040,15 @@ def _build_fx_graph_module(
         if op_fn is None:
             raise RuntimeError("compiled op missing callable")
         fx_args = tuple(_arg_to_fx(a, nodes) for a in op.args)
-        fx_kwargs = {k: _arg_to_fx(v, nodes) for k, v in op.kwargs}
-        node = graph.call_function(op_fn, args=fx_args, kwargs=fx_kwargs)
+        if reshape_fn is not None and op_idx in fn.safe_reshape_ops:
+            fx_fn = reshape_fn
+            fx_kwargs = {
+                ("shape" if k == "size" else k): _arg_to_fx(v, nodes) for k, v in op.kwargs
+            }
+        else:
+            fx_fn = op_fn
+            fx_kwargs = {k: _arg_to_fx(v, nodes) for k, v in op.kwargs}
+        node = graph.call_function(fx_fn, args=fx_args, kwargs=fx_kwargs)
         if op.unpack_outputs > 0:
             unpacked = graph.call_function(_unpack_op_outputs, args=(node, op.unpack_outputs))
             for offset in range(op.unpack_outputs):
