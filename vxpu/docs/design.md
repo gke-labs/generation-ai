@@ -1397,18 +1397,22 @@ rewriting routed serving session IDs (`modelKey:backendSessionID`) on
 `StreamOpen` and `StreamOpened`, enforcing session ownership for the life of
 the stream, updating session activity timestamps, and tearing down both
 directions cleanly when either side closes or fails. Before forwarding `DefineFunction`,
-the router runs a sound, shape- and dtype-checked Go fusion pass when
+the router runs a rule-driven Go SSA pattern-rewriting engine when
 `DefineFunctionRequest.slot_meta` is present and `kernel_catalog.json` provides
-a non-reference kernel body for the session's target device. It currently fuses
-residual addition (`aten.add.Tensor` with matching shapes, matching dtypes, and
-`alpha == 1`) feeding RMSNorm (`aten.rms_norm.default`) into
-`vxpu.fused_add_rmsnorm.default` (`unpack_outputs=2`), allowing reordering only
-across an explicit allowlist of known-pure intervening ops and leaving untyped
-or unsupported graphs untouched. When rewriting, the pass clones
-`DefineFunctionRequest.provenance` and assigns the fused op the RMSNorm op's
-`provenance_id`, or the add op's `provenance_id` when RMSNorm has none. The pass
-skips fusion when any provenance index is out of range or cyclic so
-`TensorWorker` rejects the request with `INVALID_ARGUMENT`. `TensorWorker`
+a non-reference kernel body for the session's target device. The engine
+validates provenance indices, slot counts, and SSA dominance up front so
+malformed or untyped requests pass through untouched for `TensorWorker` to
+reject. It builds producer-consumer def-use links and exposes `SlotMeta` along
+with barrier-aware view, alias, and cast helpers. It enforces mutation barriers
+and aliasing safety centrally using an explicit allowlist of known-pure ops.
+After rewriting, it prunes dead pure intermediate ops, remaps value and output
+slots cleanly, and preserves `Provenance`, `SlotMeta`, `Compile`, and
+`CompileMode`. Its first registered rule
+fuses residual addition (`aten.add.Tensor` with matching shapes, matching dtypes,
+and `alpha == 1`) feeding RMSNorm (`aten.rms_norm.default`) into
+`vxpu.fused_add_rmsnorm.default` (`unpack_outputs=2`). That rule assigns the
+fused op the RMSNorm op's `provenance_id`, or the add op's `provenance_id` when
+RMSNorm has none. `TensorWorker`
 treats provenance as advisory metadata. It validates all 1-based indices and
 scope acyclicity at `DefineFunction` time, excludes provenance from
 compiled-graph cache keys, and does not read provenance during `CallFunction`.

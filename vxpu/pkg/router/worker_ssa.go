@@ -1,0 +1,770 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package router
+
+import (
+	"slices"
+
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+)
+
+const (
+	maxFusionArgDepth = 32
+	maxRewritePasses  = 8
+)
+
+type ssaPeelMode uint8
+
+const (
+	// peelAliases peels pure shape-preserving alias ops (alias, detach, and same-shape view/reshape).
+	peelAliases ssaPeelMode = 1 << iota
+	// peelViews peels pure view, alias, reshape, and contiguous ops.
+	peelViews
+	// peelCasts peels pure same-device dtype cast ops with matching non-negative shapes.
+	peelCasts
+)
+
+var (
+	// pureOps allowlists pure, deterministic, non-mutating ops. Unlisted ops and
+	// ops carrying an "out" kwarg act as mutation barriers.
+	pureOps = map[string]bool{
+		"aten._to_copy.default": true, "aten.add.Scalar": true, "aten.add.Tensor": true,
+		"aten.addmm.default": true, "aten.alias.default": true, "aten.bmm.default": true,
+		"aten.cat.default": true, "aten.clone.default": true, "aten.contiguous.default": true,
+		"aten.detach.default": true, "aten.div.Scalar": true, "aten.div.Tensor": true,
+		"aten.embedding.default": true, "aten.expand.default": true, "aten.gelu.default": true,
+		"aten.layer_norm.default": true, "aten.linear.default": true, "aten.mean.dim": true,
+		"aten.mm.default": true, "aten.mul.Scalar": true, "aten.mul.Tensor": true,
+		"aten.neg.default": true, "aten.permute.default": true, "aten.pow.Tensor_Scalar": true,
+		"aten.relu.default": true, "aten.reshape.default": true, "aten.rms_norm.default": true,
+		"aten.rsqrt.default": true, "aten.silu.default": true, "aten.slice.Tensor": true,
+		"aten.sqrt.default": true, "aten.squeeze.default": true, "aten.squeeze.dim": true,
+		"aten.squeeze.dims": true, "aten.sub.Tensor": true, "aten.t.default": true,
+		"aten.to.dtype": true, "aten.to.dtype_layout": true, "aten.transpose.int": true,
+		"aten.unsqueeze.default": true, "aten.view.default": true,
+		"vxpu.fused_add_rmsnorm.default": true, "vxpu.fused_qk_norm_rope.default": true,
+		"vxpu.gqa_attention.default": true,
+	}
+
+	// alwaysAliasOps lists pure ops that always share storage with arg 0 and never copy.
+	alwaysAliasOps = map[string]bool{
+		"aten.alias.default": true, "aten.detach.default": true, "aten.expand.default": true,
+		"aten.permute.default": true, "aten.slice.Tensor": true, "aten.squeeze.default": true,
+		"aten.squeeze.dim": true, "aten.squeeze.dims": true, "aten.t.default": true,
+		"aten.transpose.int": true, "aten.unsqueeze.default": true, "aten.view.default": true,
+	}
+
+	pureCastKwargs = map[string]bool{"dtype": true, "non_blocking": true, "copy": true, "memory_format": true}
+)
+
+type ssaRewriteRule struct {
+	// catalogOp names the kernel_catalog.json op required on the target device, or empty.
+	catalogOp string
+	// opNames restricts match calls to listed ops, or empty for all pure ops.
+	opNames []string
+	// match inspects node and returns a candidate rewrite, or nil if unmatched.
+	match func(g *ssaGraph, node *ssaNode) *ssaRewrite
+}
+
+type ssaGraph struct {
+	// req is the immutable DefineFunctionRequest for this pass.
+	req *pb.DefineFunctionRequest
+	// numInputs is the count of function input slots occupying 0..numInputs-1.
+	numInputs uint32
+	// nodes holds one ssaNode per op in topological execution order.
+	nodes []ssaNode
+	// slots stores per-slot metadata, producer node index, and consumer indices.
+	slots []ssaSlotInfo
+}
+
+type ssaSlotInfo struct {
+	// meta is the static shape and dtype metadata for this slot.
+	meta *pb.SlotMeta
+	// producer is the index into ssaGraph.nodes defining this slot, or -1 for inputs.
+	producer int
+	// uses lists unique consumer indices into ssaGraph.nodes.
+	uses []int
+	// outputCount counts occurrences of this slot in req.OutputSlots.
+	outputCount int
+}
+
+type ssaNode struct {
+	// idx is this node's index in ssaGraph.nodes.
+	idx int
+	// op is the immutable protobuf operator from ssaGraph.req.
+	op *pb.FunctionOp
+	// outputs lists SSA slot IDs defined by this node in order.
+	outputs []uint32
+	// inputs lists deduplicated SSA slot IDs read by this node.
+	inputs []uint32
+	// pure reports whether op is allowlisted in pureOps without an "out" kwarg.
+	pure bool
+	// barrierEpoch groups consecutive pure nodes separated by no mutation barrier.
+	barrierEpoch int
+}
+
+type slotReplacement struct {
+	// oldSlot is the op-produced slot whose uses are redirected.
+	oldSlot uint32
+	// newSlot is the existing or newly emitted replacement slot.
+	newSlot uint32
+}
+
+type ssaNewOp struct {
+	// op is the replacement FunctionOp template.
+	op *pb.FunctionOp
+	// outputMeta holds static metadata for each slot produced by op.
+	outputMeta []*pb.SlotMeta
+	// tempStart is the first temporary slot ID assigned to op's outputs.
+	tempStart uint32
+}
+
+type ssaRewrite struct {
+	// anchor is the pure node before which replacement ops are inserted.
+	anchor *ssaNode
+	// matched lists existing nodes examined by the rule for barrier checks.
+	matched []*ssaNode
+	// ops lists replacement ops inserted in order before anchor.
+	ops []ssaNewOp
+	// replacements records slot redirections in deterministic order.
+	replacements []slotReplacement
+	// extReads caches deduplicated existing slots read by ops, filled by validateRewrite.
+	extReads []uint32
+	// nextSlot allocates temporary slot IDs starting at len(g.slots).
+	nextSlot uint32
+}
+
+type slotPassState struct {
+	// replaced reports whether an earlier rewrite in this pass redirected this slot.
+	replaced bool
+	// defIdx is the node index defining the replacement target (-1 for inputs).
+	defIdx int
+	// forwarded reports whether an earlier rewrite forwarded another slot to this slot.
+	forwarded bool
+	// earliestRead is 1 plus the smallest anchor index reading this slot, or 0 if unread.
+	earliestRead int
+}
+
+// newSSAGraph validates provenance, slot bounds, and SSA dominance, then builds
+// an immutable ssaGraph with def-use links and mutation barrier epochs.
+func newSSAGraph(req *pb.DefineFunctionRequest) (*ssaGraph, bool) {
+	ops, slotMeta := req.GetOps(), req.GetSlotMeta()
+	if len(ops) == 0 || len(slotMeta) == 0 || !provenanceValid(req) {
+		return nil, false
+	}
+	total, opStart := int64(req.GetNumInputs()), make([]int, len(ops))
+	for i, op := range ops {
+		if total > int64(len(slotMeta)) {
+			return nil, false
+		}
+		opStart[i] = int(total)
+		total += max(int64(op.GetUnpackOutputs()), 1)
+	}
+	if total != int64(len(slotMeta)) {
+		return nil, false
+	}
+	g := &ssaGraph{req: req, numInputs: req.GetNumInputs(), nodes: make([]ssaNode, len(ops)), slots: make([]ssaSlotInfo, len(slotMeta))}
+	for i, m := range slotMeta {
+		g.slots[i] = ssaSlotInfo{meta: m, producer: -1}
+	}
+	epoch := 0
+	for i, op := range ops {
+		inputs, ok := collectOpValueSlots(op, uint32(opStart[i]))
+		if !ok {
+			return nil, false
+		}
+		pure := isPureOp(op)
+		if !pure {
+			epoch++
+		}
+		outs := make([]uint32, max(int(op.GetUnpackOutputs()), 1))
+		for off := range outs {
+			outs[off] = uint32(opStart[i] + off)
+			g.slots[outs[off]].producer = i
+		}
+		g.nodes[i] = ssaNode{idx: i, op: op, outputs: outs, inputs: inputs, pure: pure, barrierEpoch: epoch}
+		for _, in := range inputs {
+			g.slots[in].uses = append(g.slots[in].uses, i)
+		}
+		if !pure {
+			epoch++
+		}
+	}
+	for _, s := range req.GetOutputSlots() {
+		if int(s) >= len(g.slots) {
+			return nil, false
+		}
+		g.slots[s].outputCount++
+	}
+	return g, true
+}
+
+func provenanceValid(req *pb.DefineFunctionRequest) bool {
+	p := req.GetProvenance()
+	nP, nT, nS := uint32(len(p.GetModulePaths())), uint32(len(p.GetModuleTypes())), uint32(len(p.GetSourceLocations()))
+	nM, nE := uint32(len(p.GetModules())), uint32(len(p.GetEntries()))
+	for i, sc := range p.GetModules() {
+		if sc.GetParentId() >= uint32(i+1) || sc.GetPathId() > nP || sc.GetTypeId() > nT {
+			return false
+		}
+	}
+	return !slices.ContainsFunc(p.GetEntries(), func(e *pb.OpProvenance) bool { return e.GetModuleId() > nM || e.GetSourceId() > nS }) &&
+		!slices.ContainsFunc(req.GetOps(), func(op *pb.FunctionOp) bool { return op.GetProvenanceId() > nE })
+}
+
+func isPureOp(op *pb.FunctionOp) bool {
+	return op != nil && pureOps[op.GetOp()] &&
+		!slices.ContainsFunc(op.GetKwargs(), func(kw *pb.NamedOpArg) bool { return kw.GetName() == "out" })
+}
+
+func isMayAliasOp(op *pb.FunctionOp) bool {
+	if !isPureOp(op) {
+		return false
+	}
+	n := op.GetOp()
+	return alwaysAliasOps[n] || n == "aten.contiguous.default" || n == "aten.reshape.default" || n == "aten.to.dtype" || n == "aten.to.dtype_layout"
+}
+
+func (g *ssaGraph) meta(slot uint32) *pb.SlotMeta {
+	if int(slot) >= len(g.slots) {
+		return nil
+	}
+	return g.slots[slot].meta
+}
+
+func (g *ssaGraph) producer(slot uint32) *ssaNode {
+	if int(slot) >= len(g.slots) || g.slots[slot].producer < 0 {
+		return nil
+	}
+	return &g.nodes[g.slots[slot].producer]
+}
+
+func (g *ssaGraph) uses(slot uint32) []*ssaNode {
+	if int(slot) >= len(g.slots) {
+		return nil
+	}
+	out := make([]*ssaNode, len(g.slots[slot].uses))
+	for i, idx := range g.slots[slot].uses {
+		out[i] = &g.nodes[idx]
+	}
+	return out
+}
+
+func (g *ssaGraph) isGraphOutput(slot uint32) bool {
+	return int(slot) < len(g.slots) && g.slots[slot].outputCount > 0
+}
+
+func (g *ssaGraph) definedBefore(slot uint32, n *ssaNode) bool {
+	return n != nil && int(slot) < len(g.slots) && (slot < g.numInputs || g.slots[slot].producer < n.idx)
+}
+
+func (g *ssaGraph) noBarrierBetween(a, b *ssaNode) bool {
+	return a != nil && b != nil && a.pure && b.pure && a.barrierEpoch == b.barrierEpoch
+}
+
+func (g *ssaGraph) alwaysAliases(from, target uint32) bool {
+	for cur := from; cur != target; {
+		p := g.producer(cur)
+		if p == nil || !isPureOp(p.op) || !alwaysAliasOps[p.op.GetOp()] {
+			return false
+		}
+		src, ok := firstSlotArg(p.op)
+		if !ok {
+			return false
+		}
+		cur = src
+	}
+	return true
+}
+
+// stripTransparent peels pure alias, view, or cast ops permitted by mode without
+// crossing a mutation barrier relative to at. It returns the base slot and the
+// peeled nodes from outermost to innermost.
+func (g *ssaGraph) stripTransparent(slot uint32, at *ssaNode, mode ssaPeelMode) (uint32, []*ssaNode) {
+	var peeled []*ssaNode
+	for cur := slot; ; {
+		p := g.producer(cur)
+		if !g.noBarrierBetween(p, at) {
+			return cur, peeled
+		}
+		src, ok := g.matchTransparentStep(p.op, cur, mode)
+		if !ok {
+			return cur, peeled
+		}
+		cur, peeled = src, append(peeled, p)
+	}
+}
+
+func (g *ssaGraph) matchTransparentStep(op *pb.FunctionOp, cur uint32, mode ssaPeelMode) (uint32, bool) {
+	if op.GetUnpackOutputs() != 0 {
+		return 0, false
+	}
+	if mode&peelViews != 0 {
+		n := op.GetOp()
+		if alwaysAliasOps[n] || n == "aten.contiguous.default" || n == "aten.reshape.default" {
+			return firstSlotArg(op)
+		}
+	}
+	if mode&peelAliases != 0 {
+		if src, ok := firstSlotArg(op); ok && len(op.GetKwargs()) == 0 {
+			switch op.GetOp() {
+			case "aten.alias.default", "aten.detach.default":
+				if len(op.GetArgs()) == 1 {
+					return src, true
+				}
+			case "aten.view.default", "aten.reshape.default":
+				if len(op.GetArgs()) == 2 && sameValidShape(g.meta(src), g.meta(cur), true) {
+					return src, true
+				}
+			}
+		}
+	}
+	if mode&peelCasts != 0 {
+		if src, ok := parsePureCast(op); ok && sameValidShape(g.meta(src), g.meta(cur), false) {
+			return src, true
+		}
+	}
+	return 0, false
+}
+
+func sameValidShape(a, b *pb.SlotMeta, matchDtype bool) bool {
+	return a != nil && b != nil && a.GetDtype() != "" && b.GetDtype() != "" &&
+		(!matchDtype || a.GetDtype() == b.GetDtype()) &&
+		!slices.ContainsFunc(a.GetShape(), func(d int64) bool { return d < 0 }) && slices.Equal(a.GetShape(), b.GetShape())
+}
+
+func firstSlotArg(op *pb.FunctionOp) (uint32, bool) {
+	if len(op.GetArgs()) > 0 {
+		if a, ok := op.GetArgs()[0].GetKind().(*pb.OpArg_ValueSlot); ok {
+			return a.ValueSlot, true
+		}
+	}
+	return 0, false
+}
+
+func parsePureCast(op *pb.FunctionOp) (uint32, bool) {
+	src, ok := firstSlotArg(op)
+	if !ok {
+		return 0, false
+	}
+	if op.GetOp() == "aten.to.dtype" {
+		return src, len(op.GetArgs()) <= 5 &&
+			!slices.ContainsFunc(op.GetKwargs(), func(kw *pb.NamedOpArg) bool { return !pureCastKwargs[kw.GetName()] })
+	}
+	if (op.GetOp() != "aten._to_copy.default" && op.GetOp() != "aten.to.dtype_layout") || len(op.GetArgs()) != 1 {
+		return 0, false
+	}
+	return src, !slices.ContainsFunc(op.GetKwargs(), func(kw *pb.NamedOpArg) bool {
+		if pureCastKwargs[kw.GetName()] {
+			return false
+		}
+		v := kw.GetValue()
+		_, isNone := v.GetKind().(*pb.OpArg_NoneVal)
+		isNone = isNone || v == nil || v.GetKind() == nil
+		switch kw.GetName() {
+		case "pin_memory":
+			b, ok := v.GetKind().(*pb.OpArg_BoolVal)
+			return !isNone && !(ok && !b.BoolVal)
+		case "layout":
+			l, ok := v.GetKind().(*pb.OpArg_LayoutVal)
+			return !isNone && !(ok && l.LayoutVal == "strided")
+		case "device":
+			d, ok := v.GetKind().(*pb.OpArg_DeviceVal)
+			return !isNone && !(ok && d.DeviceVal == "")
+		}
+		return true
+	})
+}
+
+func (g *ssaGraph) newRewrite(anchor *ssaNode, matched ...*ssaNode) *ssaRewrite {
+	return &ssaRewrite{anchor: anchor, matched: append([]*ssaNode(nil), matched...), nextSlot: uint32(len(g.slots))}
+}
+
+func (rw *ssaRewrite) emit(op *pb.FunctionOp, outputMeta ...*pb.SlotMeta) []uint32 {
+	start, n := rw.nextSlot, max(int(op.GetUnpackOutputs()), 1)
+	rw.ops = append(rw.ops, ssaNewOp{op: op, outputMeta: append([]*pb.SlotMeta(nil), outputMeta...), tempStart: start})
+	outs := make([]uint32, n)
+	for i := range n {
+		outs[i] = start + uint32(i)
+	}
+	rw.nextSlot += uint32(n)
+	return outs
+}
+
+func (rw *ssaRewrite) replaceSlot(oldSlot, newSlot uint32) {
+	if i := rw.replaceIndex(oldSlot); i >= 0 {
+		rw.replacements[i].newSlot = newSlot
+		return
+	}
+	rw.replacements = append(rw.replacements, slotReplacement{oldSlot: oldSlot, newSlot: newSlot})
+}
+
+func (rw *ssaRewrite) replaceIndex(oldSlot uint32) int {
+	return slices.IndexFunc(rw.replacements, func(r slotReplacement) bool { return r.oldSlot == oldSlot })
+}
+
+func (g *ssaGraph) validateRewrite(rw *ssaRewrite) bool {
+	if rw == nil || rw.anchor == nil || !rw.anchor.pure || len(rw.replacements) == 0 {
+		return false
+	}
+	epoch := rw.anchor.barrierEpoch
+	if slices.ContainsFunc(rw.matched, func(m *ssaNode) bool { return m == nil || !m.pure || m.barrierEpoch != epoch }) {
+		return false
+	}
+	existingSlots, maxProv := uint32(len(g.slots)), uint32(len(g.req.GetProvenance().GetEntries()))
+	rw.extReads = rw.extReads[:0]
+	for _, spec := range rw.ops {
+		if spec.op == nil || len(spec.outputMeta) != max(int(spec.op.GetUnpackOutputs()), 1) || spec.op.GetProvenanceId() > maxProv {
+			return false
+		}
+		inputs, ok := collectOpValueSlots(spec.op, spec.tempStart)
+		if !ok {
+			return false
+		}
+		for _, in := range inputs {
+			if in < existingSlots {
+				if rw.replaceIndex(in) >= 0 || !g.definedBefore(in, rw.anchor) {
+					return false
+				}
+				if !slices.Contains(rw.extReads, in) {
+					rw.extReads = append(rw.extReads, in)
+				}
+			}
+		}
+	}
+	return g.validateReplacements(rw, existingSlots, epoch)
+}
+
+func (g *ssaGraph) validateReplacements(rw *ssaRewrite, existingSlots uint32, epoch int) bool {
+	for _, r := range rw.replacements {
+		if r.oldSlot < g.numInputs || r.oldSlot >= existingSlots || r.newSlot == r.oldSlot ||
+			r.newSlot >= rw.nextSlot || rw.replaceIndex(r.newSlot) >= 0 {
+			return false
+		}
+		prod := g.producer(r.oldSlot)
+		if prod == nil || !prod.pure || prod.barrierEpoch != epoch {
+			return false
+		}
+		preservesAlias := false
+		if r.newSlot >= existingSlots {
+			if slices.ContainsFunc(g.uses(r.oldSlot), func(u *ssaNode) bool { return u.idx < rw.anchor.idx }) {
+				return false
+			}
+		} else {
+			if !g.definedBefore(r.newSlot, prod) {
+				return false
+			}
+			preservesAlias = g.alwaysAliases(r.oldSlot, r.newSlot)
+		}
+		if (isMayAliasOp(prod.op) || r.newSlot < existingSlots) && !preservesAlias && !g.safeToBreakAlias(r.oldSlot, rw) {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *ssaGraph) safeToBreakAlias(slot uint32, rw *ssaRewrite) bool {
+	queue, seen := []uint32{slot}, map[uint32]bool{slot: true}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if g.isGraphOutput(cur) {
+			return false
+		}
+		for _, u := range g.uses(cur) {
+			if u.pure && len(u.outputs) > 0 && !slices.ContainsFunc(u.outputs, func(o uint32) bool { return rw.replaceIndex(o) < 0 }) {
+				continue
+			}
+			if !u.pure || u.barrierEpoch != rw.anchor.barrierEpoch {
+				return false
+			}
+			if isMayAliasOp(u.op) && len(u.outputs) > 0 && !seen[u.outputs[0]] {
+				seen[u.outputs[0]] = true
+				queue = append(queue, u.outputs[0])
+			}
+		}
+	}
+	return true
+}
+
+// rewriteDefineFunctionWithRules runs rules over req until convergence (bounded
+// by maxRewritePasses), leaving req untouched when validation fails or no rule fires.
+func rewriteDefineFunctionWithRules(req *pb.DefineFunctionRequest, rules []ssaRewriteRule) (*pb.DefineFunctionRequest, int) {
+	if len(rules) == 0 {
+		return req, 0
+	}
+	cur, total := req, 0
+	for range maxRewritePasses {
+		g, ok := newSSAGraph(cur)
+		if !ok {
+			break
+		}
+		applied := collectPassRewrites(g, rules)
+		if len(applied) == 0 {
+			break
+		}
+		next, ok := rebuildGraph(g, applied)
+		if !ok {
+			return req, 0
+		}
+		cur, total = next, total+len(applied)
+	}
+	if total == 0 {
+		return req, 0
+	}
+	return cur, total
+}
+
+func collectPassRewrites(g *ssaGraph, rules []ssaRewriteRule) []*ssaRewrite {
+	existingSlots := uint32(len(g.slots))
+	claimedAnchor, state := make(map[int]bool), make(map[uint32]slotPassState)
+	var applied []*ssaRewrite
+	for i := range rules {
+		rule := &rules[i]
+		for nIdx := range g.nodes {
+			n := &g.nodes[nIdx]
+			if !n.pure || (len(rule.opNames) > 0 && !slices.Contains(rule.opNames, n.op.GetOp())) {
+				continue
+			}
+			rw := rule.match(g, n)
+			if !g.validateRewrite(rw) || claimedAnchor[rw.anchor.idx] {
+				continue
+			}
+			hasImpure := slices.ContainsFunc(rw.ops, func(o ssaNewOp) bool { return !isPureOp(o.op) })
+			if (hasImpure && len(applied) > 0) || !tryAcceptPassRewrite(g, rw, existingSlots, state) {
+				continue
+			}
+			claimedAnchor[rw.anchor.idx] = true
+			applied = append(applied, rw)
+			if hasImpure {
+				return applied
+			}
+		}
+	}
+	return applied
+}
+
+func tryAcceptPassRewrite(g *ssaGraph, rw *ssaRewrite, existingSlots uint32, state map[uint32]slotPassState) bool {
+	for _, in := range rw.extReads {
+		if st := state[in]; st.replaced && st.defIdx >= rw.anchor.idx {
+			return false
+		}
+	}
+	for _, r := range rw.replacements {
+		defIdx := rw.anchor.idx
+		if r.newSlot < existingSlots {
+			defIdx = g.slots[r.newSlot].producer
+		}
+		if st := state[r.oldSlot]; st.replaced || st.forwarded || (st.earliestRead > 0 && defIdx >= st.earliestRead-1) ||
+			(r.newSlot < existingSlots && state[r.newSlot].replaced) {
+			return false
+		}
+	}
+	for _, in := range rw.extReads {
+		st := state[in]
+		if st.earliestRead == 0 || rw.anchor.idx+1 < st.earliestRead {
+			st.earliestRead = rw.anchor.idx + 1
+		}
+		state[in] = st
+	}
+	for _, r := range rw.replacements {
+		stOld := state[r.oldSlot]
+		stOld.replaced, stOld.defIdx = true, rw.anchor.idx
+		if r.newSlot < existingSlots {
+			stOld.defIdx = g.slots[r.newSlot].producer
+			stNew := state[r.newSlot]
+			stNew.forwarded = true
+			state[r.newSlot] = stNew
+		}
+		state[r.oldSlot] = stOld
+	}
+	return true
+}
+
+func rebuildGraph(g *ssaGraph, applied []*ssaRewrite) (*pb.DefineFunctionRequest, bool) {
+	existingSlots, totalSlots := uint32(len(g.slots)), uint32(len(g.slots))
+	atAnchor, rwBase := make(map[int]*ssaRewrite, len(applied)), make(map[*ssaRewrite]uint32, len(applied))
+	redirect, extraUses := make(map[uint32]uint32), make(map[uint32]int)
+	for _, rw := range applied {
+		atAnchor[rw.anchor.idx], rwBase[rw] = rw, totalSlots
+		totalSlots += rw.nextSlot - existingSlots
+		for _, r := range rw.replacements {
+			dst := r.newSlot
+			if dst >= existingSlots {
+				dst = rwBase[rw] + (dst - existingSlots)
+			} else {
+				extraUses[dst]++
+			}
+			redirect[r.oldSlot] = dst
+		}
+		for _, in := range rw.extReads {
+			extraUses[in]++
+		}
+	}
+	dead := pruneDeadNodes(g, applied, redirect, extraUses)
+	slotMap, slotDefined := make([]uint32, totalSlots), make([]bool, totalSlots)
+	newMeta := make([]*pb.SlotMeta, 0, len(g.slots))
+	for i := range int(g.numInputs) {
+		slotMap[i], slotDefined[i] = uint32(i), true
+		newMeta = append(newMeta, proto.CloneOf(g.slots[i].meta))
+	}
+	resolve := func(s, base uint32) (uint32, bool) {
+		if s >= existingSlots {
+			s = base + (s - existingSlots)
+		} else if dst, ok := redirect[s]; ok {
+			s = dst
+		}
+		if int(s) >= len(slotDefined) || !slotDefined[s] {
+			return 0, false
+		}
+		return slotMap[s], true
+	}
+	newOps, ok := emitRebuiltOps(g, atAnchor, rwBase, dead, existingSlots, slotMap, slotDefined, &newMeta, resolve)
+	if !ok {
+		return nil, false
+	}
+	newOutputs := make([]uint32, len(g.req.GetOutputSlots()))
+	for i, s := range g.req.GetOutputSlots() {
+		mapped, ok := resolve(s, 0)
+		if !ok {
+			return nil, false
+		}
+		newOutputs[i] = mapped
+	}
+	return &pb.DefineFunctionRequest{
+		SessionId: g.req.GetSessionId(), Name: g.req.GetName(), NumInputs: g.req.GetNumInputs(),
+		Ops: newOps, OutputSlots: newOutputs, Compile: g.req.GetCompile(), SlotMeta: newMeta,
+		Provenance: proto.CloneOf(g.req.GetProvenance()), CompileMode: g.req.GetCompileMode(),
+	}, true
+}
+
+func emitRebuiltOps(
+	g *ssaGraph, atAnchor map[int]*ssaRewrite, rwBase map[*ssaRewrite]uint32, dead []bool,
+	existingSlots uint32, slotMap []uint32, slotDefined []bool, newMeta *[]*pb.SlotMeta,
+	resolve func(uint32, uint32) (uint32, bool),
+) ([]*pb.FunctionOp, bool) {
+	newOps := make([]*pb.FunctionOp, 0, len(g.nodes))
+	emit := func(op *pb.FunctionOp, base uint32, define func()) bool {
+		cloned := proto.CloneOf(op)
+		if !visitOpValueSlots(cloned, func(s *uint32) bool {
+			mapped, ok := resolve(*s, base)
+			if ok {
+				*s = mapped
+			}
+			return ok
+		}) {
+			return false
+		}
+		newOps = append(newOps, cloned)
+		define()
+		return true
+	}
+	for i := range g.nodes {
+		if rw := atAnchor[i]; rw != nil {
+			base := rwBase[rw]
+			for _, spec := range rw.ops {
+				if !emit(spec.op, base, func() {
+					for off, m := range spec.outputMeta {
+						slot := base + (spec.tempStart - existingSlots) + uint32(off)
+						slotMap[slot], slotDefined[slot] = uint32(len(*newMeta)), true
+						*newMeta = append(*newMeta, proto.CloneOf(m))
+					}
+				}) {
+					return nil, false
+				}
+			}
+		}
+		if !dead[i] && !emit(g.nodes[i].op, 0, func() {
+			for _, s := range g.nodes[i].outputs {
+				slotMap[s], slotDefined[s] = uint32(len(*newMeta)), true
+				*newMeta = append(*newMeta, proto.CloneOf(g.slots[s].meta))
+			}
+		}) {
+			return nil, false
+		}
+	}
+	return newOps, true
+}
+
+func pruneDeadNodes(g *ssaGraph, applied []*ssaRewrite, redirect map[uint32]uint32, extraUses map[uint32]int) []bool {
+	dead := make([]bool, len(g.nodes))
+	var worklist []int
+	for _, rw := range applied {
+		for _, r := range rw.replacements {
+			if p := g.slots[r.oldSlot].producer; p >= 0 {
+				worklist = append(worklist, p)
+			}
+		}
+		for _, m := range rw.matched {
+			worklist = append(worklist, m.idx)
+		}
+	}
+	for len(worklist) > 0 {
+		idx := worklist[len(worklist)-1]
+		worklist = worklist[:len(worklist)-1]
+		if dead[idx] || !g.nodes[idx].pure || slices.ContainsFunc(g.nodes[idx].outputs, func(out uint32) bool {
+			if _, replaced := redirect[out]; replaced {
+				return false
+			}
+			return extraUses[out] > 0 || g.isGraphOutput(out) ||
+				slices.ContainsFunc(g.slots[out].uses, func(u int) bool { return !dead[u] })
+		}) {
+			continue
+		}
+		dead[idx] = true
+		for _, in := range g.nodes[idx].inputs {
+			if p := g.slots[in].producer; p >= 0 && !dead[p] {
+				worklist = append(worklist, p)
+			}
+		}
+	}
+	return dead
+}
+
+func collectOpValueSlots(op *pb.FunctionOp, limit uint32) ([]uint32, bool) {
+	var slots []uint32
+	return slots, visitOpValueSlots(op, func(slot *uint32) bool {
+		if *slot >= limit {
+			return false
+		}
+		if !slices.Contains(slots, *slot) {
+			slots = append(slots, *slot)
+		}
+		return true
+	})
+}
+
+func visitOpValueSlots(op *pb.FunctionOp, fn func(*uint32) bool) bool {
+	var walk func(*pb.OpArg, int) bool
+	walk = func(arg *pb.OpArg, depth int) bool {
+		if arg == nil {
+			return true
+		}
+		if depth > maxFusionArgDepth {
+			return false
+		}
+		switch k := arg.GetKind().(type) {
+		case *pb.OpArg_ValueSlot:
+			return fn(&k.ValueSlot)
+		case *pb.OpArg_SequenceVal:
+			return !slices.ContainsFunc(k.SequenceVal.GetItems(), func(it *pb.OpArg) bool { return !walk(it, depth+1) })
+		}
+		return true
+	}
+	return !slices.ContainsFunc(op.GetArgs(), func(a *pb.OpArg) bool { return !walk(a, 0) }) &&
+		!slices.ContainsFunc(op.GetKwargs(), func(kw *pb.NamedOpArg) bool { return !walk(kw.GetValue(), 0) })
+}
