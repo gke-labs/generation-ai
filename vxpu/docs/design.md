@@ -1465,7 +1465,13 @@ front so malformed or untyped requests pass through untouched for
 mutation barriers and aliasing safety centrally using an explicit allowlist of
 known-pure ops. After rewriting, it prunes dead pure intermediate ops, remaps
 value and output slots cleanly, and preserves `Provenance`, `SlotMeta`,
-`Compile`, `CompileMode`, and `BoundInputHandles`. Its first registered rule
+`Compile`, `CompileMode`, and `BoundInputHandles`. Fixed-arity SSA DAG fusion
+rules declare `+ssa:rule` and `+ssa:pattern` structs for `ssarulegen`, which
+generates zero-reflection structural matchers and static `SSARuleDescriptor`
+metadata. Global or variadic compiler passes that require unbounded N-way
+fan-out grouping, arbitrary-depth reachability, or joint multi-member
+scheduling stay in plain Go so `ssarulegen` remains focused on fixed-arity
+patterns. Its first registered rule
 fuses residual addition (`aten.add.Tensor` with matching shapes, matching dtypes,
 and `alpha == 1`) feeding RMSNorm (`aten.rms_norm.default`) into
 `vxpu.fused_add_rmsnorm.default` (`unpack_outputs=2`). That rule assigns the

@@ -48,6 +48,11 @@ type horizontalMMMember struct {
 	n int64
 }
 
+// matchHorizontalMM fuses sibling aten.mm.default projections that share an
+// activation input. It stays in plain Go instead of a +ssa:rule struct because
+// its seed is a single aten.mm.default while the pass performs unbounded N-way
+// sibling grouping, arbitrary-depth bound-weight reachability, and joint
+// multi-member anchor scheduling.
 func matchHorizontalMM(g *ssaGraph, seed *ssaNode) *ssaRewrite {
 	if len(g.req.GetBoundInputHandles()) == 0 || hasWhileLoop(g.req.GetOps()) {
 		return nil
