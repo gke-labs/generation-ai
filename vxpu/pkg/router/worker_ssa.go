@@ -722,6 +722,21 @@ func sameValidShape(a, b *pb.SlotMeta, matchDtype bool) bool {
 		!slices.ContainsFunc(a.GetShape(), func(d int64) bool { return d < 0 }) && slices.Equal(a.GetShape(), b.GetShape())
 }
 
+func validMeta(m *pb.SlotMeta, rank int) bool {
+	return m != nil && m.GetDtype() != "" && len(m.GetShape()) == rank &&
+		!slices.ContainsFunc(m.GetShape(), func(d int64) bool { return d < 0 })
+}
+
+func normDim(d int64, rank int) int {
+	if d < 0 {
+		d += int64(rank)
+	}
+	if d < 0 || d >= int64(rank) {
+		return -1
+	}
+	return int(d)
+}
+
 func firstSlotArg(op *pb.FunctionOp) (uint32, bool) {
 	if len(op.GetArgs()) > 0 {
 		if a, ok := op.GetArgs()[0].GetKind().(*pb.OpArg_ValueSlot); ok {
