@@ -18,7 +18,7 @@
 
 The worker process runs under vxpu-agent supervision and serves the TensorWorker
 gRPC API over the agent-assigned endpoint. Each session owns tables of tensors,
-straight-line op-graph functions, and compiled .pt2 functions (AOTInductor
+op-graph functions, and compiled .pt2 functions (AOTInductor
 packages on CPU and CUDA, OpenXLA-compiled exported programs on XLA/TPU) on its
 target device and executes torch.ops.aten and torch.ops.vxpu operators under
 torch.no_grad().
@@ -1169,9 +1169,18 @@ class _CompiledArg:
 
 
 @dataclass(frozen=True)
+class _CompiledWhileLoop:
+    cond: _CompiledFunction
+    body: _CompiledFunction
+    carried_slots: tuple[int, ...]
+    invariant_slots: tuple[int, ...]
+    max_iterations: int
+
+
+@dataclass(frozen=True)
 class _CompiledOp:
     op_name: str
-    fn: Callable[..., object]
+    fn: Callable[..., object] | None
     args: tuple[_CompiledArg, ...]
     kwargs: tuple[tuple[str, _CompiledArg], ...]
     output_start: int
@@ -1179,6 +1188,7 @@ class _CompiledOp:
     release_slots: tuple[int, ...] = ()
     input_slots: tuple[int, ...] = ()
     provenance_id: int = 0
+    while_loop: _CompiledWhileLoop | None = None
 
 
 class _PackageDeviceError(Exception):
@@ -1299,7 +1309,7 @@ class _CompiledOpGraph:
     compiled: Callable[..., object]
     backend: str
     forward_code: types.CodeType | None = None
-    linecache_key: str | None = None
+    linecache_keys: tuple[str, ...] = ()
     use_cudagraphs: bool = False
 
 
@@ -1319,7 +1329,7 @@ class _CompiledGraphCacheEntry:
     compiled: Callable[..., object] | None
     backend: str
     forward_code: types.CodeType | None = None
-    linecache_key: str | None = None
+    linecache_keys: tuple[str, ...] = ()
     use_cudagraphs: bool = False
     define_aoti_dir: str = ""
     inductor_cache_dir: str = ""
@@ -1350,16 +1360,16 @@ class _CompiledGraphCacheEntry:
     def release_holder(self) -> None:
         """Drops one holder and releases Dynamo and AOTInductor state when the last holder leaves."""
         code: types.CodeType | None = None
-        linecache_key: str | None = None
+        linecache_keys: tuple[str, ...] = ()
         aoti_packages: list[CompiledPackageFunction] = []
         with self._ref_lock:
             self._holders -= 1
             if self._holders != 0:
                 return
             code = self.forward_code
-            linecache_key = self.linecache_key
+            linecache_keys = self.linecache_keys
             self.forward_code = None
-            self.linecache_key = None
+            self.linecache_keys = ()
             self.compiled = None
             self.warmed = False
             self.define_aoti_dir = ""
@@ -1371,7 +1381,7 @@ class _CompiledGraphCacheEntry:
         for pkg in aoti_packages:
             pkg.close()
         if code is not None:
-            _release_compiled_code(code, linecache_key=linecache_key)
+            _release_compiled_code(code, linecache_keys=linecache_keys)
 
     def invalidate(self) -> None:
         """Clears the compiled callable and evicts this entry from its owning cache.
@@ -1425,7 +1435,7 @@ def _build_compiled_graph_entry(
         compiled=compiled_graph.compiled,
         backend=compiled_graph.backend,
         forward_code=compiled_graph.forward_code,
-        linecache_key=compiled_graph.linecache_key,
+        linecache_keys=compiled_graph.linecache_keys,
         use_cudagraphs=compiled_graph.use_cudagraphs,
         on_invalidate=on_invalidate,
         _holders=holders,
@@ -1586,6 +1596,9 @@ class _CompiledFunction:
     passthrough_input_slots: tuple[int, ...] = ()
     device: torch.device = field(default_factory=_default_cpu_device)
     compile_mode: str = _COMPILE_MODE_DEFAULT
+    has_while_loop: bool = False
+    dynamic_input_slots: frozenset[int] = frozenset()
+    static_input_slots: frozenset[int] = frozenset()
     _compiled_entry: _CompiledGraphCacheEntry | None = None
     _compiled_succeeded: bool = False
     _bound_handle_set: frozenset[int] = field(default=frozenset(), init=False, repr=False)
@@ -1658,6 +1671,8 @@ class _CompiledFunction:
             if (
                 not inp.read_only
                 and idx not in mutated
+                and idx not in self.dynamic_input_slots
+                and idx not in self.static_input_slots
                 and getattr(inp.tensor, "_dynamo_static_input_type", None) is None
             ):
                 return True
@@ -1666,6 +1681,8 @@ class _CompiledFunction:
     def _mark_cudagraph_static_inputs(
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
+        *,
+        update_snapshot: bool = True,
     ) -> None:
         """Marks mutated, read-only, bound, and persistent inputs as unguarded static addresses."""
         for idx in self.mutates_input_slots:
@@ -1673,14 +1690,26 @@ class _CompiledFunction:
         prev_inputs = self._prev_cudagraph_inputs
         for idx, inp in enumerate(inputs):
             tensor = inp.tensor
-            if inp.read_only or idx >= self.num_inputs:
+            if inp.read_only or idx >= self.num_inputs or idx in self.static_input_slots:
                 _mark_unguarded_static(tensor)
+                continue
+            if idx in self.dynamic_input_slots:
                 continue
             if prev_inputs is not None and idx < len(prev_inputs):
                 prev_ref, prev_ptr = prev_inputs[idx]
                 if prev_ref() is tensor and prev_ptr == tensor.data_ptr():
                     _mark_unguarded_static(tensor)
-        self._prev_cudagraph_inputs = _snapshot_input_refs(inputs[: self.num_inputs])
+        if update_snapshot:
+            self._prev_cudagraph_inputs = _snapshot_input_refs(inputs[: self.num_inputs])
+
+    def commit_cudagraph_snapshot(
+        self,
+        inputs: Sequence[worker_memory.ResidentTensor],
+    ) -> None:
+        """Records input tensor identities for cross-call CUDA graph static classification."""
+        entry = self._compiled_entry
+        if entry is not None and entry.use_cudagraphs:
+            self._prev_cudagraph_inputs = _snapshot_input_refs(inputs[: self.num_inputs])
 
     def compile(
         self,
@@ -1693,13 +1722,36 @@ class _CompiledFunction:
     ) -> None:
         """Compiles the op graph for self.device, reusing compiled_cache when provided."""
         self._detach_compiled_entry()
+        backend = _compile_backend_for_device(self.device)
+        if not self.ops or not backend:
+            return
+        # On CPU and CUDA, compile each while_loop's cond and body subgraphs
+        # individually so the worker drives the loop on the host and supports
+        # reduce-overhead CUDA graphs and in-place KV-cache mutations in body.
+        # On XLA/TPU, compile the entire graph via higher_order.while_loop into
+        # native stablehlo.while.
+        if self.has_while_loop and backend == "inductor":
+            for op in self.ops:
+                if op.while_loop is not None:
+                    op.while_loop.cond.compile(
+                        compiled_cache,
+                        inductor_cache_dir=inductor_cache_dir,
+                        xla_cache_dir=xla_cache_dir,
+                        torchtpu_cache_dir=torchtpu_cache_dir,
+                        define_aoti_dir=define_aoti_dir,
+                    )
+                    op.while_loop.body.compile(
+                        compiled_cache,
+                        inductor_cache_dir=inductor_cache_dir,
+                        xla_cache_dir=xla_cache_dir,
+                        torchtpu_cache_dir=torchtpu_cache_dir,
+                        define_aoti_dir=define_aoti_dir,
+                    )
+            return
         if compiled_cache is not None:
             self._compiled_entry = compiled_cache.get_or_compile(
                 self, self.device, define_aoti_dir=define_aoti_dir
             )
-            return
-        backend = _compile_backend_for_device(self.device)
-        if not self.ops or not backend:
             return
         use_cudagraphs = _uses_inductor_cudagraphs(self.device, self.compile_mode)
         self._compiled_entry = _build_compiled_graph_entry(
@@ -1727,6 +1779,48 @@ class _CompiledFunction:
         for idx, entry in enumerate(inputs):
             slots[idx] = _SlotValue(value=entry.tensor, read_only=entry.read_only)
         for op_idx, op in enumerate(self.ops):
+            if op.while_loop is not None:
+                wl = op.while_loop
+                loop_entries = [slots[s] for s in (*wl.carried_slots, *wl.invariant_slots)]
+                ro_flags = [e.read_only for e in loop_entries]
+                n_carried = len(wl.carried_slots)
+                for _ in range(n_carried):
+                    changed = False
+                    for k in range(n_carried):
+                        if not ro_flags[k] and any(ro_flags[src] for src in wl.body.output_input_aliases[k]):
+                            ro_flags[k] = True
+                            changed = True
+                    if not changed:
+                        break
+                ro_ref = next(
+                    (e.value for e in loop_entries if e.read_only and isinstance(e.value, torch.Tensor)),
+                    None,
+                )
+                body_inputs = [
+                    worker_memory.ResidentTensor(
+                        tensor=(
+                            e.value
+                            if isinstance(e.value, torch.Tensor)
+                            else (ro_ref if is_ro and ro_ref is not None else torch.empty(0))
+                        ),
+                        read_only=is_ro,
+                    )
+                    for e, is_ro in zip(loop_entries, ro_flags, strict=True)
+                ]
+                try:
+                    wl.body.validate_inputs(body_inputs)
+                except _ReadOnlyTensorError as e:
+                    raise _ReadOnlyTensorError(f"op[{op_idx}] (while_loop.body): {e}") from e
+                for offset in range(n_carried):
+                    if ro_flags[offset]:
+                        val = loop_entries[offset].value
+                        slots[op.output_start + offset] = _SlotValue(
+                            value=val if isinstance(val, torch.Tensor) else ro_ref, read_only=True
+                        )
+                continue
+            op_fn = op.fn
+            if op_fn is None:
+                continue
             ro_tensors: list[torch.Tensor] = []
             args = [a.eval_with_ro(slots, ro_tensors) for a in op.args]
             kwargs = {k: v.eval_with_ro(slots, ro_tensors) for k, v in op.kwargs}
@@ -1734,7 +1828,7 @@ class _CompiledFunction:
                 continue
             try:
                 return_aliasing = _reject_read_only_mutation(
-                    op.op_name, op.fn, args, kwargs, ro_tensors
+                    op.op_name, op_fn, args, kwargs, ro_tensors
                 )
             except _ReadOnlyTensorError as e:
                 raise _ReadOnlyTensorError(f"op[{op_idx}] ({op.op_name}): {e}") from e
@@ -1746,22 +1840,28 @@ class _CompiledFunction:
             elif return_aliasing.any_may_alias():
                 slots[op.output_start] = ro_slot
 
-    def _execute_with_compile_info(
+    def execute_with_compile_info(
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
+        *,
+        update_cudagraph_snapshot: bool = True,
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
         entry = self._compiled_entry
         if entry is None or not entry.is_active:
             self._detach_compiled_entry()
+            if self.has_while_loop:
+                return _execute_function_with_compile_info(self, inputs)
             return execute_function(self, inputs), False
         self.validate_inputs(inputs)
-        return self._execute_compiled(entry, inputs)
+        return self._execute_compiled(
+            entry, inputs, update_cudagraph_snapshot=update_cudagraph_snapshot
+        )
 
     def execute(
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
     ) -> list[worker_memory.ResidentTensor]:
-        return self._execute_with_compile_info(inputs)[0]
+        return self.execute_with_compile_info(inputs)[0]
 
     def _try_execute_aoti(
         self,
@@ -1869,6 +1969,8 @@ class _CompiledFunction:
         self,
         entry: _CompiledGraphCacheEntry,
         inputs: Sequence[worker_memory.ResidentTensor],
+        *,
+        update_cudagraph_snapshot: bool = True,
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
         compiled_or_waited = False
         if entry.define_aoti_dir:
@@ -1893,7 +1995,7 @@ class _CompiledFunction:
                             entry.compiled = compiled_graph.compiled
                             entry.backend = compiled_graph.backend
                             entry.forward_code = compiled_graph.forward_code
-                            entry.linecache_key = compiled_graph.linecache_key
+                            entry.linecache_keys = compiled_graph.linecache_keys
                             entry.use_cudagraphs = compiled_graph.use_cudagraphs
                         else:
                             self._detach_compiled_entry()
@@ -1934,7 +2036,8 @@ class _CompiledFunction:
             and self._has_unclassified_cudagraph_inputs(inputs)
         ):
             outputs = execute_function(self, inputs)
-            self._prev_cudagraph_inputs = _snapshot_input_refs(inputs[: self.num_inputs])
+            if update_cudagraph_snapshot:
+                self._prev_cudagraph_inputs = _snapshot_input_refs(inputs[: self.num_inputs])
             return outputs, compiled_or_waited
 
         def _invoke(compiled: Callable[..., object]) -> object:
@@ -1950,7 +2053,9 @@ class _CompiledFunction:
                     # unguarded static addresses. Inductor cudagraph_trees then
                     # captures in-place mutations and skips per-call copies for
                     # persistent weights.
-                    self._mark_cudagraph_static_inputs(inputs)
+                    self._mark_cudagraph_static_inputs(
+                        inputs, update_snapshot=update_cudagraph_snapshot
+                    )
                     with _CUDAGRAPH_LOCK:
                         torch.compiler.cudagraph_mark_step_begin()
                         out = compiled(*(e.tensor for e in inputs))
@@ -2029,14 +2134,14 @@ class _CompiledFunction:
             if entry.is_active:
                 if has_bound_cache:
                     return _execute_with_bound_entries(
-                        self._execute_with_compile_info,
+                        self.execute_with_compile_info,
                         input_handles[: self.num_inputs],
                         bound_entries,
                         prefetcher,
                         input_skeys,
                     )
                 return _execute_all_inputs_with_prefetch(
-                    self._execute_with_compile_info, input_handles, prefetcher, input_skeys
+                    self.execute_with_compile_info, input_handles, prefetcher, input_skeys
                 )
             self._detach_compiled_entry()
         slots: list[_SlotValue] = [_EMPTY_SLOT] * self.num_slots
@@ -2088,6 +2193,8 @@ class _CompiledFunction:
                 prefetcher.schedule(step_handles(num_ops))
                 load_input_slots(self.passthrough_input_slots)
 
+            if self.has_while_loop:
+                return _run_function_ops_with_compile_info(self, slots, before_op, after_ops)
             return _run_function_ops(self, slots, before_op, after_ops), False
         finally:
             slots.clear()
@@ -2095,6 +2202,10 @@ class _CompiledFunction:
     def close(self) -> None:
         self._detach_bound_cache()
         self._detach_compiled_entry()
+        for op in self.ops:
+            if op.while_loop is not None:
+                op.while_loop.cond.close()
+                op.while_loop.body.close()
 
 
 def _abort_if_protected(
@@ -4066,6 +4177,35 @@ def _validate_slot_meta(
     return tuple(validated)
 
 
+_MAX_SUBGRAPH_DEPTH: int = 16
+
+
+def _validate_op_provenance_ids(
+    ops: Sequence[worker_pb2.FunctionOp],
+    num_entries: int,
+    prefix: str = "ops",
+    depth: int = 0,
+) -> None:
+    if depth > _MAX_SUBGRAPH_DEPTH:
+        return
+    for op_idx, op_proto in enumerate(ops):
+        prov_id = int(op_proto.provenance_id)
+        if prov_id > num_entries:
+            raise ValueError(
+                f"{prefix}[{op_idx}].provenance_id={prov_id} out of range (max {num_entries})"
+            )
+        if op_proto.HasField("while_loop"):
+            wl = op_proto.while_loop
+            if wl.HasField("cond"):
+                _validate_op_provenance_ids(
+                    wl.cond.ops, num_entries, f"{prefix}[{op_idx}].while_loop.cond.ops", depth + 1
+                )
+            if wl.HasField("body"):
+                _validate_op_provenance_ids(
+                    wl.body.ops, num_entries, f"{prefix}[{op_idx}].while_loop.body.ops", depth + 1
+                )
+
+
 def _validate_provenance(
     request: worker_pb2.DefineFunctionRequest,
 ) -> _FunctionProvenance | None:
@@ -4112,12 +4252,7 @@ def _validate_provenance(
                 )
             entries.append(_OpProvenance(module_id=module_id, source_id=source_id))
 
-    for op_idx, op_proto in enumerate(request.ops):
-        prov_id = int(op_proto.provenance_id)
-        if prov_id > num_entries:
-            raise ValueError(
-                f"ops[{op_idx}].provenance_id={prov_id} out of range (max {num_entries})"
-            )
+    _validate_op_provenance_ids(request.ops, num_entries)
 
     if prov is None or not (num_paths or num_types or num_sources or num_modules or num_entries):
         return None
@@ -4130,26 +4265,173 @@ def _validate_provenance(
     )
 
 
-def compile_function(
-    request: worker_pb2.DefineFunctionRequest,
+def _compile_while_loop_op(
+    op_idx: int,
+    op_proto: worker_pb2.FunctionOp,
+    outer_num_inputs: int,
+    outer_total_inputs: int,
+    num_slots: int,
     device: torch.device,
+    compile_mode: str,
+    parent_name: str,
+    depth: int,
+) -> _CompiledOp:
+    if op_proto.op or op_proto.args or op_proto.kwargs:
+        raise ValueError(f"op[{op_idx}]: while_loop op must not set op, args, or kwargs")
+    wl = op_proto.while_loop
+    if not wl.HasField("cond") or not wl.HasField("body"):
+        raise ValueError(f"op[{op_idx}] (while_loop): cond and body subgraphs are required")
+    carried_slots = tuple(int(s) for s in wl.carried_slots)
+    invariant_slots = tuple(int(s) for s in wl.invariant_slots)
+    if not carried_slots:
+        raise ValueError(f"op[{op_idx}] (while_loop): carried_slots must be non-empty")
+    avail = f"0..{num_slots - 1}" if num_slots > 0 else "none"
+    for field_name, slot_list in (("carried_slots", carried_slots), ("invariant_slots", invariant_slots)):
+        for idx, slot in enumerate(slot_list):
+            if slot < 0 or slot >= num_slots:
+                raise ValueError(
+                    f"op[{op_idx}] (while_loop): {field_name}[{idx}]={slot} out of range (available slots: {avail})"
+                )
+    num_carried = len(carried_slots)
+    unpack = int(op_proto.unpack_outputs)
+    if unpack not in (0, num_carried):
+        raise ValueError(
+            f"op[{op_idx}] (while_loop): unpack_outputs={unpack} must be 0 or match len(carried_slots)={num_carried}"
+        )
+    expected_inputs = num_carried + len(invariant_slots)
+    label = parent_name or "<unnamed>"
+
+    def _compile_part(
+        role: str, sub: worker_pb2.FunctionSubgraph, expected_outputs: int, sub_mode: str
+    ) -> _CompiledFunction:
+        if int(sub.num_inputs) != expected_inputs:
+            raise ValueError(
+                f"op[{op_idx}] (while_loop.{role}): num_inputs={sub.num_inputs} does not match "
+                f"carried+invariant count {expected_inputs}"
+            )
+        if len(sub.output_slots) != expected_outputs:
+            raise ValueError(
+                f"op[{op_idx}] (while_loop.{role}): expected {expected_outputs} output_slots, "
+                f"got {len(sub.output_slots)}"
+            )
+        try:
+            return _compile_subgraph(
+                name=f"{label}.while_{role}_{op_idx}",
+                num_inputs=int(sub.num_inputs),
+                op_protos=sub.ops,
+                output_slot_protos=sub.output_slots,
+                slot_meta_protos=sub.slot_meta,
+                device=device,
+                compile_mode=sub_mode,
+                depth=depth + 1,
+            )
+        except ValueError as e:
+            raise ValueError(f"op[{op_idx}] (while_loop.{role}): {e}") from e
+
+    cond_fn = _compile_part("cond", wl.cond, 1, _COMPILE_MODE_DEFAULT)
+    if cond_fn.mutates_input_slots:
+        raise ValueError(f"op[{op_idx}] (while_loop.cond): cond subgraph must not mutate inputs")
+    body_fn = _compile_part("body", wl.body, num_carried, compile_mode)
+    # Carried slots and invariants produced by pre-loop ops change addresses
+    # across iterations or calls, so keep them dynamic unless mutated in place.
+    # Bound outer session handles passed as invariants stay static immediately.
+    dynamic_slots = set(range(num_carried))
+    static_slots: set[int] = set()
+    for inv_idx, slot in enumerate(invariant_slots):
+        body_slot = num_carried + inv_idx
+        if slot >= outer_total_inputs:
+            dynamic_slots.add(body_slot)
+        elif slot >= outer_num_inputs:
+            static_slots.add(body_slot)
+    body_fn.dynamic_input_slots = frozenset(dynamic_slots) - frozenset(body_fn.mutates_input_slots)
+    body_fn.static_input_slots = frozenset(static_slots)
+
+    return _CompiledOp(
+        op_name="",
+        fn=None,
+        args=(),
+        kwargs=(),
+        output_start=num_slots,
+        unpack_outputs=num_carried,
+        provenance_id=int(op_proto.provenance_id),
+        while_loop=_CompiledWhileLoop(
+            cond=cond_fn,
+            body=body_fn,
+            carried_slots=carried_slots,
+            invariant_slots=invariant_slots,
+            max_iterations=int(wl.max_iterations),
+        ),
+    )
+
+
+def _apply_while_loop_dataflow(
+    op_idx: int,
+    op: _CompiledOp,
+    total_inputs: int,
+    num_slots: int,
+    defined_at: dict[int, int],
+    last_use: dict[int, int],
+    slot_origins: list[frozenset[int]],
+    mutated_inputs: set[int],
+) -> tuple[_CompiledOp, int, bool]:
+    """Propagates carried-state aliasing, mutations, and liveness for a WhileLoopOp."""
+    wl = op.while_loop
+    assert wl is not None
+    used_slots = [*wl.carried_slots, *wl.invariant_slots]
+    op = replace(
+        op,
+        input_slots=tuple(dict.fromkeys(slot for slot in used_slots if slot < total_inputs)),
+    )
+    for slot in used_slots:
+        last_use[slot] = op_idx
+    for group in wl.body.input_alias_groups:
+        _merge_slot_origins(slot_origins, [used_slots[j] for j in group])
+    num_carried = len(wl.carried_slots)
+    carried_origins: list[frozenset[int]] = [
+        slot_origins[wl.carried_slots[k]] | frozenset({num_slots + k})
+        for k in range(num_carried)
+    ]
+    for _ in range(num_carried):
+        changed = False
+        for k in range(num_carried):
+            updated = carried_origins[k]
+            for local_idx in wl.body.output_input_aliases[k]:
+                if local_idx < num_carried:
+                    updated = updated | carried_origins[local_idx]
+                else:
+                    updated = updated | slot_origins[wl.invariant_slots[local_idx - num_carried]]
+            if updated != carried_origins[k]:
+                carried_origins[k] = updated
+                changed = True
+        if not changed:
+            break
+    for local_idx in wl.body.mutates_input_slots:
+        origins = (
+            carried_origins[local_idx]
+            if local_idx < num_carried
+            else slot_origins[used_slots[local_idx]]
+        )
+        mutated_inputs.update(i for i in origins if i < total_inputs)
+    for k in range(num_carried):
+        defined_at[num_slots + k] = op_idx
+        slot_origins.append(carried_origins[k])
+    return op, num_slots + num_carried, wl.cond.deterministic and wl.body.deterministic
+
+
+def _compile_subgraph(
     *,
-    compiled_cache: _CompiledGraphCache | None = None,
-    inductor_cache_dir: str = "",
-    xla_cache_dir: str = "",
-    torchtpu_cache_dir: str = "",
-    define_aoti_dir: str = "",
+    name: str,
+    num_inputs: int,
+    op_protos: Sequence[worker_pb2.FunctionOp],
+    output_slot_protos: Sequence[int],
+    slot_meta_protos: Sequence[worker_pb2.SlotMeta],
+    device: torch.device,
+    compile_mode: str,
+    bound_input_handles: tuple[int, ...] = (),
+    depth: int = 0,
 ) -> _CompiledFunction:
-    """Validates and compiles a DefineFunctionRequest into an executable op graph."""
-    compile_mode = _normalize_compile_mode(request.compile_mode)
-    num_inputs = int(request.num_inputs)
-    bound_input_handles_list: list[int] = []
-    for idx, raw_handle in enumerate(request.bound_input_handles):
-        h = int(raw_handle)
-        if h == 0:
-            raise ValueError(f"bound_input_handles[{idx}] must be non-zero")
-        bound_input_handles_list.append(h)
-    bound_input_handles = tuple(bound_input_handles_list)
+    if depth > _MAX_SUBGRAPH_DEPTH:
+        raise ValueError(f"while_loop nesting depth exceeds maximum {_MAX_SUBGRAPH_DEPTH}")
     total_inputs = num_inputs + len(bound_input_handles)
     num_slots = total_inputs
     defined_at: dict[int, int] = {}
@@ -4159,17 +4441,41 @@ def compile_function(
     slot_origins: list[frozenset[int]] = [frozenset({i}) for i in range(total_inputs)]
     mutated_inputs: set[int] = set()
     all_ops_deterministic = True
+    has_while_loop = False
 
-    for op_idx, op_proto in enumerate(request.ops):
+    for op_idx, op_proto in enumerate(op_protos):
+        if op_proto.HasField("while_loop"):
+            has_while_loop = True
+            op = _compile_while_loop_op(
+                op_idx,
+                op_proto,
+                num_inputs,
+                total_inputs,
+                num_slots,
+                device,
+                compile_mode,
+                name,
+                depth,
+            )
+            op, num_slots, loop_det = _apply_while_loop_dataflow(
+                op_idx, op, total_inputs, num_slots, defined_at, last_use, slot_origins, mutated_inputs
+            )
+            if not loop_det:
+                all_ops_deterministic = False
+            ops.append(op)
+            continue
+
         used_slots: list[int] = []
         op = _compile_op(op_idx, op_proto, num_slots, device, used_slots)
+        op_fn = op.fn
+        assert op_fn is not None
         op = replace(
             op,
             input_slots=tuple(dict.fromkeys(slot for slot in used_slots if slot < total_inputs)),
         )
         for slot in used_slots:
             last_use[slot] = op_idx
-        traits = _inspect_op(op.op_name, op.fn)
+        traits = _inspect_op(op.op_name, op_fn)
         if not traits.deterministic:
             all_ops_deterministic = False
         written_slots: set[int] = set()
@@ -4192,7 +4498,7 @@ def compile_function(
                 defined_at[slot] = op_idx
                 slot_origins.append(frozenset({slot}))
         else:
-            schemas = _compiled_candidate_schemas(op.fn, op.args, op.kwargs)
+            schemas = _compiled_candidate_schemas(op_fn, op.args, op.kwargs)
             conservative = (
                 traits.mutates_all_inputs
                 or op.op_name == "aten.set_"
@@ -4246,15 +4552,14 @@ def compile_function(
         num_slots += produced
         ops.append(op)
 
-    output_slots = tuple(int(s) for s in request.output_slots)
+    output_slots = tuple(int(s) for s in output_slot_protos)
     for out_idx, slot in enumerate(output_slots):
         if slot < 0 or slot >= num_slots:
             avail = f"0..{num_slots - 1}" if num_slots > 0 else "none"
             raise ValueError(
                 f"output_slots[{out_idx}]={slot} out of range (available slots: {avail})"
             )
-    slot_meta = _validate_slot_meta(request.slot_meta, num_slots)
-    provenance = _validate_provenance(request)
+    slot_meta = _validate_slot_meta(slot_meta_protos, num_slots)
 
     # Release each non-output intermediate slot right after its final consumer
     # (or right after its defining op if unused) so dead tensors free early.
@@ -4282,15 +4587,14 @@ def compile_function(
         frozenset(o for o in origins if o < total_inputs) for origins in output_origins
     )
     passthrough_inputs = tuple(dict.fromkeys(slot for slot in output_slots if slot < total_inputs))
-    fn = _CompiledFunction(
-        name=request.name,
+    return _CompiledFunction(
+        name=name,
         num_inputs=num_inputs,
         num_slots=num_slots,
         ops=compiled_ops,
         output_slots=output_slots,
         bound_input_handles=bound_input_handles,
         slot_meta=slot_meta,
-        provenance=provenance,
         deterministic=all_ops_deterministic and not mutated_inputs,
         mutates_input_slots=tuple(sorted(mutated_inputs)),
         aliased_output_indices=aliased_outputs,
@@ -4300,7 +4604,39 @@ def compile_function(
         passthrough_input_slots=passthrough_inputs,
         device=device,
         compile_mode=compile_mode,
+        has_while_loop=has_while_loop,
     )
+
+
+def compile_function(
+    request: worker_pb2.DefineFunctionRequest,
+    device: torch.device,
+    *,
+    compiled_cache: _CompiledGraphCache | None = None,
+    inductor_cache_dir: str = "",
+    xla_cache_dir: str = "",
+    torchtpu_cache_dir: str = "",
+    define_aoti_dir: str = "",
+) -> _CompiledFunction:
+    """Validates and compiles a DefineFunctionRequest into an executable op graph."""
+    compile_mode = _normalize_compile_mode(request.compile_mode)
+    bound_input_handles_list: list[int] = []
+    for idx, raw_handle in enumerate(request.bound_input_handles):
+        h = int(raw_handle)
+        if h == 0:
+            raise ValueError(f"bound_input_handles[{idx}] must be non-zero")
+        bound_input_handles_list.append(h)
+    fn = _compile_subgraph(
+        name=request.name,
+        num_inputs=int(request.num_inputs),
+        op_protos=request.ops,
+        output_slot_protos=request.output_slots,
+        slot_meta_protos=request.slot_meta,
+        device=device,
+        compile_mode=compile_mode,
+        bound_input_handles=tuple(bound_input_handles_list),
+    )
+    fn.provenance = _validate_provenance(request)
     if request.compile:
         fn.compile(
             compiled_cache,
@@ -4380,6 +4716,41 @@ def _compiled_graph_cache_key(
         else:
             raise TypeError(f"unsupported literal argument type {type(lit).__name__}")
 
+    def update_graph(graph_fn: _CompiledFunction) -> None:
+        hasher.update(struct.pack("!QQ", graph_fn.total_inputs, len(graph_fn.ops)))
+        for op in graph_fn.ops:
+            if op.while_loop is not None:
+                wl = op.while_loop
+                hasher.update(b"W")
+                hasher.update(
+                    struct.pack(
+                        "!QQQ",
+                        len(wl.carried_slots),
+                        len(wl.invariant_slots),
+                        wl.max_iterations,
+                    )
+                )
+                for slot in wl.carried_slots:
+                    hasher.update(struct.pack("!Q", slot))
+                for slot in wl.invariant_slots:
+                    hasher.update(struct.pack("!Q", slot))
+                update_graph(wl.cond)
+                update_graph(wl.body)
+                continue
+            hasher.update(b"O")
+            update_str(op.op_name)
+            hasher.update(struct.pack("!QQ", op.unpack_outputs, len(op.args)))
+            for arg in op.args:
+                update_arg(arg)
+            sorted_kwargs = sorted(op.kwargs, key=lambda kv: kv[0])
+            hasher.update(struct.pack("!Q", len(sorted_kwargs)))
+            for kw_name, kw_arg in sorted_kwargs:
+                update_str(kw_name)
+                update_arg(kw_arg)
+        hasher.update(struct.pack("!Q", len(graph_fn.output_slots)))
+        for slot in graph_fn.output_slots:
+            hasher.update(struct.pack("!Q", slot))
+
     update_str(_compile_backend_for_device(device))
     prologue_fusion = _effective_inductor_prologue_fusion(
         device, _inductor_compile_options(device, fn.compile_mode)
@@ -4389,20 +4760,19 @@ def _compiled_graph_cache_key(
     if _uses_inductor_cudagraphs(device, fn.compile_mode):
         hasher.update(b"CG1")
         hasher.update(struct.pack("!Q", fn.num_inputs))
-    hasher.update(struct.pack("!QQ", fn.total_inputs, len(fn.ops)))
-    for op in fn.ops:
-        update_str(op.op_name)
-        hasher.update(struct.pack("!QQ", op.unpack_outputs, len(op.args)))
-        for arg in op.args:
-            update_arg(arg)
-        sorted_kwargs = sorted(op.kwargs, key=lambda kv: kv[0])
-        hasher.update(struct.pack("!Q", len(sorted_kwargs)))
-        for kw_name, kw_arg in sorted_kwargs:
-            update_str(kw_name)
-            update_arg(kw_arg)
-    hasher.update(struct.pack("!Q", len(fn.output_slots)))
-    for slot in fn.output_slots:
-        hasher.update(struct.pack("!Q", slot))
+        if fn.dynamic_input_slots:
+            hasher.update(b"DY")
+            sorted_dynamic = sorted(fn.dynamic_input_slots)
+            hasher.update(struct.pack("!Q", len(sorted_dynamic)))
+            for slot in sorted_dynamic:
+                hasher.update(struct.pack("!Q", slot))
+        if fn.static_input_slots:
+            hasher.update(b"ST")
+            sorted_static = sorted(fn.static_input_slots)
+            hasher.update(struct.pack("!Q", len(sorted_static)))
+            for slot in sorted_static:
+                hasher.update(struct.pack("!Q", slot))
+    update_graph(fn)
     return (str(device), hasher.hexdigest())
 
 
@@ -4437,14 +4807,15 @@ _op_graph_seq = itertools.count()
 def _release_compiled_code(
     code: types.CodeType,
     *,
-    linecache_key: str | None = None,
+    linecache_keys: Iterable[str] = (),
 ) -> None:
     """Clears TorchDynamo cache state for a compiled op-graph code object."""
     _dynamo_reset_code(code)
     if _dynamo_code_context.has_context(code):
         _dynamo_code_context.pop_context(code)
-    if linecache_key:
-        linecache.cache.pop(linecache_key, None)
+    for key in linecache_keys:
+        if key:
+            linecache.cache.pop(key, None)
 
 
 class _OpGraphModule(torch.nn.Module):
@@ -4472,30 +4843,114 @@ class _OpGraphModule(torch.nn.Module):
             _forward.__closure__,
         )
         self.forward_code: types.CodeType = code
-        gm_code: object = getattr(graph_module.forward, "__code__", None)
-        self.graph_linecache_key: str | None = (
-            gm_code.co_filename if isinstance(gm_code, types.CodeType) else None
-        )
+        keys: list[str] = []
+        for mod in graph_module.modules():
+            if isinstance(mod, torch.fx.GraphModule):
+                mod_code: object = getattr(mod.forward, "__code__", None)
+                if isinstance(mod_code, types.CodeType) and mod_code.co_filename:
+                    keys.append(mod_code.co_filename)
+        self.graph_linecache_keys: tuple[str, ...] = tuple(dict.fromkeys(keys))
         self.forward = fn
 
 
-def _build_op_graph_module(fn: _CompiledFunction) -> _OpGraphModule:
-    """Builds a straight-line nn.Module executing fn's validated operator DAG."""
+def _emit_fx_while_loop(
+    root: torch.nn.Module,
+    graph: torch.fx.Graph,
+    nodes: list[torch.fx.Node],
+    wl: _CompiledWhileLoop,
+    loop_seq: int,
+) -> None:
+    """Emits a torch.ops.higher_order.while_loop call and appends its output nodes."""
+    cond_name = f"while_cond_{loop_seq}"
+    body_name = f"while_body_{loop_seq}"
+    root.add_module(
+        cond_name,
+        _build_fx_graph_module(
+            wl.cond, single_output=True, max_iterations=wl.max_iterations, is_cond=True
+        ),
+    )
+    root.add_module(
+        body_name,
+        _build_fx_graph_module(
+            wl.body, single_output=False, max_iterations=wl.max_iterations, is_cond=False
+        ),
+    )
+    cond_attr = graph.get_attr(cond_name)
+    body_attr = graph.get_attr(body_name)
+    carried_nodes = tuple(nodes[s] for s in wl.carried_slots)
+    invariant_nodes = tuple(nodes[s] for s in wl.invariant_slots)
+    out_offset = 0
+    if wl.max_iterations > 0:
+        step_init = graph.call_function(
+            torch.ops.aten.new_zeros.default,
+            args=(carried_nodes[0], []),
+            kwargs={"dtype": torch.int64},
+        )
+        carried_nodes = (step_init, *carried_nodes)
+        out_offset = 1
+    loop_node = graph.call_function(
+        torch.ops.higher_order.while_loop,
+        args=(cond_attr, body_attr, carried_nodes, invariant_nodes),
+    )
+    for offset in range(len(wl.carried_slots)):
+        nodes.append(graph.call_function(operator.getitem, args=(loop_node, out_offset + offset)))
+
+
+def _build_fx_graph_module(
+    fn: _CompiledFunction,
+    *,
+    single_output: bool = False,
+    max_iterations: int = 0,
+    is_cond: bool = False,
+) -> torch.fx.GraphModule:
+    """Builds an FX GraphModule for fn, lowering while_loop ops to higher_order.while_loop."""
+    root = torch.nn.Module()
     graph = torch.fx.Graph()
+    step_node = graph.placeholder("loop_step") if max_iterations > 0 else None
     nodes: list[torch.fx.Node] = [graph.placeholder(f"in_{i}") for i in range(fn.total_inputs)]
+    loop_seq = 0
     for op in fn.ops:
+        if op.while_loop is not None:
+            _emit_fx_while_loop(root, graph, nodes, op.while_loop, loop_seq)
+            loop_seq += 1
+            continue
+        op_fn = op.fn
+        if op_fn is None:
+            raise RuntimeError("compiled op missing callable")
         fx_args = tuple(_arg_to_fx(a, nodes) for a in op.args)
         fx_kwargs = {k: _arg_to_fx(v, nodes) for k, v in op.kwargs}
-        node = graph.call_function(op.fn, args=fx_args, kwargs=fx_kwargs)
+        node = graph.call_function(op_fn, args=fx_args, kwargs=fx_kwargs)
         if op.unpack_outputs > 0:
             unpacked = graph.call_function(_unpack_op_outputs, args=(node, op.unpack_outputs))
             for offset in range(op.unpack_outputs):
                 nodes.append(graph.call_function(operator.getitem, args=(unpacked, offset)))
         else:
             nodes.append(node)
-    graph.output(tuple(nodes[slot] for slot in fn.output_slots))
+    if single_output:
+        out_node = nodes[fn.output_slots[0]]
+        if max_iterations > 0 and is_cond:
+            assert step_node is not None
+            within_limit = graph.call_function(
+                torch.ops.aten.lt.Scalar, args=(step_node, max_iterations)
+            )
+            out_node = graph.call_function(
+                torch.ops.aten.logical_and.default, args=(within_limit, out_node)
+            )
+        graph.output(out_node)
+    else:
+        out_nodes = tuple(nodes[slot] for slot in fn.output_slots)
+        if max_iterations > 0 and not is_cond:
+            assert step_node is not None
+            next_step = graph.call_function(torch.ops.aten.add.Scalar, args=(step_node, 1))
+            out_nodes = (next_step, *out_nodes)
+        graph.output(out_nodes)
     graph.lint()
-    return _OpGraphModule(torch.fx.GraphModule(torch.nn.Module(), graph))
+    return torch.fx.GraphModule(root, graph)
+
+
+def _build_op_graph_module(fn: _CompiledFunction) -> _OpGraphModule:
+    """Builds an nn.Module executing fn's validated operator graph."""
+    return _OpGraphModule(_build_fx_graph_module(fn))
 
 
 _inductor_cache_lock = threading.Lock()
@@ -4628,8 +5083,8 @@ def _load_or_compile_define_aoti_package(
                     ep = torch.export.export(module.graph_module, example_inputs, strict=False)
                 aoti.compile_package(ep, pt2_path)
             finally:
-                if module.graph_linecache_key:
-                    linecache.cache.pop(module.graph_linecache_key, None)
+                for key in module.graph_linecache_keys:
+                    linecache.cache.pop(key, None)
     pkg = load_compiled_function(define_aoti_dir, package_key, fn.name or package_key, fn.device)
     if isinstance(pkg, _AOTIPackageFunction):
         pkg.output_input_aliases = fn.output_input_aliases
@@ -4773,28 +5228,28 @@ def _compile_op_graph(
             else:
                 compiled = torch.compile(module, backend="inductor", fullgraph=True)
         forward_code: types.CodeType | None = None
-        linecache_key: str | None = None
+        linecache_keys: tuple[str, ...] = ()
         if isinstance(compiled, _OptimizedModule):
             forward_code = module.forward_code
-            linecache_key = module.graph_linecache_key
+            linecache_keys = module.graph_linecache_keys
             weakref.finalize(
                 compiled,
                 _release_compiled_code,
                 forward_code,
-                linecache_key=linecache_key,
+                linecache_keys=linecache_keys,
             )
         return _CompiledOpGraph(
             compiled=compiled,
             backend=backend_name,
             forward_code=forward_code,
-            linecache_key=linecache_key,
+            linecache_keys=linecache_keys,
             use_cudagraphs=use_cudagraphs,
         )
     except Exception as exc:
         if module is not None:
             _release_compiled_code(
                 module.forward_code,
-                linecache_key=module.graph_linecache_key,
+                linecache_keys=module.graph_linecache_keys,
             )
         _LOG.warning(
             "DefineFunction compilation failed; falling back to eager execution "
@@ -4807,16 +5262,98 @@ def _compile_op_graph(
         return None
 
 
-def _run_function_ops(
+def _slot_to_resident(slot_idx: int, entry: _SlotValue, role: str) -> worker_memory.ResidentTensor:
+    if not isinstance(entry.value, torch.Tensor):
+        raise TypeError(
+            f"{role} slot {slot_idx} produced {type(entry.value).__name__}, expected torch.Tensor"
+        )
+    return worker_memory.ResidentTensor(
+        tensor=entry.value,
+        read_only=entry.read_only,
+        shared_weight_ids=entry.shared_keys,
+    )
+
+
+def _validate_cond_output(
+    cond_outputs: Sequence[worker_memory.ResidentTensor],
+    op_idx: int,
+) -> bool:
+    if len(cond_outputs) != 1:
+        raise ValueError(
+            f"op[{op_idx}] (while_loop.cond): expected 1 output, got {len(cond_outputs)}"
+        )
+    cond_tensor = cond_outputs[0].tensor
+    if cond_tensor.dtype != torch.bool or cond_tensor.ndim != 0:
+        raise ValueError(
+            f"op[{op_idx}] (while_loop.cond): expected 0-D bool scalar tensor, "
+            f"got shape={list(cond_tensor.shape)} dtype={cond_tensor.dtype}"
+        )
+    return bool(cond_tensor.item())
+
+
+def _run_while_loop_op(
+    wl: _CompiledWhileLoop,
+    op_idx: int,
+    slots: Sequence[_SlotValue],
+    compiled_flag: list[bool] | None,
+) -> list[worker_memory.ResidentTensor]:
+    carried = [
+        _slot_to_resident(s, slots[s], f"op[{op_idx}] (while_loop) carried")
+        for s in wl.carried_slots
+    ]
+    invariants = [
+        _slot_to_resident(s, slots[s], f"op[{op_idx}] (while_loop) invariant")
+        for s in wl.invariant_slots
+    ]
+    iterations = 0
+    last_body_inputs: list[worker_memory.ResidentTensor] | None = None
+    while True:
+        if wl.max_iterations > 0 and iterations >= wl.max_iterations:
+            break
+        loop_inputs = [*carried, *invariants]
+        cond_out, cond_cold = wl.cond.execute_with_compile_info(loop_inputs)
+        if cond_cold and compiled_flag is not None:
+            compiled_flag[0] = True
+        if not _validate_cond_output(cond_out, op_idx):
+            break
+        last_body_inputs = loop_inputs
+        next_carried, body_cold = wl.body.execute_with_compile_info(
+            loop_inputs, update_cudagraph_snapshot=False
+        )
+        if body_cold and compiled_flag is not None:
+            compiled_flag[0] = True
+        carried = next_carried
+        iterations += 1
+    if last_body_inputs is not None:
+        wl.body.commit_cudagraph_snapshot(last_body_inputs)
+    return carried
+
+
+def _run_function_ops_with_compile_info(
     fn: _CompiledFunction,
     slots: list[_SlotValue],
     before_op: Callable[[int], None] | None = None,
     after_ops: Callable[[], None] | None = None,
-) -> list[worker_memory.ResidentTensor]:
+) -> tuple[list[worker_memory.ResidentTensor], bool]:
+    compiled_flag = [False]
     with torch.no_grad():
         for op_idx, op in enumerate(fn.ops):
             if before_op is not None:
                 before_op(op_idx)
+            if op.while_loop is not None:
+                final_carried = _run_while_loop_op(op.while_loop, op_idx, slots, compiled_flag)
+                for offset, carried_entry in enumerate(final_carried):
+                    slots[op.output_start + offset] = _SlotValue(
+                        value=carried_entry.tensor,
+                        read_only=carried_entry.read_only,
+                        shared_keys=carried_entry.shared_weight_ids,
+                    )
+                for dead_slot in op.release_slots:
+                    slots[dead_slot] = _EMPTY_SLOT
+                continue
+            op_fn = op.fn
+            if op_fn is None:
+                raise RuntimeError(f"op[{op_idx}]: missing op callable")
             ro_tensors: list[torch.Tensor] = []
             shared_sources: list[_SharedSource] = []
             args = [a.eval_with_ro(slots, ro_tensors, shared_sources) for a in op.args]
@@ -4825,12 +5362,12 @@ def _run_function_ops(
             }
             try:
                 return_aliasing = _reject_read_only_mutation(
-                    op.op_name, op.fn, args, kwargs, ro_tensors
+                    op.op_name, op_fn, args, kwargs, ro_tensors
                 )
             except _ReadOnlyTensorError as e:
                 raise _ReadOnlyTensorError(f"op[{op_idx}] ({op.op_name}): {e}") from e
             try:
-                raw_out = _call_op(fn.device, op.op_name, op.fn, args, kwargs)
+                raw_out = _call_op(fn.device, op.op_name, op_fn, args, kwargs)
             except (TypeError, ValueError, IndexError) as e:
                 raise ValueError(f"op[{op_idx}] ({op.op_name}): {e}") from e
             except RuntimeError as e:
@@ -4885,14 +5422,22 @@ def _run_function_ops(
                 shared_weight_ids=entry.shared_keys,
             )
         )
-    return outputs
+    return outputs, compiled_flag[0]
 
 
-def execute_function(
+def _run_function_ops(
+    fn: _CompiledFunction,
+    slots: list[_SlotValue],
+    before_op: Callable[[int], None] | None = None,
+    after_ops: Callable[[], None] | None = None,
+) -> list[worker_memory.ResidentTensor]:
+    return _run_function_ops_with_compile_info(fn, slots, before_op, after_ops)[0]
+
+
+def _init_function_slots(
     fn: _CompiledFunction,
     inputs: Sequence[worker_memory.ResidentTensor],
-) -> list[worker_memory.ResidentTensor]:
-    """Executes a compiled straight-line op graph under torch.no_grad()."""
+) -> list[_SlotValue]:
     if len(inputs) != fn.total_inputs:
         raise ValueError(
             f"function {fn.name or '<unnamed>'!r} expects {fn.total_inputs} inputs, got {len(inputs)}"
@@ -4904,7 +5449,22 @@ def execute_function(
             read_only=entry.read_only,
             shared_keys=entry.shared_weight_ids,
         )
-    return _run_function_ops(fn, slots)
+    return slots
+
+
+def _execute_function_with_compile_info(
+    fn: _CompiledFunction,
+    inputs: Sequence[worker_memory.ResidentTensor],
+) -> tuple[list[worker_memory.ResidentTensor], bool]:
+    return _run_function_ops_with_compile_info(fn, _init_function_slots(fn, inputs))
+
+
+def execute_function(
+    fn: _CompiledFunction,
+    inputs: Sequence[worker_memory.ResidentTensor],
+) -> list[worker_memory.ResidentTensor]:
+    """Executes a compiled op graph under torch.no_grad()."""
+    return _run_function_ops(fn, _init_function_slots(fn, inputs))
 
 
 def _classify_pt2_archive(pt2_path: str) -> Literal["aoti", "exported", "unknown"]:
@@ -5951,7 +6511,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         request: worker_pb2.DefineFunctionRequest,
         context: grpc.ServicerContext,
     ) -> worker_pb2.DefineFunctionResponse:
-        """Validates and registers a straight-line op-graph function in the session."""
+        """Validates and registers an op-graph function in the session."""
         with self._use_session(request.session_id, context) as session:
             try:
                 fn = compile_function(

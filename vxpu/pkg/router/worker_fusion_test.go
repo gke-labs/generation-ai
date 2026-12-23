@@ -899,3 +899,77 @@ func TestRewriteDefineFunction_MoETopKSoftmaxRejections(t *testing.T) {
 		})
 	}
 }
+
+func TestRewriteDefineFunction_PreservesWhileLoop(t *testing.T) {
+	loopOp := &pb.FunctionOp{
+		WhileLoop: &pb.WhileLoopOp{
+			Cond: &pb.FunctionSubgraph{
+				NumInputs: 2,
+				Ops: []*pb.FunctionOp{
+					{Op: "aten.lt.Scalar", Args: []*pb.OpArg{slotArg(0), intArg(4)}},
+				},
+				OutputSlots: []uint32{2},
+			},
+			Body: &pb.FunctionSubgraph{
+				NumInputs: 2,
+				Ops: []*pb.FunctionOp{
+					{Op: "aten.add.Tensor", Args: []*pb.OpArg{slotArg(0), slotArg(1)}},
+				},
+				OutputSlots: []uint32{2},
+			},
+			CarriedSlots:   []uint32{4},
+			InvariantSlots: []uint32{3},
+			MaxIterations:  8,
+		},
+	}
+
+	req := baseAddRMSNormReq()
+	req.CompileMode = "reduce-overhead"
+	req.Ops = append(req.Ops, loopOp)
+	req.SlotMeta = append(req.SlotMeta, &pb.SlotMeta{Shape: []int64{2, 4}, Dtype: "bfloat16"})
+	req.OutputSlots = []uint32{6, 3}
+	orig := proto.CloneOf(req)
+
+	if g, ok := newSSAGraph(req); ok || g != nil {
+		t.Fatalf("newSSAGraph(while_loop) = (%v, %v), want (nil, false)", g, ok)
+	}
+	got, fused := rewriteDefineFunction(req, "cuda:0")
+	if fused != 0 || got != req {
+		t.Fatalf("rewriteDefineFunction(while_loop) = (fused=%d, same=%v), want (0, true)", fused, got == req)
+	}
+	gotRules, fusedRules := rewriteDefineFunctionWithRules(req, defaultRewriteRules)
+	if fusedRules != 0 || gotRules != req {
+		t.Fatalf("rewriteDefineFunctionWithRules(while_loop) = (fused=%d, same=%v), want (0, true)", fusedRules, gotRules == req)
+	}
+	if !proto.Equal(req, orig) {
+		t.Fatalf("rewriteDefineFunction mutated while_loop request")
+	}
+
+	// Verify router.Server.DefineFunction forwards the while_loop op intact on a CUDA session.
+	ctx := t.Context()
+	worker := newFakeTensorWorker()
+	workerAddr := startFakeWorkerServer(t, worker)
+	agentAddr := startAgent(t, &fakeAgent{endpoint: workerAddr})
+	routerSrv := NewServer(nil, "", "", "")
+	routerSrv.UseLocalAgent(agentAddr)
+	client := startRouterGRPC(t, routerSrv)
+
+	cudaSess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:0"})
+	if err != nil {
+		t.Fatalf("CreateSession(cuda): %v", err)
+	}
+	fwdReq := proto.CloneOf(req)
+	fwdReq.SessionId = cudaSess.GetSessionId()
+	if _, err := client.DefineFunction(ctx, fwdReq); err != nil {
+		t.Fatalf("DefineFunction(while_loop): %v", err)
+	}
+	worker.mu.Lock()
+	reqs := append([]*pb.DefineFunctionRequest(nil), worker.definedReqs...)
+	worker.mu.Unlock()
+	if len(reqs) != 1 {
+		t.Fatalf("forwarded %d DefineFunction calls, want 1", len(reqs))
+	}
+	if len(reqs[0].GetOps()) != 4 || !proto.Equal(reqs[0].GetOps()[3], loopOp) {
+		t.Fatalf("forwarded while_loop op = %v, want %v", reqs[0].GetOps(), loopOp)
+	}
+}

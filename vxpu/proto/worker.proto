@@ -63,8 +63,8 @@ service TensorWorker {
   // without stalling.
   rpc Sync(SyncRequest) returns (SyncResponse);
 
-  // DefineFunction validates and registers a reusable straight-line op graph
-  // within a session and returns the assigned function handle.
+  // DefineFunction validates and registers a reusable op graph within a
+  // session and returns the assigned function handle.
   rpc DefineFunction(DefineFunctionRequest) returns (DefineFunctionResponse);
 
   // LoadCompiledFunction stages a compiled AOTInductor .pt2 graph package on
@@ -543,28 +543,90 @@ message FunctionProvenance {
   repeated OpProvenance entries = 5;
 }
 
-// FunctionOp describes one operator invocation inside a straight-line op graph.
+// FunctionSubgraph describes a self-contained operator graph nested inside a
+// control-flow FunctionOp such as WhileLoopOp.
+message FunctionSubgraph {
+  // NumInputs is the number of tensor inputs accepted by this subgraph.
+  // Inputs occupy local value slots 0 through num_inputs - 1.
+  uint32 num_inputs = 1;
+  // Ops is the ordered sequence of operators in this subgraph. Each op
+  // references only local value slots produced before it within this subgraph.
+  repeated FunctionOp ops = 2;
+  // OutputSlots lists the local value slot indices returned by this subgraph,
+  // in order.
+  repeated uint32 output_slots = 3;
+  // SlotMeta optionally carries static tensor shape and dtype metadata for
+  // every local value slot in this subgraph, aligned with local slot indices 0
+  // through total_slots - 1. Leave empty when callers do not supply slot
+  // metadata. TensorWorker validates SlotMeta at DefineFunction time and treats
+  // it as advisory.
+  repeated SlotMeta slot_meta = 4;
+}
+
+// WhileLoopOp describes a structured while loop inside a DefineFunction op
+// graph. Before each iteration, the worker evaluates Cond over the current
+// carried state tensors followed by the invariant input tensors. While Cond
+// returns a scalar boolean tensor whose value is true and MaxIterations has not
+// been reached, the worker evaluates Body over the current carried state
+// tensors followed by the invariant input tensors to produce the next carried
+// state tensors. The op binds the final carried state tensors to consecutive
+// value slots in the enclosing graph.
+message WhileLoopOp {
+  // Cond is the condition subgraph. Its NumInputs must equal
+  // len(carried_slots) + len(invariant_slots). Its OutputSlots must have
+  // length 1 and produce a 0-D boolean scalar tensor. Cond must not mutate its
+  // inputs.
+  FunctionSubgraph cond = 1;
+  // Body is the loop body subgraph. Its NumInputs must equal
+  // len(carried_slots) + len(invariant_slots). Its OutputSlots must have
+  // length len(carried_slots) and produce the updated carried state tensors.
+  FunctionSubgraph body = 2;
+  // CarriedSlots lists the enclosing graph's value slot indices for the initial
+  // loop-carried state tensors, in order. CarriedSlots must be non-empty, and
+  // each index must refer to a slot defined before this op.
+  repeated uint32 carried_slots = 3;
+  // InvariantSlots lists the enclosing graph's value slot indices for tensors
+  // passed unchanged after the carried state tensors to every evaluation of
+  // Cond and Body. Each index must refer to a slot defined before this op.
+  repeated uint32 invariant_slots = 4;
+  // MaxIterations sets an optional upper bound on loop body executions. When
+  // zero, the loop runs until Cond returns false. When greater than zero, the
+  // loop exits cleanly after executing Body at most MaxIterations times.
+  uint32 max_iterations = 5;
+}
+
+// FunctionOp describes one operator invocation or structured control-flow op
+// inside a DefineFunction op graph or FunctionSubgraph.
 message FunctionOp {
   // Op is the operator name under torch.ops.aten or torch.ops.vxpu (for
-  // example "aten.mm.default" or "vxpu.fused_add_rmsnorm.default").
+  // example "aten.mm.default" or "vxpu.fused_add_rmsnorm.default"). Op must be
+  // non-empty for standard operator invocations and empty when WhileLoop is
+  // set.
   string op = 1;
   // Args are the positional arguments passed to the operator. Tensor inputs
-  // and intermediates are passed as OpArg.value_slot references.
+  // and intermediates are passed as OpArg.value_slot references. Args must be
+  // empty when WhileLoop is set.
   repeated OpArg args = 2;
-  // Kwargs are the keyword arguments passed to the operator.
+  // Kwargs are the keyword arguments passed to the operator. Kwargs must be
+  // empty when WhileLoop is set.
   repeated NamedOpArg kwargs = 3;
   // UnpackOutputs selects how the operator's return value binds to value slots.
-  // When zero, the return value binds to one slot as returned. When greater
-  // than zero, the operator must return a tuple or list with that exact length,
-  // and its elements bind to consecutive value slots in order.
+  // For standard operators, zero binds the return value to one slot and a
+  // positive value unpacks a tuple or list of that exact length into
+  // consecutive value slots. For WhileLoop ops, the op binds
+  // len(while_loop.carried_slots) consecutive value slots, and UnpackOutputs
+  // must be zero or equal to len(while_loop.carried_slots).
   uint32 unpack_outputs = 4;
   // ProvenanceId is an optional 1-based index into
   // DefineFunctionRequest.provenance.entries identifying the FX module scope
   // and Python source location that produced this operator. Zero means unset.
   uint32 provenance_id = 5;
+  // WhileLoop defines a structured while-loop op with condition and body
+  // subgraphs. When set, Op, Args, and Kwargs must be empty.
+  WhileLoopOp while_loop = 6;
 }
 
-// DefineFunctionRequest registers a straight-line op-graph function in a session.
+// DefineFunctionRequest registers an op-graph function in a session.
 message DefineFunctionRequest {
   // SessionId identifies the owning session.
   string session_id = 1;
@@ -574,10 +636,11 @@ message DefineFunctionRequest {
   // and StreamCallFunction. Dynamic inputs occupy value slots 0 through
   // num_inputs - 1.
   uint32 num_inputs = 3;
-  // Ops is the ordered sequence of operators that forms the straight-line DAG.
-  // The first op writes starting at slot num_inputs + len(bound_input_handles).
-  // Each op references only slots produced before it and appends either one
-  // slot or unpack_outputs slots to the value table.
+  // Ops is the ordered sequence of operators and control-flow ops that forms
+  // the function graph. The first op writes starting at slot
+  // num_inputs + len(bound_input_handles). Each op references only slots
+  // produced before it and appends one slot, unpack_outputs slots, or
+  // len(while_loop.carried_slots) slots to the value table.
   repeated FunctionOp ops = 4;
   // OutputSlots lists the value slot indices returned as output tensors by
   // CallFunction, in order.
