@@ -4821,6 +4821,274 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         fn.close()
         fn_other.close()
 
+    def test_define_function_nested_while_loop_cudagraph_snapshots(self) -> None:
+        arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
+        # Outer inputs: 0=outer_step, 1=acc, 2=per_call_inv (changes each call),
+        #               3=persistent_w (same across calls), 4=buf (mutated in inner body).
+        # Outer body creates inner_step = new_zeros(outer_step) at slot 5 and runs inner_wl
+        # with carried=[5, 1] and invariants=[2, 3, 4].
+        # Inner subgraph inputs: 0=inner_step, 1=acc, 2=per_call_inv, 3=persistent_w, 4=buf.
+        inner_cond = worker_pb2.FunctionSubgraph(
+            num_inputs=5,
+            ops=[op(op="aten.lt.Scalar", args=[arg(value_slot=0), arg(int_val=2)])],
+            output_slots=[5],
+        )
+        inner_body = worker_pb2.FunctionSubgraph(
+            num_inputs=5,
+            ops=[
+                op(op="aten.add_.Tensor", args=[arg(value_slot=4), arg(value_slot=3)]),
+                op(op="aten.add.Tensor", args=[arg(value_slot=1), arg(value_slot=5)]),
+                op(op="aten.add.Tensor", args=[arg(value_slot=6), arg(value_slot=2)]),
+                op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+            ],
+            output_slots=[8, 7],
+        )
+        outer_cond = worker_pb2.FunctionSubgraph(
+            num_inputs=5,
+            ops=[op(op="aten.lt.Scalar", args=[arg(value_slot=0), arg(int_val=2)])],
+            output_slots=[5],
+        )
+        outer_body = worker_pb2.FunctionSubgraph(
+            num_inputs=5,
+            ops=[
+                op(
+                    op="aten.new_zeros.default",
+                    args=[arg(value_slot=0), arg(sequence_val=worker_pb2.OpArgList())],
+                ),
+                op(
+                    while_loop=worker_pb2.WhileLoopOp(
+                        cond=inner_cond,
+                        body=inner_body,
+                        carried_slots=[5, 1],
+                        invariant_slots=[2, 3, 4],
+                    )
+                ),
+                op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+            ],
+            output_slots=[8, 7],
+        )
+        req = worker_pb2.DefineFunctionRequest(
+            name="nested_cuda_while",
+            num_inputs=5,
+            ops=[
+                op(
+                    while_loop=worker_pb2.WhileLoopOp(
+                        cond=outer_cond,
+                        body=outer_body,
+                        carried_slots=[0, 1],
+                        invariant_slots=[2, 3, 4],
+                    )
+                )
+            ],
+            output_slots=[5, 6],
+            compile=True,
+            compile_mode="reduce-overhead",
+        )
+
+        observed_inner_static: list[list[object]] = []
+
+        def _spy_compile(
+            mod: torch.nn.Module,
+            *,
+            options: dict[str, object] | None = None,
+            **_kwargs: object,
+        ) -> Callable[..., object]:
+            is_cg = bool(options and options.get("triton.cudagraphs"))
+
+            def _wrapped(*args: torch.Tensor) -> object:
+                if is_cg:
+                    observed_inner_static.append(
+                        [getattr(t, "_dynamo_static_input_type", None) for t in args]
+                    )
+                return mod(*args)
+
+            return _wrapped
+
+        with mock.patch.object(torch, "compile", side_effect=_spy_compile):
+            fn = worker_server.compile_function(req, torch.device("cuda:0"))
+
+        outer_wl = fn.ops[0].while_loop
+        assert outer_wl is not None
+        inner_wl = outer_wl.body.ops[1].while_loop
+        assert inner_wl is not None
+        assert inner_wl.body._compiled_entry is not None  # pyright: ignore[reportPrivateUsage]
+        self.assertTrue(inner_wl.body._compiled_entry.use_cudagraphs)  # pyright: ignore[reportPrivateUsage]
+
+        persistent_w = torch.ones(3, dtype=torch.float32)
+        buf = torch.zeros(3, dtype=torch.float32)
+
+        def _call_outer(inv_val: float) -> torch.Tensor:
+            outs = fn.execute(
+                [
+                    worker_memory.ResidentTensor(torch.tensor(0, dtype=torch.int64)),
+                    worker_memory.ResidentTensor(torch.zeros(3, dtype=torch.float32)),
+                    worker_memory.ResidentTensor(torch.full((3,), inv_val, dtype=torch.float32)),
+                    worker_memory.ResidentTensor(persistent_w),
+                    worker_memory.ResidentTensor(buf),
+                ]
+            )
+            return outs[1].tensor
+
+        with mock.patch.object(torch.compiler, "cudagraph_mark_step_begin"):
+            # Call #1 (2 outer x 2 inner iters): inner snapshot commits defer to the outer
+            # CallFunction boundary, so outer iter 1 must stay eager instead of freezing
+            # per_call_inv as static.
+            out1 = _call_outer(0.5)
+            self.assertEqual(observed_inner_static, [])
+            self.assertIsNotNone(inner_wl.body._prev_cudagraph_inputs)  # pyright: ignore[reportPrivateUsage]
+
+            # Call #2 and Call #3 with fresh per_call_inv tensors: per_call_inv (idx 2) must
+            # stay dynamic (None) across every inner and outer iteration, while persistent_w
+            # (idx 3) and mutated buf (idx 4) are marked unguarded static.
+            out2 = _call_outer(1.5)
+            out3 = _call_outer(2.5)
+
+        self.assertEqual(len(observed_inner_static), 8)
+        for snap in observed_inner_static:
+            self.assertEqual(snap, [None, None, None, "unguarded", "unguarded"])
+        # buf increments by 1 on each of the 4 inner iterations per call:
+        # Call #1: sum(1..4) + 4*0.5 = 12.0; Call #2: sum(5..8) + 4*1.5 = 32.0;
+        # Call #3: sum(9..12) + 4*2.5 = 52.0.
+        torch.testing.assert_close(out1, torch.full((3,), 12.0, dtype=torch.float32))
+        torch.testing.assert_close(out2, torch.full((3,), 32.0, dtype=torch.float32))
+        torch.testing.assert_close(out3, torch.full((3,), 52.0, dtype=torch.float32))
+        fn.close()
+
+    def test_define_function_while_loop_body_output_aliasing_dataflow(self) -> None:
+        arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
+        shape_2x2 = arg(sequence_val=worker_pb2.OpArgList(items=[arg(int_val=2), arg(int_val=2)]))
+        shape_4 = arg(sequence_val=worker_pb2.OpArgList(items=[arg(int_val=4)]))
+
+        # Case 1: body mutates carried c0 (slot 1) in place, allocates fresh tensor t and
+        # view v = t.view(2, 2), and returns (step + 1, t, v). On iteration 2, mutating c0
+        # also mutates sibling carried output c1, so post-loop view(out1) must not lower to
+        # reshape and (out0, out1) must share output_origins without tainting unmutated in2.
+        cond_3 = worker_pb2.FunctionSubgraph(
+            num_inputs=3,
+            ops=[op(op="aten.lt.Scalar", args=[arg(value_slot=0), arg(int_val=2)])],
+            output_slots=[3],
+        )
+        body_mut = worker_pb2.FunctionSubgraph(
+            num_inputs=3,
+            ops=[
+                op(op="aten.add_.Scalar", args=[arg(value_slot=1), arg(float_val=1.0)]),
+                op(op="aten.add.Scalar", args=[arg(value_slot=3), arg(float_val=2.0)]),
+                op(op="aten.view.default", args=[arg(value_slot=4), shape_2x2]),
+                op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+            ],
+            output_slots=[6, 4, 5],
+        )
+        fn_mut = worker_server.compile_function(
+            worker_pb2.DefineFunctionRequest(
+                name="body_alloc_alias_mut",
+                num_inputs=3,
+                ops=[
+                    op(
+                        while_loop=worker_pb2.WhileLoopOp(
+                            cond=cond_3,
+                            body=body_mut,
+                            carried_slots=[0, 1, 2],
+                            invariant_slots=[],
+                        )
+                    ),
+                    # op 1 -> slot 6: view of sibling carried output out1 (slot 5)
+                    op(op="aten.view.default", args=[arg(value_slot=5), shape_4]),
+                    # op 2 -> slot 7: non-aliasing consumer so op 1 does not reach output directly
+                    op(op="aten.add.Scalar", args=[arg(value_slot=6), arg(float_val=1.0)]),
+                ],
+                output_slots=[4, 5, 7],
+            ),
+            torch.device("cpu"),
+        )
+        self.assertEqual(fn_mut.mutates_input_slots, (1,))
+        self.assertTrue(fn_mut.output_origins[0] & fn_mut.output_origins[1])
+        self.assertNotIn(1, fn_mut.safe_reshape_ops)
+
+        # Case 2: transitive propagation across carried slots. Body mutates c0 (slot 1),
+        # returns (step + 1, t, t.view(2, 2), c1) so c2 receives the sibling view on iter 2.
+        cond_4 = worker_pb2.FunctionSubgraph(
+            num_inputs=4,
+            ops=[op(op="aten.lt.Scalar", args=[arg(value_slot=0), arg(int_val=3)])],
+            output_slots=[4],
+        )
+        body_trans = worker_pb2.FunctionSubgraph(
+            num_inputs=4,
+            ops=[
+                op(op="aten.add_.Scalar", args=[arg(value_slot=1), arg(float_val=1.0)]),
+                op(op="aten.add.Scalar", args=[arg(value_slot=4), arg(float_val=2.0)]),
+                op(op="aten.view.default", args=[arg(value_slot=5), shape_2x2]),
+                op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+            ],
+            output_slots=[7, 5, 6, 2],
+        )
+        fn_trans = worker_server.compile_function(
+            worker_pb2.DefineFunctionRequest(
+                name="body_alloc_alias_transitive",
+                num_inputs=4,
+                ops=[
+                    op(
+                        while_loop=worker_pb2.WhileLoopOp(
+                            cond=cond_4,
+                            body=body_trans,
+                            carried_slots=[0, 1, 2, 3],
+                            invariant_slots=[],
+                        )
+                    ),
+                    # op 1 -> slot 8: view of carried output out2 (slot 7)
+                    op(op="aten.view.default", args=[arg(value_slot=7), shape_4]),
+                    op(op="aten.add.Scalar", args=[arg(value_slot=8), arg(float_val=1.0)]),
+                ],
+                output_slots=[5, 7, 9],
+            ),
+            torch.device("cpu"),
+        )
+        self.assertEqual(fn_trans.mutates_input_slots, (1,))
+        self.assertTrue(fn_trans.output_origins[0] & fn_trans.output_origins[1])
+        self.assertNotIn(1, fn_trans.safe_reshape_ops)
+
+        # Case 3: post-loop mutation on out0 must protect a post-loop view of sibling out1
+        # even when body itself performs no in-place mutation.
+        body_pure = worker_pb2.FunctionSubgraph(
+            num_inputs=3,
+            ops=[
+                op(op="aten.add.Scalar", args=[arg(value_slot=1), arg(float_val=2.0)]),
+                op(op="aten.view.default", args=[arg(value_slot=3), shape_2x2]),
+                op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+            ],
+            output_slots=[5, 3, 4],
+        )
+        fn_post = worker_server.compile_function(
+            worker_pb2.DefineFunctionRequest(
+                name="body_alloc_alias_post_mut",
+                num_inputs=3,
+                ops=[
+                    op(
+                        while_loop=worker_pb2.WhileLoopOp(
+                            cond=cond_3,
+                            body=body_pure,
+                            carried_slots=[0, 1, 2],
+                            invariant_slots=[],
+                        )
+                    ),
+                    op(op="aten.view.default", args=[arg(value_slot=5), shape_4]),
+                    op(op="aten.add_.Scalar", args=[arg(value_slot=4), arg(float_val=10.0)]),
+                    op(op="aten.add.Scalar", args=[arg(value_slot=6), arg(float_val=1.0)]),
+                ],
+                output_slots=[8],
+            ),
+            torch.device("cpu"),
+        )
+        self.assertNotIn(1, fn_post.safe_reshape_ops)
+        outs = fn_post.execute(
+            [
+                worker_memory.ResidentTensor(torch.tensor(0, dtype=torch.int64)),
+                worker_memory.ResidentTensor(torch.zeros(4, dtype=torch.float32)),
+                worker_memory.ResidentTensor(torch.zeros((2, 2), dtype=torch.float32)),
+            ]
+        )
+        # 2 iters -> t = 4.0, post-loop add_(10.0) mutates shared storage -> view + 1.0 == 15.0.
+        torch.testing.assert_close(outs[0].tensor, torch.full((4,), 15.0, dtype=torch.float32))
+
     def test_define_function_while_loop_with_bound_input_handles(self) -> None:
         sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
         sess = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
@@ -8293,6 +8561,187 @@ class TestWorkerServicerXLA(unittest.TestCase):
                         self._get_tensor(stub, sid, int(resp.outputs[1].handle)),
                         acc0 + float(want_steps) * delta,
                     )
+            finally:
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
+    def test_openxla_define_function_while_loop_bounded_cond_semantics(self) -> None:
+        arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
+
+        # 1. Short-circuiting at step == max_iterations: cond indexes a length-3 table by step,
+        # which raises IndexError if cond runs when step == 3.
+        idx_cond = worker_pb2.FunctionSubgraph(
+            num_inputs=2,
+            ops=[
+                op(op="aten.unsqueeze.default", args=[arg(value_slot=0), arg(int_val=0)]),
+                op(
+                    op="aten.index_select.default",
+                    args=[arg(value_slot=1), arg(int_val=0), arg(value_slot=2)],
+                ),
+                op(op="aten.squeeze.dim", args=[arg(value_slot=3), arg(int_val=0)]),
+                op(op="aten.gt.Scalar", args=[arg(value_slot=4), arg(int_val=0)]),
+            ],
+            output_slots=[5],
+        )
+        idx_body = worker_pb2.FunctionSubgraph(
+            num_inputs=2,
+            ops=[op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)])],
+            output_slots=[2],
+        )
+        idx_fn = worker_server.compile_function(
+            worker_pb2.DefineFunctionRequest(
+                name="bounded_index_cond",
+                num_inputs=2,
+                ops=[
+                    op(
+                        while_loop=worker_pb2.WhileLoopOp(
+                            cond=idx_cond,
+                            body=idx_body,
+                            carried_slots=[0],
+                            invariant_slots=[1],
+                            max_iterations=3,
+                        )
+                    )
+                ],
+                output_slots=[2],
+            ),
+            torch.device("cpu"),
+        )
+        idx_gm = worker_server._build_fx_graph_module(idx_fn)  # pyright: ignore[reportPrivateUsage]
+        cond_sub = idx_gm.get_submodule("while_cond_0")
+        assert isinstance(cond_sub, torch.fx.GraphModule)
+        self.assertIn("torch.ops.higher_order.cond", cond_sub.code)
+        self.assertNotIn("logical_and", cond_sub.code)
+
+        all_ones = torch.tensor([1, 1, 1], dtype=torch.int64)
+        early_stop = torch.tensor([1, 0, 1], dtype=torch.int64)
+        compiled_idx = torch.compile(idx_gm, backend="aot_eager", fullgraph=True)
+        for runner in (idx_gm, compiled_idx):
+            torch.testing.assert_close(
+                runner(torch.tensor(0, dtype=torch.int64), all_ones)[0],
+                torch.tensor(3, dtype=torch.int64),
+            )
+            torch.testing.assert_close(
+                runner(torch.tensor(0, dtype=torch.int64), early_stop)[0],
+                torch.tensor(1, dtype=torch.int64),
+            )
+
+        # 2. Passthrough bool cond output with max_iterations > 0 must clone the branch output
+        # so higher_order.cond traces without input-to-output aliasing errors.
+        pass_body = worker_pb2.FunctionSubgraph(
+            num_inputs=2,
+            ops=[
+                op(op="aten.add.Scalar", args=[arg(value_slot=1), arg(int_val=1)]),
+                op(op="aten.lt.Scalar", args=[arg(value_slot=2), arg(int_val=2)]),
+            ],
+            output_slots=[3, 2],
+        )
+        pass_fn = worker_server.compile_function(
+            worker_pb2.DefineFunctionRequest(
+                name="bounded_passthrough_cond",
+                num_inputs=2,
+                ops=[
+                    op(
+                        while_loop=worker_pb2.WhileLoopOp(
+                            cond=worker_pb2.FunctionSubgraph(num_inputs=2, output_slots=[0]),
+                            body=pass_body,
+                            carried_slots=[0, 1],
+                            invariant_slots=[],
+                            max_iterations=3,
+                        )
+                    )
+                ],
+                output_slots=[2, 3],
+            ),
+            torch.device("cpu"),
+        )
+        pass_gm = worker_server._build_fx_graph_module(pass_fn)  # pyright: ignore[reportPrivateUsage]
+        compiled_pass = torch.compile(pass_gm, backend="aot_eager", fullgraph=True)
+        flag_out, step_out = compiled_pass(
+            torch.tensor(True, dtype=torch.bool), torch.tensor(0, dtype=torch.int64)
+        )
+        torch.testing.assert_close(flag_out, torch.tensor(False, dtype=torch.bool))
+        torch.testing.assert_close(step_out, torch.tensor(2, dtype=torch.int64))
+
+        # 3. Non-bool scalar cond output with max_iterations > 0 must be rejected rather than
+        # silently coerced to bool in eager FX, torch.compile, and OpenXLA CallFunction.
+        int_cond = worker_pb2.FunctionSubgraph(
+            num_inputs=2,
+            ops=[op(op="aten.sub.Tensor", args=[arg(value_slot=1), arg(value_slot=0)])],
+            output_slots=[2],
+        )
+        int_req = worker_pb2.DefineFunctionRequest(
+            name="bounded_int_cond",
+            num_inputs=2,
+            ops=[
+                op(
+                    while_loop=worker_pb2.WhileLoopOp(
+                        cond=int_cond,
+                        body=idx_body,
+                        carried_slots=[0],
+                        invariant_slots=[1],
+                        max_iterations=3,
+                    )
+                )
+            ],
+            output_slots=[2],
+            compile=True,
+        )
+        int_fn = worker_server.compile_function(
+            worker_pb2.DefineFunctionRequest(
+                name="bounded_int_cond_cpu",
+                num_inputs=2,
+                ops=int_req.ops,
+                output_slots=[2],
+            ),
+            torch.device("cpu"),
+        )
+        int_gm = worker_server._build_fx_graph_module(int_fn)  # pyright: ignore[reportPrivateUsage]
+        with self.assertRaises(RuntimeError):
+            int_gm(torch.tensor(0, dtype=torch.int64), torch.tensor(5, dtype=torch.int64))
+        compiled_int = torch.compile(int_gm, backend="aot_eager", fullgraph=True)
+        with self.assertRaises(Exception):
+            compiled_int(torch.tensor(0, dtype=torch.int64), torch.tensor(5, dtype=torch.int64))
+
+        stub_mod = self._make_xla_stub([])
+        setattr(stub_mod, "sync", lambda wait=False: None)
+        orig_bytes_to_tensor = worker_server.bytes_to_tensor
+
+        def _cpu_bytes(
+            data: bytes, shape: Sequence[int], dtype_name: str, device: torch.device
+        ) -> torch.Tensor:
+            target = torch.device("cpu") if device.type == "xla" else device
+            return orig_bytes_to_tensor(data, shape, dtype_name, target)
+
+        def _fake_compile(mod: torch.nn.Module, **_kw: object) -> Callable[..., object]:
+            return lambda *a: mod(*a)
+
+        with (
+            mock.patch.dict(sys.modules, {"torch_xla": stub_mod}),
+            mock.patch.object(worker_server, "bytes_to_tensor", side_effect=_cpu_bytes),
+            mock.patch.object(torch, "compile", side_effect=_fake_compile),
+        ):
+            server, servicer = worker_server.create_server(max_workers=2, device="tpu", keep_alive_s=0)
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            try:
+                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="tpu")).session_id
+                int_req_xla = worker_pb2.DefineFunctionRequest()
+                int_req_xla.CopyFrom(int_req)
+                int_req_xla.session_id = sid
+                h_fn = stub.DefineFunction(int_req_xla).handle
+                h_step = self._put_tensor(stub, sid, torch.tensor(0, dtype=torch.int64))
+                h_lim = self._put_tensor(stub, sid, torch.tensor(5, dtype=torch.int64))
+                with self.assertRaises(grpc.RpcError) as ctx:
+                    stub.CallFunction(
+                        worker_pb2.CallFunctionRequest(
+                            session_id=sid, handle=h_fn, input_handles=[h_step, h_lim]
+                        )
+                    )
+                self.assertEqual(ctx.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
             finally:
                 channel.close()
                 server.stop(grace=1)

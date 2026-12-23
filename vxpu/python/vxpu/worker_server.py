@@ -1279,6 +1279,7 @@ _COMPILE_STATUS_TO_PROTO: dict[worker_stats.CompileStatus, worker_pb2.FunctionCo
 }
 _CUDAGRAPH_LOCK = threading.Lock()
 _InputAddressRef = tuple[weakref.ref[torch.Tensor], int]
+_DeferredCudagraphSnapshots = dict[int, tuple["_CompiledFunction", tuple[_InputAddressRef, ...]]]
 
 
 def _mark_unguarded_static(tensor: torch.Tensor) -> None:
@@ -1780,14 +1781,24 @@ class _CompiledFunction:
         if update_snapshot:
             self._prev_cudagraph_inputs = _snapshot_input_refs(inputs[: self.num_inputs])
 
-    def commit_cudagraph_snapshot(
+    def snapshot_cudagraph_inputs(
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
-    ) -> None:
-        """Records input tensor identities for cross-call CUDA graph static classification."""
+    ) -> tuple[_InputAddressRef, ...] | None:
+        """Captures input tensor identities when CUDA graphs are active on this function."""
         entry = self._compiled_entry
         if entry is not None and entry.use_cudagraphs:
-            self._prev_cudagraph_inputs = _snapshot_input_refs(inputs[: self.num_inputs])
+            return _snapshot_input_refs(inputs[: self.num_inputs])
+        return None
+
+    def commit_cudagraph_snapshot_refs(
+        self,
+        snapshot: tuple[_InputAddressRef, ...],
+    ) -> None:
+        """Commits a captured input snapshot when CUDA graphs remain active."""
+        entry = self._compiled_entry
+        if entry is not None and entry.use_cudagraphs:
+            self._prev_cudagraph_inputs = snapshot
 
     def compile(
         self,
@@ -1938,12 +1949,18 @@ class _CompiledFunction:
         inputs: Sequence[worker_memory.ResidentTensor],
         *,
         update_cudagraph_snapshot: bool = True,
+        deferred_snapshots: _DeferredCudagraphSnapshots | None = None,
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
         entry = self._compiled_entry
         if entry is None or not entry.is_active:
             self._detach_compiled_entry()
             if self.has_while_loop:
-                return _execute_function_with_compile_info(self, inputs)
+                return _execute_function_with_compile_info(
+                    self,
+                    inputs,
+                    update_cudagraph_snapshot=update_cudagraph_snapshot,
+                    deferred_snapshots=deferred_snapshots,
+                )
             return execute_function(self, inputs), False
         self.validate_inputs(inputs)
         return self._execute_compiled(
@@ -4591,6 +4608,19 @@ def _apply_while_loop_dataflow(
         slot_origins[wl.carried_slots[k]] | frozenset({num_slots + k})
         for k in range(num_carried)
     ]
+    # Propagate output-to-output aliasing for tensors allocated inside body,
+    # such as returning a fresh tensor alongside a view of it. Subsequent
+    # iterations and post-loop consumers then share origin and mutation tracking.
+    body_out_by_origin: dict[int, list[int]] = {}
+    for k, origins in enumerate(wl.body.output_origins):
+        for origin in origins:
+            if origin >= wl.body.total_inputs:
+                body_out_by_origin.setdefault(origin, []).append(k)
+    for group in body_out_by_origin.values():
+        if len(group) >= 2:
+            shared = frozenset(num_slots + j for j in group)
+            for j in group:
+                carried_origins[j] = carried_origins[j] | shared
     carried_sources: list[set[int]] = [{wl.carried_slots[k]} for k in range(num_carried)]
     for _ in range(num_carried):
         changed = False
@@ -5096,6 +5126,49 @@ class _OpGraphModule(torch.nn.Module):
         self.forward = fn
 
 
+def _build_fx_bounded_cond_module(
+    cond_fn: _CompiledFunction,
+    max_iterations: int,
+) -> torch.fx.GraphModule:
+    """Builds a while_loop cond GraphModule that short-circuits at max_iterations."""
+    cond_root = torch.nn.Module()
+    # higher_order.cond forbids input-to-output aliasing in branch outputs, so
+    # clone the scalar cond output when cond_fn can return an input or view.
+    cond_root.add_module(
+        "cond_true",
+        _build_fx_graph_module(cond_fn, clone_outputs=bool(cond_fn.aliased_output_indices)),
+    )
+    false_graph = torch.fx.Graph()
+    false_inputs = [false_graph.placeholder(f"in_{i}") for i in range(cond_fn.total_inputs)]
+    false_scalar = false_graph.call_function(
+        torch.ops.aten.new_zeros.default,
+        args=(false_inputs[0], []),
+        kwargs={"dtype": torch.bool},
+    )
+    false_graph.output((false_scalar,))
+    false_graph.lint()
+    cond_root.add_module("cond_false", torch.fx.GraphModule(torch.nn.Module(), false_graph))
+
+    graph = torch.fx.Graph()
+    step_node = graph.placeholder("loop_step")
+    in_nodes = tuple(graph.placeholder(f"in_{i}") for i in range(cond_fn.total_inputs))
+    within_limit = graph.call_function(
+        torch.ops.aten.lt.Scalar, args=(step_node, max_iterations)
+    )
+    branch_out = graph.call_function(
+        torch.ops.higher_order.cond,
+        args=(
+            within_limit,
+            graph.get_attr("cond_true"),
+            graph.get_attr("cond_false"),
+            in_nodes,
+        ),
+    )
+    graph.output(graph.call_function(operator.getitem, args=(branch_out, 0)))
+    graph.lint()
+    return torch.fx.GraphModule(cond_root, graph)
+
+
 def _emit_fx_while_loop(
     root: torch.nn.Module,
     graph: torch.fx.Graph,
@@ -5108,14 +5181,14 @@ def _emit_fx_while_loop(
     body_name = f"while_body_{loop_seq}"
     root.add_module(
         cond_name,
-        _build_fx_graph_module(
-            wl.cond, single_output=True, max_iterations=wl.max_iterations, is_cond=True
-        ),
+        _build_fx_bounded_cond_module(wl.cond, wl.max_iterations)
+        if wl.max_iterations > 0
+        else _build_fx_graph_module(wl.cond, single_output=True),
     )
     root.add_module(
         body_name,
         _build_fx_graph_module(
-            wl.body, single_output=False, max_iterations=wl.max_iterations, is_cond=False
+            wl.body, single_output=False, max_iterations=wl.max_iterations
         ),
     )
     cond_attr = graph.get_attr(cond_name)
@@ -5144,7 +5217,7 @@ def _build_fx_graph_module(
     *,
     single_output: bool = False,
     max_iterations: int = 0,
-    is_cond: bool = False,
+    clone_outputs: bool = False,
 ) -> torch.fx.GraphModule:
     """Builds an FX GraphModule for fn, lowering while_loop ops to higher_order.while_loop."""
     root = torch.nn.Module()
@@ -5179,18 +5252,17 @@ def _build_fx_graph_module(
             nodes.append(node)
     if single_output:
         out_node = nodes[fn.output_slots[0]]
-        if max_iterations > 0 and is_cond:
-            assert step_node is not None
-            within_limit = graph.call_function(
-                torch.ops.aten.lt.Scalar, args=(step_node, max_iterations)
-            )
-            out_node = graph.call_function(
-                torch.ops.aten.logical_and.default, args=(within_limit, out_node)
-            )
+        if clone_outputs:
+            out_node = graph.call_function(torch.ops.aten.clone.default, args=(out_node,))
         graph.output(out_node)
     else:
-        out_nodes = tuple(nodes[slot] for slot in fn.output_slots)
-        if max_iterations > 0 and not is_cond:
+        out_nodes = tuple(
+            graph.call_function(torch.ops.aten.clone.default, args=(nodes[slot],))
+            if clone_outputs
+            else nodes[slot]
+            for slot in fn.output_slots
+        )
+        if max_iterations > 0:
             assert step_node is not None
             next_step = graph.call_function(torch.ops.aten.add.Scalar, args=(step_node, 1))
             out_nodes = (next_step, *out_nodes)
@@ -5548,6 +5620,8 @@ def _run_while_loop_op(
     op_idx: int,
     slots: Sequence[_SlotValue],
     compiled_flag: list[bool] | None,
+    *,
+    deferred_snapshots: _DeferredCudagraphSnapshots | None = None,
 ) -> list[worker_memory.ResidentTensor]:
     carried = [
         _slot_to_resident(s, slots[s], f"op[{op_idx}] (while_loop) carried")
@@ -5563,21 +5637,29 @@ def _run_while_loop_op(
         if wl.max_iterations > 0 and iterations >= wl.max_iterations:
             break
         loop_inputs = [*carried, *invariants]
-        cond_out, cond_cold = wl.cond.execute_with_compile_info(loop_inputs)
+        cond_out, cond_cold = wl.cond.execute_with_compile_info(
+            loop_inputs,
+            update_cudagraph_snapshot=False,
+            deferred_snapshots=deferred_snapshots,
+        )
         if cond_cold and compiled_flag is not None:
             compiled_flag[0] = True
         if not _validate_cond_output(cond_out, op_idx):
             break
         last_body_inputs = loop_inputs
         next_carried, body_cold = wl.body.execute_with_compile_info(
-            loop_inputs, update_cudagraph_snapshot=False
+            loop_inputs,
+            update_cudagraph_snapshot=False,
+            deferred_snapshots=deferred_snapshots,
         )
         if body_cold and compiled_flag is not None:
             compiled_flag[0] = True
         carried = next_carried
         iterations += 1
-    if last_body_inputs is not None:
-        wl.body.commit_cudagraph_snapshot(last_body_inputs)
+    if last_body_inputs is not None and deferred_snapshots is not None:
+        snapshot = wl.body.snapshot_cudagraph_inputs(last_body_inputs)
+        if snapshot is not None:
+            deferred_snapshots[id(wl.body)] = (wl.body, snapshot)
     return carried
 
 
@@ -5586,14 +5668,27 @@ def _run_function_ops_with_compile_info(
     slots: list[_SlotValue],
     before_op: Callable[[int], None] | None = None,
     after_ops: Callable[[], None] | None = None,
+    *,
+    update_cudagraph_snapshot: bool = True,
+    deferred_snapshots: _DeferredCudagraphSnapshots | None = None,
 ) -> tuple[list[worker_memory.ResidentTensor], bool]:
     compiled_flag = [False]
+    own_deferred: _DeferredCudagraphSnapshots | None = (
+        {} if deferred_snapshots is None and update_cudagraph_snapshot else None
+    )
+    active_deferred = own_deferred if own_deferred is not None else deferred_snapshots
     with torch.no_grad():
         for op_idx, op in enumerate(fn.ops):
             if before_op is not None:
                 before_op(op_idx)
             if op.while_loop is not None:
-                final_carried = _run_while_loop_op(op.while_loop, op_idx, slots, compiled_flag)
+                final_carried = _run_while_loop_op(
+                    op.while_loop,
+                    op_idx,
+                    slots,
+                    compiled_flag,
+                    deferred_snapshots=active_deferred,
+                )
                 for offset, carried_entry in enumerate(final_carried):
                     slots[op.output_start + offset] = _SlotValue(
                         value=carried_entry.tensor,
@@ -5674,6 +5769,9 @@ def _run_function_ops_with_compile_info(
                 shared_weight_ids=entry.shared_keys,
             )
         )
+    if own_deferred:
+        for sub_fn, snapshot in own_deferred.values():
+            sub_fn.commit_cudagraph_snapshot_refs(snapshot)
     return outputs, compiled_flag[0]
 
 
@@ -5707,8 +5805,16 @@ def _init_function_slots(
 def _execute_function_with_compile_info(
     fn: _CompiledFunction,
     inputs: Sequence[worker_memory.ResidentTensor],
+    *,
+    update_cudagraph_snapshot: bool = True,
+    deferred_snapshots: _DeferredCudagraphSnapshots | None = None,
 ) -> tuple[list[worker_memory.ResidentTensor], bool]:
-    return _run_function_ops_with_compile_info(fn, _init_function_slots(fn, inputs))
+    return _run_function_ops_with_compile_info(
+        fn,
+        _init_function_slots(fn, inputs),
+        update_cudagraph_snapshot=update_cudagraph_snapshot,
+        deferred_snapshots=deferred_snapshots,
+    )
 
 
 def execute_function(
