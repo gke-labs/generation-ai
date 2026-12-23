@@ -57,11 +57,27 @@ type tailMatch struct {
 	Out  uint32   'ssa:"out=Cons.0,dtype=$In,shape=$In"'
 }
 
+// +ssa:pattern,crossbarrier
+type leafPatMatch struct {
+	In   uint32   'ssa:"in,peel=aliases"'
+	Leaf *ssaNode 'ssa:"from=In,op=aten.neg.default"'
+}
+
+// +ssa:pattern,crossbarrier
+type crossPatMatch struct {
+	In   uint32        'ssa:"in,dtype=bool"'
+	Cmp  *ssaNode      'ssa:"from=In,peel=shapes,op=aten.le.Tensor"'
+	Peel []*ssaNode    'ssa:"peel=Cmp"'
+	Arg  uint32        'ssa:"arg=Cmp.0:self,peel=shapes"'
+	Nest *leafPatMatch 'ssa:"sub=Arg,optional"'
+}
+
 // +ssa:rule=bare_match,anchor=N
 type Match struct {
-	N *ssaNode 'ssa:"root,op=aten.neg.default"'
-	X uint32   'ssa:"arg=N.0:self,dtype=$Solo"'
-	O uint32   'ssa:"out=N.0, dtype = int64 "'
+	N   *ssaNode       'ssa:"root,op=aten.neg.default"'
+	X   uint32         'ssa:"arg=N.0:self,dtype=$Solo"'
+	O   uint32         'ssa:"out=N.0, dtype = int64 "'
+	Sub *crossPatMatch 'ssa:"sub=X,optional"'
 }
 
 // +ssa:rule=leaked_group,anchor=N
@@ -101,8 +117,8 @@ type ignoredGenMatch struct {
 	if err != nil {
 		t.Fatalf("parseDir: %v", err)
 	}
-	if pkgName != "sample" || len(specs) != 5 {
-		t.Fatalf("parseDir got pkg=%q specs=%d, want sample and 5", pkgName, len(specs))
+	if pkgName != "sample" || len(specs) != 7 {
+		t.Fatalf("parseDir got pkg=%q specs=%d, want sample and 7", pkgName, len(specs))
 	}
 
 	out1, err := emitPackage(pkgName, specs)
@@ -142,10 +158,18 @@ type ignoredGenMatch struct {
 	if guardIdx < 0 || usesIdx < 0 || guardIdx >= usesIdx {
 		t.Errorf("expected g.useCount(m.In) != 2 before g.uses(m.In), got indices %d and %d", guardIdx, usesIdx)
 	}
-	// Verify self-contained descriptor edges resolve slot captures back to nodes.
-	for _, want := range []string{`Edge: "from:Root.0:self", Peel: "aliases"`, `Edge: "use:Root.0"`} {
+	// Verify self-contained descriptor edges resolve slot captures and qualify nested sub-patterns.
+	for _, want := range []string{
+		`Edge: "from:Root.0:self", Peel: "aliases"`,
+		`{Field: "Tail.Cons", Ops: []string{"aten.div.Tensor", "aten.div.Tensor_mode"}, Edge: "use:Root.0", Peel: "", Optional: true}`,
+		`{Field: "Sub.Cmp", Ops: []string{"aten.le.Tensor"}, Edge: "from:N.0:self", Peel: "shapes", Optional: true}`,
+		`{Field: "Sub.Nest.Leaf", Ops: []string{"aten.neg.default"}, Edge: "from:Sub.Cmp.0:self", Peel: "aliases", Optional: true}`,
+		"g.stripTransparent(m.In, nil, peelShapes|peelCrossBarrier)",
+		"m.Peel = peelCmp",
+		"if n.barrierEpoch == root.barrierEpoch",
+	} {
 		if !strings.Contains(got, want) {
-			t.Errorf("generated descriptor missing %s", want)
+			t.Errorf("generated output missing %s", want)
 		}
 	}
 
@@ -163,7 +187,7 @@ type ignoredGenMatch struct {
 			}
 		}
 	}
-	for _, want := range []string{"init", "matchAddNorm", "matchAltBounded", "matchTail", "matchMatch", "matchGrouped"} {
+	for _, want := range []string{"init", "matchAddNorm", "matchAltBounded", "matchTail", "matchLeafPat", "matchCrossPat", "matchMatch", "matchGrouped"} {
 		if !slices.Contains(funcNames, want) {
 			t.Errorf("generated functions %v missing %q", funcNames, want)
 		}
@@ -175,6 +199,28 @@ type ignoredGenMatch struct {
 	}
 	if !hasDescriptors {
 		t.Error("generated file missing generatedRuleDescriptors")
+	}
+
+	// Verify metadata containing "slices." does not trigger an unused slices import.
+	noSlicesDir := t.TempDir()
+	noSlicesSrc := tick(`package p
+// +ssa:rule=slices.rule,anchor=N
+type slicesMetaMatch struct {
+	N *ssaNode 'ssa:"root,op=aten.slices.default"'
+}`)
+	if err := os.WriteFile(filepath.Join(noSlicesDir, "r.go"), []byte(noSlicesSrc), 0o644); err != nil {
+		t.Fatalf("write noSlices fixture: %v", err)
+	}
+	pName, pSpecs, err := parseDir(noSlicesDir)
+	if err != nil {
+		t.Fatalf("parseDir noSlices: %v", err)
+	}
+	noSlicesOut, err := emitPackage(pName, pSpecs)
+	if err != nil {
+		t.Fatalf("emitPackage noSlices: %v", err)
+	}
+	if strings.Contains(string(noSlicesOut), `import "slices"`) {
+		t.Fatalf("unexpected slices import when only metadata contains slices.:\n%s", noSlicesOut)
 	}
 }
 
@@ -339,6 +385,96 @@ type badMatch struct {
 	Sub *missingPat 'ssa:"sub=Out,optional"'
 }`),
 			want: "not a +ssa:pattern",
+		},
+		{
+			name: "invalid_peel_capture",
+			src: tick(`package p
+// +ssa:rule=bad,anchor=N
+type badMatch struct {
+	N    *ssaNode   'ssa:"root,op=aten.neg.default"'
+	Peel []*ssaNode 'ssa:"peel=N"'
+}`),
+			want: `must reference a prior peeled node or slot`,
+		},
+		{
+			name: "conflicting_node_sources",
+			src: tick(`package p
+// +ssa:rule=bad,anchor=N
+type badMatch struct {
+	N *ssaNode 'ssa:"root,from=X,op=aten.neg.default"'
+}`),
+			want: "node requires exactly one of root, from=, or use=",
+		},
+		{
+			name: "conflicting_slot_sources",
+			src: tick(`package p
+// +ssa:rule=bad,anchor=N
+type badMatch struct {
+	N *ssaNode 'ssa:"root,op=aten.neg.default"'
+	X uint32   'ssa:"arg=N.0:self,out=N.0"'
+}`),
+			want: "slot requires exactly one of in, arg=, or out=",
+		},
+		{
+			name: "peel_on_root_node",
+			src: tick(`package p
+// +ssa:rule=bad,anchor=N
+type badMatch struct {
+	N *ssaNode 'ssa:"root,peel=aliases,op=aten.neg.default"'
+}`),
+			want: "peel= on node requires from=",
+		},
+		{
+			name: "peel_on_use_node",
+			src: tick(`package p
+// +ssa:rule=bad,anchor=N
+type badMatch struct {
+	N *ssaNode 'ssa:"root,op=aten.neg.default"'
+	O uint32   'ssa:"out=N.0"'
+	U *ssaNode 'ssa:"use=O,peel=aliases,op=aten.abs.default"'
+}`),
+			want: "peel= on node requires from=",
+		},
+		{
+			name: "in_slot_in_rule",
+			src: tick(`package p
+// +ssa:rule=bad,anchor=N
+type badMatch struct {
+	N *ssaNode 'ssa:"root,op=aten.neg.default"'
+	X uint32   'ssa:"in"'
+}`),
+			want: "in slot is only valid in +ssa:pattern",
+		},
+		{
+			name: "root_node_in_pattern",
+			src: tick(`package p
+// +ssa:pattern
+type badPat struct {
+	In uint32   'ssa:"in"'
+	N  *ssaNode 'ssa:"root,op=aten.neg.default"'
+}`),
+			want: "root node is only valid in +ssa:rule",
+		},
+		{
+			name: "cyclic_subpattern",
+			src: tick(`package p
+// +ssa:pattern
+type aPat struct {
+	In uint32 'ssa:"in"'
+	B  *bPat  'ssa:"sub=In,optional"'
+}
+// +ssa:pattern
+type bPat struct {
+	In uint32 'ssa:"in"'
+	A  *aPat  'ssa:"sub=In,optional"'
+}
+// +ssa:rule=bad,anchor=N
+type badMatch struct {
+	N *ssaNode 'ssa:"root,op=aten.neg.default"'
+	X uint32   'ssa:"arg=N.0:self"'
+	A *aPat    'ssa:"sub=X,optional"'
+}`),
+			want: `cyclic sub-pattern "aPat"`,
 		},
 	}
 
