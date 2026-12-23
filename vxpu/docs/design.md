@@ -1204,9 +1204,15 @@ Execution adapts to the target accelerator:
   bounces.
 - When `compile=false` (or when compilation falls back), the worker runs the
   loop eagerly on the host.
-In `vxpu-router`, `newSSAGraph` fails closed on requests that contain a
-`while_loop` op so all SSA rewrite rules leave them untouched and forward them
-to `TensorWorker`.
+In `vxpu-router`, the SSA rewriter treats each `while_loop` op as an opaque
+mutation barrier in the enclosing graph and recursively applies target-gated
+SSA rewrite rules inside its `cond` and `body` subgraphs. On CUDA sessions,
+`vxpu-router` then runs a sound loop buffer-donation pass that rewrites
+functional updates of uniquely-owned loop-carried buffers into in-place updates
+so `TensorWorker` avoids per-step full-buffer copies and keeps those buffers
+static for CUDA graphs. The pass fails closed whenever it cannot prove unique
+ownership and non-aliasing. Non-CUDA targets, including XLA/TPU and CPU, leave
+functional updates untouched so OpenXLA handles buffer donation natively.
 
 `TensorWorker` also loads compiled `.pt2` graph packages into the same session
 function table through `LoadCompiledFunction`. `vxpu-agent` passes its staged

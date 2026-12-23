@@ -3216,10 +3216,20 @@ aoti.compile_package(ep, sys.argv[1])
 
 func startRouterWithRealWorker(t *testing.T, checkImport string) (string, string, string) {
 	t.Helper()
-	return startRouterWithRealWorkerAndStore(t, checkImport, "")
+	return startRouterWithRealWorkerOptions(t, checkImport, "", "")
 }
 
 func startRouterWithRealWorkerAndStore(t *testing.T, checkImport string, modelstoreURL string) (string, string, string) {
+	t.Helper()
+	return startRouterWithRealWorkerOptions(t, checkImport, modelstoreURL, "")
+}
+
+func startRouterWithRealWorkerAndTrace(t *testing.T, checkImport string, traceDir string) (string, string, string) {
+	t.Helper()
+	return startRouterWithRealWorkerOptions(t, checkImport, "", traceDir)
+}
+
+func startRouterWithRealWorkerOptions(t *testing.T, checkImport string, modelstoreURL string, traceDir string) (string, string, string) {
 	t.Helper()
 	root := findRouterTestGitRoot()
 	if root == "" {
@@ -3267,6 +3277,9 @@ func startRouterWithRealWorkerAndStore(t *testing.T, checkImport string, modelst
 	routerSrv := NewServer(nil, "", "", "")
 	if ws != nil {
 		routerSrv.UseWeightStore(ws)
+	}
+	if traceDir != "" {
+		routerSrv.UseFunctionTraceDir(traceDir)
 	}
 	routerSrv.UseLocalAgent(agentAddr)
 	routerAddr := startTestGRPC(t, func(s *grpc.Server) {
