@@ -40,6 +40,7 @@ from torch._C._dynamo.eval_frame import (
 )
 from torch._dynamo.callback import CallbackArgs, CallbackTrigger, callback_handler
 from torch._guards import detect_fake_mode
+from torch._ops import HigherOrderOperator
 from torch._subclasses.fake_tensor import FakeTensorMode, is_fake_tensor, maybe_get_fake_mode
 from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.overrides import TorchFunctionMode
@@ -987,7 +988,17 @@ def _copy_meta_elem(dst: torch.Tensor, src: torch.Tensor, src_ref: _Handle) -> t
     return dst
 
 
+def _wrap_mode_callable(mode: TorchDispatchMode, fn: Callable[..., Any]) -> Callable[..., Any]:
+    def _wrapped(*args: object, **kwargs: object) -> object:
+        with mode:
+            return fn(*args, **kwargs)
+
+    return _wrapped
+
+
 class _RemoteDispatchMode(TorchDispatchMode):
+    supports_higher_order_operators = True
+
     def __init__(self, session: RemoteSession) -> None:
         super().__init__()  # pyright: ignore[reportUnknownMemberType]
         self._session = session
@@ -1000,6 +1011,21 @@ class _RemoteDispatchMode(TorchDispatchMode):
         self, func: Any, types: tuple[type, ...], args: tuple[object, ...] = (), kwargs: Mapping[str, object] | None = None
     ) -> object:
         kw = kwargs or {}
+        if isinstance(func, HigherOrderOperator):
+            if _active_fake_mode() is None and _first_fake_remote((args, kw)) is None:
+                kernels = cast(Mapping[object, object], getattr(func, "py_kernels", {}))
+                dispatch_key: Any = getattr(torch._C, "DispatchKey")  # pyright: ignore[reportPrivateUsage]
+                kernel = kernels.get(dispatch_key.CompositeExplicitAutograd)
+                if kernel is None:
+                    kernel = kernels.get(dispatch_key.CompositeImplicitAutograd)
+                if callable(kernel):
+                    self._session.abort_capture(f"higher-order op {func}")
+                    if func is torch.ops.higher_order.while_loop:
+                        with self:
+                            return kernel(*args, **kw)
+                    wrapped_args = tuple(_wrap_mode_callable(self, a) if callable(a) else a for a in args)
+                    return kernel(*wrapped_args, **kw)
+            return cast(object, func(*args, **kw))
         if (first_fake := _fake_remote_for_dispatch(args, kw)) is not None:
             return _dispatch_fake(func, args, kw, first_fake)
         if _find_session((args, kw)) is not None or _check_remote_device(self._session, kw.get("device")):
@@ -1047,6 +1073,8 @@ class _DynamoEagerRemoteMode(TorchDispatchMode):
     FakeTensorMode is active on the dispatch stack.
     """
 
+    supports_higher_order_operators = True
+
     def __init__(self, session: RemoteSession) -> None:
         super().__init__()  # pyright: ignore[reportUnknownMemberType]
         self._session = session
@@ -1064,11 +1092,12 @@ class _DynamoEagerRemoteMode(TorchDispatchMode):
     ) -> object:
         kw = kwargs or {}
         if (
-            _active_fake_mode() is not None
+            isinstance(func, HigherOrderOperator)
+            or _active_fake_mode() is not None
             or _first_fake_remote((args, kw)) is not None
             or any(isinstance(t, torch.Tensor) and is_fake_tensor(t) for t in pytree.tree_leaves((args, kw)))
         ):
-            return func(*args, **kw)
+            return cast(object, func(*args, **kw))
         if _check_remote_device(self._session, target_device(func, args, kw)):
             return _dispatch_aten(self._session, func, args, kw)
         return func(*args, **kw)
