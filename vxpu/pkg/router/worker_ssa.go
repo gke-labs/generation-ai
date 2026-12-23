@@ -249,6 +249,8 @@ type ssaRewriteRule struct {
 	priority int
 	// catalogOp names the kernel catalog op required on the target device, or empty.
 	catalogOp string
+	// devices restricts the rule to listed normalized device types (such as "cuda" or "tpu"), or empty for all devices.
+	devices []string
 	// opNames restricts match calls to listed ops, or empty for all pure ops.
 	opNames []string
 	// pureOps lists pure, deterministic, non-mutating ops produced by this rule.

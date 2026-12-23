@@ -62,6 +62,11 @@ func registerRewriteRuleInto(rules []ssaRewriteRule, pure map[string]bool, rule 
 	if slices.ContainsFunc(rules, func(r ssaRewriteRule) bool { return r.name == rule.name }) {
 		panic(fmt.Sprintf("router: duplicate rewrite rule %q", rule.name))
 	}
+	for _, dev := range rule.devices {
+		if strings.TrimSpace(dev) == "" {
+			panic(fmt.Sprintf("router: rewrite rule %q declared an empty device", rule.name))
+		}
+	}
 	for _, op := range rule.pureOps {
 		if strings.TrimSpace(op) == "" {
 			panic(fmt.Sprintf("router: rewrite rule %q declared an empty pure op", rule.name))
@@ -70,6 +75,7 @@ func registerRewriteRuleInto(rules []ssaRewriteRule, pure map[string]bool, rule 
 	for _, op := range rule.pureOps {
 		pure[op] = true
 	}
+	rule.devices = slices.Clone(rule.devices)
 	rule.opNames = slices.Clone(rule.opNames)
 	rule.pureOps = slices.Clone(rule.pureOps)
 	rules = append(rules, rule)
@@ -148,8 +154,19 @@ func activeRewriteRulesForDevice(device string, rules []ssaRewriteRule) []ssaRew
 }
 
 func activeRewriteRulesWithLookup(device string, rules []ssaRewriteRule, lookup func(device, catalogOp string) (int64, bool, bool)) []ssaRewriteRule {
+	target := ""
+	if strings.TrimSpace(device) != "" {
+		target = kernelplan.NormalizeDeviceType(device)
+	}
 	var active []ssaRewriteRule
 	for _, rule := range rules {
+		if len(rule.devices) > 0 {
+			if target == "" || !slices.ContainsFunc(rule.devices, func(d string) bool {
+				return kernelplan.NormalizeDeviceType(d) == target
+			}) {
+				continue
+			}
+		}
 		if rule.catalogOp != "" {
 			maxRows, hasMaxRows, ok := lookup(device, rule.catalogOp)
 			if !ok {
