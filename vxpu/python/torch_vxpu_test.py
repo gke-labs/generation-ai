@@ -1582,6 +1582,200 @@ def _run_in_subprocess() -> int:
                 self.assertTrue(torch.allclose(out_shrink.cpu(), sub_a + sub_b, atol=1e-5))
                 self.assertEqual(tuple(out_shrink.as_strided((4, 4), (4, 1), 0).cpu().shape), (4, 4))
 
+        def test_wrapped_cpu_scalar_precision_and_promotion(self) -> None:
+            with torch_vxpu.connect(self.addr, device="cpu"):
+
+                def _assert_bit_equal(got_v: torch.Tensor, ref: torch.Tensor, label: str) -> None:
+                    got_cpu = got_v.cpu()
+                    self.assertEqual(got_v.dtype, ref.dtype, f"{label}: client dtype")
+                    self.assertEqual(got_cpu.dtype, ref.dtype, f"{label}: worker dtype")
+                    self.assertEqual(tuple(got_cpu.shape), tuple(ref.shape), f"{label}: shape")
+                    self.assertTrue(
+                        torch.equal(got_cpu, ref),
+                        f"{label}: got={got_cpu!r} ref={ref!r}",
+                    )
+
+                scale = math.sqrt(2048)
+                x_bf16 = torch.tensor([-105.0], dtype=torch.bfloat16)
+                x_bf16_v = x_bf16.to("vxpu")
+                torch_vxpu.synchronize()
+                self.servicer.executed_ops.clear()
+                torch_vxpu.reset_stats()
+                div_res = x_bf16_v / scale
+                _assert_bit_equal(div_res, x_bf16 / scale, "bf16_div_sqrt2048")
+                self.assertEqual(float(div_res.cpu().item()), -2.3125)
+                self.assertEqual(self.servicer.executed_ops, ["aten.div.Scalar"])
+                self.assertEqual(torch_vxpu.stats()["sync_fallback_calls"], 0)
+
+                vals = [-105.0, -3.5, 0.25, 1.0, 7.0, 123.0]
+                scalars: tuple[float | int, ...] = (scale, math.pi, 1.0 / 3.0, 0.7071067811865475, 2, 3)
+                for dt in (torch.bfloat16, torch.float16):
+                    t_cpu = torch.tensor(vals, dtype=dt)
+                    t_v = t_cpu.to("vxpu")
+                    t2_cpu = t_cpu.reshape(2, 3).t()
+                    t2_v = t_v.reshape(2, 3).t()
+                    t0_cpu = torch.tensor(-105.0, dtype=dt)
+                    t0_v = t0_cpu.to("vxpu")
+                    pos_cpu = torch.tensor([0.5, 1.5, 2.0, 7.0], dtype=dt)
+                    pos_v = pos_cpu.to("vxpu")
+
+                    torch_vxpu.synchronize()
+                    self.servicer.executed_ops.clear()
+                    torch_vxpu.reset_stats()
+
+                    for s in scalars:
+                        tag = f"{dt}_{s}"
+                        _assert_bit_equal(t_v / s, t_cpu / s, f"div_{tag}")
+                        _assert_bit_equal(s / t_v, s / t_cpu, f"rdiv_{tag}")
+                        _assert_bit_equal(t_v * s, t_cpu * s, f"mul_{tag}")
+                        _assert_bit_equal(s * t_v, s * t_cpu, f"rmul_{tag}")
+                        _assert_bit_equal(t_v + s, t_cpu + s, f"add_{tag}")
+                        _assert_bit_equal(s + t_v, s + t_cpu, f"radd_{tag}")
+                        _assert_bit_equal(t_v - s, t_cpu - s, f"sub_{tag}")
+                        _assert_bit_equal(s - t_v, s - t_cpu, f"rsub_{tag}")
+                        _assert_bit_equal(
+                            torch.add(t_v, s, alpha=2.5),
+                            torch.add(t_cpu, s, alpha=2.5),
+                            f"add_alpha_{tag}",
+                        )
+                        _assert_bit_equal(
+                            torch.sub(t_v, s, alpha=2.5),
+                            torch.sub(t_cpu, s, alpha=2.5),
+                            f"sub_alpha_{tag}",
+                        )
+                        _assert_bit_equal(
+                            torch.sub(s, t_v, alpha=2.5),
+                            torch.sub(s, t_cpu, alpha=2.5),
+                            f"rsub_alpha_{tag}",
+                        )
+                        _assert_bit_equal(
+                            torch.div(t_v, s, rounding_mode="trunc"),
+                            torch.div(t_cpu, s, rounding_mode="trunc"),
+                            f"div_trunc_{tag}",
+                        )
+                        _assert_bit_equal(
+                            torch.div(t_v, s, rounding_mode="floor"),
+                            torch.div(t_cpu, s, rounding_mode="floor"),
+                            f"div_floor_{tag}",
+                        )
+                        _assert_bit_equal(t0_v / s, t0_cpu / s, f"0d_div_{tag}")
+                        _assert_bit_equal(t2_v / s, t2_cpu / s, f"noncontig_div_{tag}")
+
+                        # In-place and out= variants (same dtype, different dtype, resized empty out).
+                        _assert_bit_equal(t_v.clone().div_(s), t_cpu.clone().div_(s), f"div_ip_{tag}")
+                        _assert_bit_equal(t_v.clone().mul_(s), t_cpu.clone().mul_(s), f"mul_ip_{tag}")
+                        _assert_bit_equal(t_v.clone().add_(s), t_cpu.clone().add_(s), f"add_ip_{tag}")
+                        _assert_bit_equal(t_v.clone().sub_(s), t_cpu.clone().sub_(s), f"sub_ip_{tag}")
+                        _assert_bit_equal(t2_v.clone().div_(s), t2_cpu.clone().div_(s), f"nc_div_ip_{tag}")
+
+                        out_same_v = torch.zeros_like(t_v)
+                        out_same_c = torch.zeros_like(t_cpu)
+                        torch.div(t_v, s, out=out_same_v)
+                        torch.div(t_cpu, s, out=out_same_c)
+                        _assert_bit_equal(out_same_v, out_same_c, f"div_out_same_{tag}")
+
+                        out_f32_v = torch.zeros(t_cpu.shape, dtype=torch.float32, device="vxpu")
+                        out_f32_c = torch.zeros(t_cpu.shape, dtype=torch.float32)
+                        torch.div(t_v, s, out=out_f32_v)
+                        torch.div(t_cpu, s, out=out_f32_c)
+                        _assert_bit_equal(out_f32_v, out_f32_c, f"div_out_f32_{tag}")
+
+                        out_empty_v = torch.zeros(0, dtype=torch.float32, device="vxpu")
+                        out_empty_c = torch.zeros(0, dtype=torch.float32)
+                        torch.div(t_v, s, out=out_empty_v)
+                        torch.div(t_cpu, s, out=out_empty_c)
+                        _assert_bit_equal(out_empty_v, out_empty_c, f"div_out_resize_{tag}")
+
+                    # Pow with Python float/int scalars (out-of-place, reversed, in-place, out=).
+                    for exp in (2.5, 2):
+                        _assert_bit_equal(pos_v**exp, pos_cpu**exp, f"pow_{dt}_{exp}")
+                        _assert_bit_equal(exp**pos_v, exp**pos_cpu, f"rpow_{dt}_{exp}")
+                        _assert_bit_equal(
+                            pos_v.clone().pow_(exp), pos_cpu.clone().pow_(exp), f"pow_ip_{dt}_{exp}"
+                        )
+                        pow_out_v = torch.zeros_like(pos_v)
+                        pow_out_c = torch.zeros_like(pos_cpu)
+                        torch.pow(pos_v, exp, out=pow_out_v)
+                        torch.pow(pos_cpu, exp, out=pow_out_c)
+                        _assert_bit_equal(pow_out_v, pow_out_c, f"pow_out_{dt}_{exp}")
+
+                    # None of the wrapped-scalar ops above should materialize an unwrapped
+                    # device scalar_tensor or bounce through synchronous fallback.
+                    self.assertNotIn("aten.scalar_tensor.default", self.servicer.executed_ops)
+                    self.assertEqual(torch_vxpu.stats()["sync_fallback_calls"], 0)
+
+                # Unwrapped 0-D tensors preserve native 0-D tensor type promotion.
+                unwrapped_f32 = torch.tensor(2.0, dtype=torch.float32)
+                unwrapped_f64 = torch.tensor(1.5, dtype=torch.float64)
+                bf0_cpu = torch.tensor(-105.0, dtype=torch.bfloat16)
+                bf0_v = bf0_cpu.to("vxpu")
+                i32_cpu = torch.tensor([1, 2, 3], dtype=torch.int32)
+                i32_v = i32_cpu.to("vxpu")
+                torch_vxpu.synchronize()
+                self.servicer.executed_ops.clear()
+                _assert_bit_equal(bf0_v / unwrapped_f32, bf0_cpu / unwrapped_f32, "bf0_div_unwrapped_f32")
+                _assert_bit_equal(i32_v + unwrapped_f64, i32_cpu + unwrapped_f64, "i32_add_unwrapped_f64")
+                self.assertIn("aten.scalar_tensor.default", self.servicer.executed_ops)
+
+                # Cross-category wrapped scalars preserve promotion.
+                _assert_bit_equal(i32_v + 1.5, i32_cpu + 1.5, "i32_plus_float")
+                _assert_bit_equal(i32_v / 2, i32_cpu / 2, "i32_div_int")
+                _assert_bit_equal(
+                    torch.tensor([True, False], device="vxpu") * 1.5,
+                    torch.tensor([True, False]) * 1.5,
+                    "bool_mul_float",
+                )
+
+                # Non-rewritten ops with wrapped CPU 0-D scalars must keep client and
+                # worker metadata consistent (Fast path 2b ambiguity guard).
+                cond_cpu = torch.tensor([True, False, True])
+                cond_v = cond_cpu.to("vxpu")
+                _assert_bit_equal(
+                    torch.where(cond_v, i32_v, 1.5),
+                    torch.where(cond_cpu, i32_cpu, 1.5),
+                    "where_i32_float_scalar",
+                )
+                for label, res_v in (
+                    ("floor_divide_scalar_i32", torch.floor_divide(1.5, i32_v)),
+                    ("floor_divide_scalar_bf0", torch.floor_divide(1.5, bf0_v)),
+                ):
+                    res_cpu = res_v.cpu()
+                    self.assertEqual(res_v.dtype, res_cpu.dtype, f"{label}: client/worker dtype")
+
+                # Lazy wider-dtype out= buffers shrunk or reshaped without growing storage
+                # must still resize on the worker before copy_.
+                x4_cpu = torch.tensor([-105.0, 2.0, 3.0, 4.0], dtype=torch.bfloat16)
+                x4_v = x4_cpu.to("vxpu")
+                for label, src_v, src_c, out_shape in (
+                    ("lazy_out_shrink", x4_v, x4_cpu, (10,)),
+                    ("lazy_out_same_nbytes_reshape", x4_v, x4_cpu, (2, 2)),
+                    ("lazy_out_shrink_to_1", x_bf16_v, x_bf16, (10,)),
+                ):
+                    out_v = torch.empty(out_shape, dtype=torch.float32, device="vxpu")
+                    out_c = torch.empty(out_shape, dtype=torch.float32)
+                    torch.div(src_v, scale, out=out_v)
+                    torch.div(src_c, scale, out=out_c)
+                    _assert_bit_equal(out_v, out_c, label)
+
+                # Non-default client floating dtype still rewrites floating tensors and
+                # preserves client default dtype for int + float scalar.
+                prev_default = torch.get_default_dtype()
+                try:
+                    torch.set_default_dtype(torch.bfloat16)
+                    torch_vxpu.synchronize()
+                    self.servicer.executed_ops.clear()
+                    _assert_bit_equal(x_bf16_v / scale, x_bf16 / scale, "default_bf16_div")
+                    self.assertEqual(self.servicer.executed_ops, ["aten.div.Scalar"])
+                    _assert_bit_equal(i32_v + 1.5, i32_cpu + 1.5, "default_bf16_i32_plus_float")
+                finally:
+                    torch.set_default_dtype(prev_default)
+
+                # Illegal in-place float-into-int cast still fails on worker.
+                bad_i32 = torch.tensor([1, 2], dtype=torch.int32, device="vxpu")
+                with self.assertRaises(RuntimeError):
+                    bad_i32.add_(1.5)
+                    torch_vxpu.synchronize()
+
         def test_stream_op_interning_and_cap(self) -> None:
             ext = torch_vxpu.ensure_registered()
             with torch_vxpu.connect(self.addr, device="cpu") as sess:
@@ -1596,7 +1790,7 @@ def _run_in_subprocess() -> int:
                     len(self.servicer.interned_op_names),
                     len(set(self.servicer.interned_op_names)),
                 )
-                self.assertIn("aten.add.out", self.servicer.interned_op_names)
+                self.assertIn("aten.add.Scalar_out", self.servicer.interned_op_names)
                 self.assertEqual(self.servicer.inline_op_names, [])
                 self.assertEqual(self.servicer.unary_put_calls, 0)
                 self.assertEqual(self.servicer.unary_run_ops_calls, 0)
@@ -1622,7 +1816,7 @@ def _run_in_subprocess() -> int:
                 z = torch.ones((2, 2)).to("vxpu")
                 z.add_(2.0)
                 self.assertTrue(torch.allclose(z.cpu(), torch.full((2, 2), 3.0), atol=1e-5))
-                self.assertIn("aten.add.out", self.servicer.interned_op_names)
+                self.assertIn("aten.add.Scalar_out", self.servicer.interned_op_names)
             self.assertEqual(ext.stream_interned_op_count(), 0)
 
         def test_cpp_stream_wire_encoding_round_trip_and_e2e(self) -> None:
@@ -3668,6 +3862,49 @@ def _run_cuda_in_subprocess() -> int:
             finally:
                 torch.compiler.reset()
                 inductor_utils.clear_caches()
+                server.stop(grace=1)
+                servicer.close()
+
+        def test_wrapped_cpu_scalar_precision_cuda_parity(self) -> None:
+            servicer = _CudaDefineServicer()
+            server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+            worker_pb2_grpc.add_TensorWorkerServicer_to_server(servicer, server)
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            try:
+                scale = math.sqrt(2048)
+                vals = [-105.0, -3.5, 0.25, 1.0, 7.0, 123.0]
+                scalars: tuple[float | int, ...] = (scale, math.pi, 1.0 / 3.0, 2)
+                with torch_vxpu.connect(f"127.0.0.1:{port}", device="cuda", timeout=120.0):
+                    x_bf = torch.tensor([-105.0], dtype=torch.bfloat16, device="vxpu")
+                    ref_bf = torch.tensor([-105.0], dtype=torch.bfloat16, device="cuda")
+                    got_div = (x_bf / scale).cpu()
+                    ref_div = (ref_bf / scale).cpu()
+                    self.assertTrue(torch.equal(got_div, ref_div))
+                    self.assertEqual(float(got_div.item()), -2.3125)
+
+                    for dt in (torch.bfloat16, torch.float16):
+                        t_ref = torch.tensor(vals, dtype=dt, device="cuda")
+                        t_v = t_ref.cpu().to("vxpu")
+                        pos_ref = torch.tensor([0.5, 1.5, 2.0, 7.0], dtype=dt, device="cuda")
+                        pos_v = pos_ref.cpu().to("vxpu")
+                        for s in scalars:
+                            self.assertTrue(torch.equal((t_v / s).cpu(), (t_ref / s).cpu()))
+                            self.assertTrue(torch.equal((s / t_v).cpu(), (s / t_ref).cpu()))
+                            self.assertTrue(torch.equal((t_v * s).cpu(), (t_ref * s).cpu()))
+                            self.assertTrue(torch.equal((t_v + s).cpu(), (t_ref + s).cpu()))
+                            self.assertTrue(torch.equal((t_v - s).cpu(), (t_ref - s).cpu()))
+                            self.assertTrue(torch.equal((s - t_v).cpu(), (s - t_ref).cpu()))
+                            self.assertTrue(
+                                torch.equal(t_v.clone().div_(s).cpu(), t_ref.clone().div_(s).cpu())
+                            )
+                            out_v = torch.zeros_like(t_v)
+                            out_ref = torch.zeros_like(t_ref)
+                            torch.div(t_v, s, out=out_v)
+                            torch.div(t_ref, s, out=out_ref)
+                            self.assertTrue(torch.equal(out_v.cpu(), out_ref.cpu()))
+                        self.assertTrue(torch.equal((pos_v**2.5).cpu(), (pos_ref**2.5).cpu()))
+            finally:
                 server.stop(grace=1)
                 servicer.close()
 

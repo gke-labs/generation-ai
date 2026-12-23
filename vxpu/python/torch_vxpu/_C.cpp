@@ -1619,6 +1619,7 @@ EncodedArg encode_ivalue(
 at::Tensor make_meta_like(const at::Tensor& t) {
   if (!t.defined()) return t;
   if (t.device().is_cpu() && t.dim() == 0) {
+    if (t.unsafeGetTensorImpl()->is_wrapped_number()) return t;
     return at::Tensor(at::detail::empty_meta({}, t.scalar_type()));
   }
   if (t.storage_offset() == 0) {
@@ -2737,6 +2738,170 @@ bool has_wrapped_0d_dtype_ambiguity(
   return false;
 }
 
+bool is_wrapped_cpu_scalar(const at::Tensor& t) {
+  return t.defined() && t.device().is_cpu() && t.dim() == 0 &&
+      t.unsafeGetTensorImpl()->is_wrapped_number();
+}
+
+bool meta_output_has_wrapped_0d_ambiguity(
+    const c10::IValue& m_iv, const torch::jit::Stack& stack, size_t stack_base, size_t num_args) {
+  auto check_t = [&](const at::Tensor& t) {
+    return t.defined() &&
+        has_wrapped_0d_dtype_ambiguity(stack, stack_base, num_args, num_args, t.dim(), t.scalar_type());
+  };
+  if (m_iv.isTensor()) return check_t(m_iv.toTensor());
+  if (m_iv.isTensorList()) {
+    for (const at::Tensor& t : m_iv.toTensorList()) if (check_t(t)) return true;
+  } else if (m_iv.isTuple()) {
+    for (const c10::IValue& e : m_iv.toTupleRef().elements()) {
+      if (meta_output_has_wrapped_0d_ambiguity(e, stack, stack_base, num_args)) return true;
+    }
+  }
+  return false;
+}
+
+enum RewriteFlags : uint8_t {
+  kRwAlphaPos = 1 << 0,
+  kRwExactOut = 1 << 1,
+  kRwScalarFirst = 1 << 2,
+  kRwDivPromote = 1 << 3,
+  kRwDivMode = 1 << 4,
+  kRwAlphaOne = 1 << 5,
+};
+
+struct WrappedScalarRule {
+  const char *name, *ov_func, *ov_out;
+  bool on_arg0;
+  const char *target_name, *target_ov_func, *target_ov_out;
+  uint8_t flags;
+};
+
+constexpr WrappedScalarRule kWrappedScalarRules[] = {
+    {"aten::div", "Tensor", "out", false, "aten::div", "Scalar", "Scalar_out", kRwExactOut | kRwDivPromote},
+    {"aten::div", "Tensor_mode", "out_mode", false, "aten::div", "Scalar_mode", "Scalar_mode_out", kRwExactOut | kRwDivMode},
+    {"aten::mul", "Tensor", "out", false, "aten::mul", "Scalar", "Scalar_out", kRwExactOut},
+    {"aten::mul", "Tensor", "out", true, "aten::mul", "Scalar", "Scalar_out", kRwExactOut},
+    {"aten::add", "Tensor", "out", false, "aten::add", "Scalar", "Scalar_out", kRwAlphaPos | kRwExactOut},
+    {"aten::add", "Tensor", "out", true, "aten::add", "Scalar", "Scalar_out", kRwAlphaPos | kRwExactOut | kRwAlphaOne},
+    {"aten::sub", "Tensor", "out", false, "aten::sub", "Scalar", "Scalar_out", kRwAlphaPos | kRwExactOut},
+    {"aten::sub", "Tensor", "out", true, "aten::rsub", "Scalar", "Scalar_out", kRwAlphaPos | kRwExactOut},
+    {"aten::rsub", "Tensor", "Tensor_out", false, "aten::rsub", "Scalar", "Scalar_out", kRwAlphaPos | kRwExactOut},
+    {"aten::pow", "Tensor_Tensor", "Tensor_Tensor_out", false, "aten::pow", "Tensor_Scalar", "Tensor_Scalar_out", 0},
+    {"aten::pow", "Tensor_Tensor", "Tensor_Tensor_out", true, "aten::pow", "Scalar", "Scalar_out", kRwScalarFirst},
+};
+
+struct WrappedScalarRewrite {
+  std::string op_name, out_op_name;
+  bool out_requires_exact_dtype = false, scalar_first = false, alpha_is_positional = false;
+  size_t tensor_arg_idx = 0;
+  c10::ScalarType expected_dtype = c10::ScalarType::Undefined;
+  EncodedArg scalar_arg;
+};
+
+// Rewrites binary ops carrying a wrapped CPU 0-D scalar tensor
+// (is_wrapped_number() == true) to their native ATen *.Scalar / *.Scalar_out
+// overload so the worker executes with native wrapped-scalar precision.
+bool try_match_wrapped_scalar_rewrite(
+    const c10::FunctionSchema& schema, const torch::jit::Stack& stack,
+    size_t stack_base, size_t num_args, size_t out_arg_idx, WrappedScalarRewrite& out) {
+  const auto& schema_args = schema.arguments();
+  if (num_args < 2 || out_arg_idx < 2 ||
+      schema_args[0].kwarg_only() || schema_args[1].kwarg_only() ||
+      !stack[stack_base].isTensor() || !stack[stack_base + 1].isTensor()) return false;
+
+  const at::Tensor& a0 = stack[stack_base].toTensor();
+  const at::Tensor& a1 = stack[stack_base + 1].toTensor();
+  const bool w0 = is_wrapped_cpu_scalar(a0);
+  if (w0 == is_wrapped_cpu_scalar(a1)) return false;
+
+  const at::Tensor& scalar_t = w0 ? a0 : a1;
+  const at::Tensor& tensor_t = w0 ? a1 : a0;
+  if (!tensor_t.defined() || !tensor_t.device().is_privateuseone()) return false;
+
+  // Skip integral/bool rewrites when the client default floating dtype differs
+  // from the worker's float32 default so explicit out= preserves client dtype.
+  const c10::ScalarType default_dt = at::typeMetaToScalarType(at::get_default_dtype());
+  if (default_dt != c10::ScalarType::Float && scalar_type_category(tensor_t.scalar_type()) < 2) {
+    return false;
+  }
+
+  EncodedArg scalar_arg;
+  if (!try_encode_scalar(scalar_t.item(), scalar_arg)) return false;
+
+  auto find_op = [](const char* n, const char* o) -> std::optional<std::string> {
+    auto h = c10::Dispatcher::singleton().findSchema({n, o});
+    return h.has_value() ? std::optional<std::string>(format_op_name(h->schema())) : std::nullopt;
+  };
+  const std::string& name = schema.name();
+  const std::string& ov = schema.overload_name();
+  for (const WrappedScalarRule& r : kWrappedScalarRules) {
+    if (r.on_arg0 != w0 || name != r.name) continue;
+    const bool is_out = (ov == r.ov_out);
+    if (!is_out && ov != r.ov_func) continue;
+    if ((r.flags & (kRwAlphaPos | kRwDivMode)) != 0 && num_args < 3) return false;
+    if ((r.flags & kRwAlphaOne) != 0) {
+      const c10::IValue& a = stack[stack_base + 2];
+      if (!((a.isInt() && a.toInt() == 1) || (a.isDouble() && a.toDouble() == 1.0))) return false;
+    }
+
+    auto func_name = find_op(r.target_name, r.target_ov_func);
+    auto out_name = is_out ? find_op(r.target_name, r.target_ov_out) : std::optional<std::string>("");
+    if (!func_name.has_value() || !out_name.has_value()) return false;
+
+    const c10::ScalarType rt = at::result_type(tensor_t, scalar_t);
+    const c10::ScalarType div_dt = (c10::isFloatingType(rt) || c10::isComplexType(rt)) ? rt : default_dt;
+    c10::ScalarType expected_dt = (r.flags & kRwDivPromote) ? div_dt : rt;
+    if ((r.flags & kRwDivMode) != 0) {
+      const c10::IValue& mode_iv = stack[stack_base + 2];
+      if (mode_iv.isNone()) expected_dt = div_dt;
+      else if (!mode_iv.isString()) return false;
+    }
+
+    out = {std::move(*func_name), std::move(*out_name), (r.flags & kRwExactOut) != 0,
+           (r.flags & kRwScalarFirst) != 0, (r.flags & kRwAlphaPos) != 0,
+           w0 ? size_t{1} : size_t{0}, expected_dt, std::move(scalar_arg)};
+    return true;
+  }
+  return false;
+}
+
+QueuedOp encode_schema_args_to_qop(
+    const std::string& op_name, const c10::FunctionSchema& schema,
+    const torch::jit::Stack& stack, size_t stack_base, size_t skip_idx,
+    std::vector<uint64_t>& temp_handles) {
+  QueuedOp qop;
+  qop.op_name = op_name;
+  const auto& args = schema.arguments();
+  for (size_t i = 0; i < args.size(); ++i) {
+    if (i == skip_idx) continue;
+    EncodedArg enc = encode_ivalue(stack[stack_base + i], args[i].real_type(), temp_handles);
+    if (args[i].kwarg_only()) qop.kwargs.emplace_back(args[i].name(), std::move(enc));
+    else qop.args.push_back(std::move(enc));
+  }
+  return qop;
+}
+
+QueuedOp build_rewritten_scalar_qop(
+    const WrappedScalarRewrite& rw, const std::string& target_op_name,
+    const c10::FunctionSchema& schema, const torch::jit::Stack& stack,
+    size_t stack_base, size_t num_args, size_t out_arg_idx,
+    std::vector<uint64_t>& temp_handles) {
+  QueuedOp qop;
+  qop.op_name = target_op_name;
+  const auto& args = schema.arguments();
+  EncodedArg tensor_arg = encode_ivalue(
+      stack[stack_base + rw.tensor_arg_idx], args[rw.tensor_arg_idx].real_type(), temp_handles);
+  qop.args.push_back(rw.scalar_first ? rw.scalar_arg : tensor_arg);
+  qop.args.push_back(rw.scalar_first ? std::move(tensor_arg) : rw.scalar_arg);
+  for (size_t i = 2; i < num_args; ++i) {
+    if (i == out_arg_idx) continue;
+    EncodedArg enc = encode_ivalue(stack[stack_base + i], args[i].real_type(), temp_handles);
+    if ((i == 2 && rw.alpha_is_positional) || !args[i].kwarg_only()) qop.args.push_back(std::move(enc));
+    else qop.kwargs.emplace_back(args[i].name(), std::move(enc));
+  }
+  return qop;
+}
+
 bool is_lazy_out_fusion_eligible(
     const at::Tensor& out_tensor,
     const InferredTensorMeta& inferred) {
@@ -2898,6 +3063,55 @@ bool try_dispatch_arange_start_out(
   return true;
 }
 
+// Enqueues an unfused wrapped-scalar *.out rewrite, using a temporary functional
+// result + resize_/copy_ when PyTorch's *.Scalar_out enforces exact out dtype
+// and out_tensor has a different compatible dtype.
+bool try_enqueue_unfused_wrapped_scalar_out(
+    const WrappedScalarRewrite& rw,
+    const c10::FunctionSchema& schema,
+    const torch::jit::Stack& stack,
+    size_t stack_base,
+    size_t num_args,
+    size_t out_arg_idx,
+    const at::Tensor& out_tensor,
+    at::IntArrayRef orig_out_sizes,
+    std::vector<uint64_t>& temp_handles) {
+  auto enqueue_discard = [&](QueuedOp qop) {
+    uint64_t h = alloc_client_handle();
+    qop.output_handles.push_back(h);
+    temp_handles.push_back(h);
+    enqueue_op_and_maybe_flush(std::move(qop));
+  };
+  const bool out_dtype_ok = !rw.out_requires_exact_dtype ||
+      out_tensor.scalar_type() == rw.expected_dtype;
+  if (out_dtype_ok && !rw.out_op_name.empty()) {
+    QueuedOp qop = build_rewritten_scalar_qop(
+        rw, rw.out_op_name, schema, stack, stack_base, num_args, out_arg_idx, temp_handles);
+    uint64_t out_h = materialize_if_lazy(out_tensor);
+    qop.kwargs.emplace_back(schema.arguments()[out_arg_idx].name(), EncodedArg::of_handle(out_h));
+    enqueue_discard(std::move(qop));
+    return true;
+  }
+  if (!rw.out_requires_exact_dtype || rw.expected_dtype == c10::ScalarType::Undefined ||
+      !c10::canCast(rw.expected_dtype, out_tensor.scalar_type())) {
+    return false;
+  }
+
+  QueuedOp qop = build_rewritten_scalar_qop(
+      rw, rw.op_name, schema, stack, stack_base, num_args, out_arg_idx, temp_handles);
+  uint64_t tmp_h = alloc_client_handle();
+  qop.output_handles.push_back(tmp_h);
+  temp_handles.push_back(tmp_h);
+  enqueue_op_and_maybe_flush(std::move(qop));
+
+  uint64_t out_h = materialize_if_lazy(out_tensor);
+  if (out_tensor.sizes() != orig_out_sizes) {
+    enqueue_discard({"aten.resize_.default", {EncodedArg::of_handle(out_h), encode_int_seq(out_tensor.sizes())}, {}, {}, {}});
+  }
+  enqueue_discard({"aten.copy_.default", {EncodedArg::of_handle(out_h), EncodedArg::of_handle(tmp_h)}, {}, {}, {}});
+  return true;
+}
+
 // Handles single kwarg-only *.out ops: infers output metadata in pure C++ when
 // possible, resizes out_tensor metadata if needed, and peephole-fuses lazy
 // empty_strided + *.out into a single functional op when sound. Returns true if
@@ -2914,9 +3128,11 @@ bool try_dispatch_single_kwarg_out(
   }
 
   auto& st = state();
-  const auto& schema_args = op.schema().arguments();
+  const auto& schema = op.schema();
+  const auto& schema_args = schema.arguments();
   const size_t num_args = schema_args.size();
   const at::Tensor& out_tensor = (*stack)[stack_base + info.out_arg_idx].toTensor();
+  std::vector<int64_t> orig_out_sizes(out_tensor.sizes().begin(), out_tensor.sizes().end());
 
   InferredTensorMeta inferred;
   bool has_inferred = false;
@@ -2938,28 +3154,46 @@ bool try_dispatch_single_kwarg_out(
     }
   }
 
-  if (!info.functional_op.has_value() || !has_inferred ||
-      has_wrapped_0d_dtype_ambiguity(
-          *stack, stack_base, num_args, info.out_arg_idx, out_tensor.dim(), out_tensor.scalar_type()) ||
-      !is_lazy_out_fusion_eligible(out_tensor, inferred)) {
+  WrappedScalarRewrite scalar_rw;
+  const bool has_scalar_rewrite = try_match_wrapped_scalar_rewrite(
+      schema, *stack, stack_base, num_args, info.out_arg_idx, scalar_rw);
+  const bool can_fuse = info.functional_op.has_value() && has_inferred &&
+      (has_scalar_rewrite ||
+       !has_wrapped_0d_dtype_ambiguity(
+           *stack, stack_base, num_args, info.out_arg_idx, out_tensor.dim(), out_tensor.scalar_type())) &&
+      is_lazy_out_fusion_eligible(out_tensor, inferred);
+
+  auto finish = [&](std::vector<uint64_t>& handles) {
+    for (uint64_t h : handles) enqueue_free_handle(epoch, h);
+    at::Tensor ret = out_tensor;
+    torch::jit::drop(*stack, num_args);
+    stack->push_back(std::move(ret));
+    st.stats.out_fast_path_calls.fetch_add(1, std::memory_order_relaxed);
+    if (used_cpp_shape_fast_path) {
+      st.stats.cpp_shape_fast_path_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
+  };
+
+  std::vector<uint64_t> temp_handles;
+  if (!can_fuse) {
+    if (has_scalar_rewrite &&
+        try_enqueue_unfused_wrapped_scalar_out(
+            scalar_rw, schema, *stack, stack_base, num_args, info.out_arg_idx,
+            out_tensor, orig_out_sizes, temp_handles)) {
+      return finish(temp_handles);
+    }
     if (used_cpp_shape_fast_path) {
       st.stats.cpp_shape_fast_path_calls.fetch_add(1, std::memory_order_relaxed);
     }
     return false;
   }
 
-  QueuedOp qop;
-  qop.op_name = info.functional_op_name;
-  std::vector<uint64_t> temp_handles;
-  for (size_t i = 0; i < num_args; ++i) {
-    if (i == info.out_arg_idx) continue;
-    EncodedArg encoded = encode_ivalue((*stack)[stack_base + i], schema_args[i].real_type(), temp_handles);
-    if (schema_args[i].kwarg_only()) {
-      qop.kwargs.emplace_back(schema_args[i].name(), std::move(encoded));
-    } else {
-      qop.args.push_back(std::move(encoded));
-    }
-  }
+  QueuedOp qop = has_scalar_rewrite
+      ? build_rewritten_scalar_qop(
+            scalar_rw, scalar_rw.op_name, schema, *stack, stack_base, num_args, info.out_arg_idx, temp_handles)
+      : encode_schema_args_to_qop(
+            info.functional_op_name, schema, *stack, stack_base, info.out_arg_idx, temp_handles);
 
   // Re-verify out_ctx->handle == 0 under ctx->mu after encoding all inputs;
   // if out_tensor also appeared as an input, encoding it materialized handle.
@@ -2988,22 +3222,14 @@ bool try_dispatch_single_kwarg_out(
     if (should_flush) flush_pending_ops();
     st.stats.fused_out_calls.fetch_add(1, std::memory_order_relaxed);
   } else {
-    qop.op_name = info.op_name;
+    qop.op_name = has_scalar_rewrite ? scalar_rw.out_op_name : info.op_name;
     qop.kwargs.emplace_back(schema_args[info.out_arg_idx].name(), EncodedArg::of_handle(existing_h));
     uint64_t discard_h = alloc_client_handle();
     qop.output_handles.push_back(discard_h);
     temp_handles.push_back(discard_h);
     enqueue_op_and_maybe_flush(std::move(qop));
   }
-  for (uint64_t h : temp_handles) enqueue_free_handle(epoch, h);
-  at::Tensor ret = out_tensor;
-  torch::jit::drop(*stack, num_args);
-  stack->push_back(std::move(ret));
-  st.stats.out_fast_path_calls.fetch_add(1, std::memory_order_relaxed);
-  if (used_cpp_shape_fast_path) {
-    st.stats.cpp_shape_fast_path_calls.fetch_add(1, std::memory_order_relaxed);
-  }
-  return true;
+  return finish(temp_handles);
 }
 
 void vxpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
@@ -3030,17 +3256,15 @@ void vxpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
     probe_mutated_shapes(op, info, *stack, stack_base);
   }
 
-  QueuedOp qop;
-  qop.op_name = info.op_name;
+  WrappedScalarRewrite scalar_rw;
+  const bool has_scalar_rewrite = !info.is_single_kwarg_out &&
+      try_match_wrapped_scalar_rewrite(schema, *stack, stack_base, num_args, num_args, scalar_rw);
+
   std::vector<uint64_t> temp_handles;
-  for (size_t i = 0; i < num_args; ++i) {
-    EncodedArg encoded = encode_ivalue((*stack)[stack_base + i], schema_args[i].real_type(), temp_handles);
-    if (schema_args[i].kwarg_only()) {
-      qop.kwargs.emplace_back(schema_args[i].name(), std::move(encoded));
-    } else {
-      qop.args.push_back(std::move(encoded));
-    }
-  }
+  QueuedOp qop = has_scalar_rewrite
+      ? build_rewritten_scalar_qop(
+            scalar_rw, scalar_rw.op_name, schema, *stack, stack_base, num_args, num_args, temp_handles)
+      : encode_schema_args_to_qop(info.op_name, schema, *stack, stack_base, num_args, temp_handles);
 
   // Fast path 1b: mutating / unfused out-variant ops returning aliased write inputs.
   std::vector<c10::IValue> aliased_returns;
@@ -3064,8 +3288,9 @@ void vxpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
   if (info.fast_shape_kind != FastShapeKind::None) {
     InferredTensorMeta inferred;
     if (try_infer_common_op_meta(info.fast_shape_kind, *stack, stack_base, num_args, inferred) &&
-        !has_wrapped_0d_dtype_ambiguity(
-            *stack, stack_base, num_args, num_args, static_cast<int64_t>(inferred.sizes.size()), inferred.dtype)) {
+        (has_scalar_rewrite ||
+         !has_wrapped_0d_dtype_ambiguity(
+             *stack, stack_base, num_args, num_args, static_cast<int64_t>(inferred.sizes.size()), inferred.dtype))) {
       uint64_t out_h = alloc_client_handle();
       at::Tensor out_t = make_vxpu_tensor(out_h, inferred.sizes, inferred.strides, 0, inferred.dtype);
       qop.output_handles.push_back(out_h);
@@ -3104,6 +3329,11 @@ void vxpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
       std::vector<uint64_t> out_handles;
       bool wrap_ok = true;
       for (const c10::IValue& m_iv : meta_stack) {
+        if (!has_scalar_rewrite &&
+            meta_output_has_wrapped_0d_ambiguity(m_iv, *stack, stack_base, num_args)) {
+          wrap_ok = false;
+          break;
+        }
         c10::IValue w;
         if (!wrap_meta_output(m_iv, w, out_handles)) {
           wrap_ok = false;
@@ -3138,7 +3368,7 @@ void vxpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
     py::list py_args, py_kwargs;
     for (const auto& a : qop.args) py_args.append(encoded_arg_to_py(a));
     for (const auto& [k, v] : qop.kwargs) py_kwargs.append(py::make_tuple(py::str(k), encoded_arg_to_py(v)));
-    sync_ret = decode_py_sync_result(sync_op_cb(py::str(info.op_name), py_args, py_kwargs));
+    sync_ret = decode_py_sync_result(sync_op_cb(py::str(qop.op_name), py_args, py_kwargs));
   }
   for (uint64_t h : temp_handles) enqueue_free_handle(epoch, h);
   torch::jit::drop(*stack, num_args);
