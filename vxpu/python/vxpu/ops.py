@@ -33,7 +33,7 @@ cudagraph_unsafe and, for torch.compile, kept out of the compiled graph
 import contextlib
 import threading
 import time
-from typing import Any
+from typing import Any, Optional
 
 import torch
 from torch.library import custom_op
@@ -41,6 +41,11 @@ from torch.library import custom_op
 from . import experts_cpu, kernels, triton_ops
 from .kernels.fp8_block_grouped_mm import validate_fp8_block_grouped_mm_args
 from .kernels.fp8_block_indexed_matvec import validate_fp8_block_indexed_matvec_args
+from .kernels.fp8_block_linear import (
+    DEFAULT_BLOCK_K as _FP8_BLOCK_K,
+    DEFAULT_BLOCK_N as _FP8_BLOCK_N,
+    validate_fp8_block_linear_args,
+)
 from .kernels.fused_add_rmsnorm import validate_fused_add_rmsnorm_args
 from .kernels.fused_qk_norm_rope import validate_fused_qk_norm_rope_args
 from .kernels.gqa_attention import validate_gqa_attention_args
@@ -2099,6 +2104,81 @@ def _(
         x, weight, weight_scale_inv, offs, block_n, block_k, transpose_b
     )
     return x.new_empty((x.shape[0], n))
+
+
+# ---------------------------------------------------------------------------
+# fp8_block_linear: block-scaled float8_e4m3fn dense linear with float32 weight_scale_inv
+
+
+@custom_op("vxpu::fp8_block_linear", mutates_args=())  # pure tensor work on every device: capturable
+def fp8_block_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    block_n: int = _FP8_BLOCK_N,
+    block_k: int = _FP8_BLOCK_K,
+) -> torch.Tensor:
+    """Computes y = x @ dequant(weight, weight_scale_inv).T + bias for block-scaled FP8 weights.
+
+    Expects x (..., K) in bfloat16/float16/float32, weight (N, K) in float8_e4m3fn,
+    weight_scale_inv (ceil(N / block_n), ceil(K / block_k)) in float32, optional bias (N,),
+    and positive block_n, block_k. Returns (..., N) with dtype matching x.
+    """
+    _, N = validate_fp8_block_linear_args(x, weight, weight_scale_inv, bias, block_n, block_k)
+    if x.is_meta:
+        return x.new_empty(tuple(x.shape[:-1]) + (N,))
+    return select(
+        "vxpu::fp8_block_linear", x, weight, weight_scale_inv, bias, block_n, block_k
+    ).fn(x, weight, weight_scale_inv, bias, block_n, block_k)
+
+
+@implementation(
+    "vxpu::fp8_block_linear",
+    "reference",
+    when="dequantizes block-scaled float8_e4m3fn weight in float32 and computes matmul + optional bias",
+    reference=True,
+)
+def _fp8_block_linear_reference(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    block_n: int = _FP8_BLOCK_N,
+    block_k: int = _FP8_BLOCK_K,
+) -> torch.Tensor:
+    K, N = validate_fp8_block_linear_args(x, weight, weight_scale_inv, bias, block_n, block_k)
+    out_shape = tuple(x.shape[:-1]) + (N,)
+    x2 = x.reshape(-1, K)
+    sn, sk = int(weight_scale_inv.shape[0]), int(weight_scale_inv.shape[1])
+    if N % block_n == 0 and K % block_k == 0:
+        w_f32 = (
+            weight.to(torch.float32).reshape(sn, block_n, sk, block_k)
+            * weight_scale_inv.reshape(sn, 1, sk, 1)
+        ).reshape(N, K)
+    else:
+        scale = (
+            weight_scale_inv.repeat_interleave(block_n, dim=0)[:N, :]
+            .repeat_interleave(block_k, dim=1)[:, :K]
+        )
+        w_f32 = weight.to(torch.float32) * scale
+    y = torch.matmul(x2.to(torch.float32), w_f32.t())
+    if bias is not None:
+        y = y + bias.to(torch.float32)
+    return y.to(x.dtype).reshape(out_shape)
+
+
+@fp8_block_linear.register_fake
+def _(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    block_n: int = _FP8_BLOCK_N,
+    block_k: int = _FP8_BLOCK_K,
+) -> torch.Tensor:
+    _, N = validate_fp8_block_linear_args(x, weight, weight_scale_inv, bias, block_n, block_k)
+    return x.new_empty(tuple(x.shape[:-1]) + (N,))
 
 
 @implementation("vxpu::read", "reference",
