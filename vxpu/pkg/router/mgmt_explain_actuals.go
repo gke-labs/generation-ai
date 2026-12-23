@@ -1489,6 +1489,15 @@ func sanitizeSessionFunctionStatsInPlace(stats *pb.SessionFunctionStats) {
 		if !isFiniteNonNeg(fn.GetLastMs()) {
 			fn.LastMs = 0
 		}
+		if !isFiniteNonNeg(fn.GetCompileMs()) {
+			fn.CompileMs = 0
+		}
+		if !isFiniteNonNeg(fn.GetWarmTotalMs()) {
+			fn.WarmTotalMs = 0
+		}
+		if !isFiniteNonNeg(fn.GetWarmMeanMs()) {
+			fn.WarmMeanMs = 0
+		}
 	}
 }
 
@@ -1546,6 +1555,14 @@ func formatSessionFunctionsSummary(fns []*pb.FunctionStatsInfo) string {
 		}
 		if fn.GetCallCount() == 0 {
 			parts = append(parts, fmt.Sprintf("%s (0 calls)", name))
+			continue
+		}
+		if fn.GetCompileMs() > 0 {
+			if fn.GetWarmCallCount() > 0 {
+				parts = append(parts, fmt.Sprintf("%s (%dx, %s warm mean, %s compile)", name, fn.GetCallCount(), formatExplainLatency(fn.GetWarmMeanMs()), formatExplainLatency(fn.GetCompileMs())))
+			} else {
+				parts = append(parts, fmt.Sprintf("%s (%dx, %s compile)", name, fn.GetCallCount(), formatExplainLatency(fn.GetCompileMs())))
+			}
 			continue
 		}
 		parts = append(parts, fmt.Sprintf("%s (%dx, %s mean)", name, fn.GetCallCount(), formatExplainLatency(fn.GetMeanMs())))

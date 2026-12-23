@@ -1178,7 +1178,11 @@ when an AOTInductor package lacks mutation metadata.
 `TensorWorker` records per-function call counts and execution latencies inside
 each session (for op-graph functions, compiled `.pt2` packages, and serving step
 functions) and exposes them alongside live tensor handle and per-tier memory
-occupancy through `GetSessionStats`. On CUDA sessions, function execution
+occupancy through `GetSessionStats`. Each `FunctionStatsInfo` entry reports
+cumulative and average latency across all completed calls (`call_count`,
+`total_ms`, `mean_ms`, and `last_ms`) and separates cold compiling calls
+(`compile_ms`) from warm steady-state calls (`warm_call_count`,
+`warm_total_ms`, and `warm_mean_ms`). On CUDA sessions, function execution
 brackets work with stream-scoped `torch.cuda.Event` timestamps and drains
 completed events without blocking on the hot path. `GetSessionStats`
 synchronizes and drains any remaining pending events before reporting totals and

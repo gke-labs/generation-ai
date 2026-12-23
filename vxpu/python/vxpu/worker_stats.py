@@ -106,10 +106,17 @@ class FunctionStats:
     total_ms: float = 0.0
     last_ms: float = 0.0
     freed: bool = False
+    compile_ms: float = 0.0
+    warm_call_count: int = 0
+    warm_total_ms: float = 0.0
 
     @property
     def mean_ms(self) -> float:
         return self.total_ms / self.call_count if self.call_count > 0 else 0.0
+
+    @property
+    def warm_mean_ms(self) -> float:
+        return self.warm_total_ms / self.warm_call_count if self.warm_call_count > 0 else 0.0
 
 
 class SessionStatsTracker:
@@ -120,7 +127,7 @@ class SessionStatsTracker:
 
     def __init__(self) -> None:
         self._records: dict[int, FunctionStats] = {}
-        self._pending: deque[tuple[int, str, OpTimer]] = deque()
+        self._pending: deque[tuple[int, str, OpTimer, bool]] = deque()
 
     def register_function(self, handle: int, name: str) -> None:
         self._records[handle] = FunctionStats(handle=handle, name=name)
@@ -131,15 +138,22 @@ class SessionStatsTracker:
         if rec is None:
             return
         rec.freed = True
-        if rec.call_count == 0 and not any(h == handle for h, _, _ in self._pending):
+        if rec.call_count == 0 and not any(h == handle for h, _, _, _ in self._pending):
             self._records.pop(handle, None)
 
-    def commit_call(self, handle: int, name: str, timer: OpTimer) -> None:
+    def commit_call(
+        self,
+        handle: int,
+        name: str,
+        timer: OpTimer,
+        *,
+        compiled: bool = False,
+    ) -> None:
         """Commits a stopped timer into the session's per-function counters."""
         if (elapsed_s := timer.resolved_s) is not None and not any(
-            h == handle for h, _, _ in self._pending
+            h == handle for h, _, _, _ in self._pending
         ):
-            self._accumulate(handle, name, elapsed_s * 1e3)
+            self._accumulate(handle, name, elapsed_s * 1e3, compiled=compiled)
             return
         if len(self._pending) >= MAX_PENDING_CUDA_EVENTS - 1:
             self.drain(wait=False)
@@ -149,12 +163,12 @@ class SessionStatsTracker:
         elif len(self._pending) >= DRAIN_EVERY - 1:
             self.drain(wait=False)
         if (elapsed_s := timer.resolved_s) is not None and not any(
-            h == handle for h, _, _ in self._pending
+            h == handle for h, _, _, _ in self._pending
         ):
-            self._accumulate(handle, name, elapsed_s * 1e3)
+            self._accumulate(handle, name, elapsed_s * 1e3, compiled=compiled)
             return
         self._records.setdefault(handle, FunctionStats(handle=handle, name=name))
-        self._pending.append((handle, name, timer))
+        self._pending.append((handle, name, timer, compiled))
 
     def drain(self, *, wait: bool) -> None:
         """Reads back pending CUDA timers.
@@ -167,13 +181,20 @@ class SessionStatsTracker:
         if wait:
             self._pending[-1][2].synchronize()
         while self._pending:
-            handle, name, timer = self._pending[0]
+            handle, name, timer, compiled = self._pending[0]
             if not wait and not timer.is_ready():
                 break
             self._pending.popleft()
-            self._accumulate(handle, name, timer.elapsed_s() * 1e3)
+            self._accumulate(handle, name, timer.elapsed_s() * 1e3, compiled=compiled)
 
-    def _accumulate(self, handle: int, name: str, elapsed_ms: float) -> None:
+    def _accumulate(
+        self,
+        handle: int,
+        name: str,
+        elapsed_ms: float,
+        *,
+        compiled: bool = False,
+    ) -> None:
         rec = self._records.get(handle)
         if rec is None:
             rec = FunctionStats(handle=handle, name=name, freed=True)
@@ -181,6 +202,11 @@ class SessionStatsTracker:
         rec.call_count += 1
         rec.total_ms += elapsed_ms
         rec.last_ms = elapsed_ms
+        if compiled:
+            rec.compile_ms += elapsed_ms
+        else:
+            rec.warm_call_count += 1
+            rec.warm_total_ms += elapsed_ms
 
     def snapshot(self) -> list[FunctionStats]:
         """Drains pending timers and returns per-function stats ordered by handle."""

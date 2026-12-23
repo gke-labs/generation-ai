@@ -1226,7 +1226,7 @@ class _SessionFunction(Protocol):
         prefetcher: worker_memory.CallPrefetcher,
         lookahead: int,
         input_skeys: set[worker_memory.StorageKey] | None,
-    ) -> list[worker_memory.ResidentTensor]: ...
+    ) -> tuple[list[worker_memory.ResidentTensor], bool]: ...
 
     def close(self) -> None: ...
 
@@ -1320,6 +1320,7 @@ class _CompiledGraphCacheEntry:
     aoti_active: int = 0
     aoti_disabled: bool = False
     aoti_kernel_digest: str = ""
+    compile_generation: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
     warmed: bool = False
     on_invalidate: Callable[[_CompiledGraphCacheEntry], None] | None = None
@@ -1690,33 +1691,48 @@ class _CompiledFunction:
             elif return_aliasing.any_may_alias():
                 slots[op.output_start] = ro_slot
 
+    def _execute_with_compile_info(
+        self,
+        inputs: Sequence[worker_memory.ResidentTensor],
+    ) -> tuple[list[worker_memory.ResidentTensor], bool]:
+        entry = self._compiled_entry
+        if entry is None or not entry.is_active:
+            self._detach_compiled_entry()
+            return execute_function(self, inputs), False
+        self.validate_inputs(inputs)
+        return self._execute_compiled(entry, inputs)
+
     def execute(
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
     ) -> list[worker_memory.ResidentTensor]:
-        entry = self._compiled_entry
-        if entry is None or not entry.is_active:
-            self._detach_compiled_entry()
-            return execute_function(self, inputs)
-        self.validate_inputs(inputs)
-        return self._execute_compiled(entry, inputs)
+        return self._execute_with_compile_info(inputs)[0]
 
     def _try_execute_aoti(
         self,
         entry: _CompiledGraphCacheEntry,
         inputs: Sequence[worker_memory.ResidentTensor],
-    ) -> list[worker_memory.ResidentTensor] | None:
-        """Executes inputs via a persistent AOTInductor .pt2 package, returning None to fall back."""
+    ) -> tuple[list[worker_memory.ResidentTensor] | None, bool]:
+        """Executes inputs via a persistent AOTInductor .pt2 package.
+
+        Returns ``(outputs, compiled_or_waited)``. On fallback, ``outputs`` is
+        ``None`` while ``compiled_or_waited`` preserves whether this call ran or
+        waited on an AOTI compile/load attempt.
+        """
         define_aoti_dir = entry.define_aoti_dir
         if not define_aoti_dir or entry.aoti_disabled:
-            return None
+            return None, False
         input_tensors = [e.tensor for e in inputs]
         if self.mutates_input_slots and _has_aliased_tensors(input_tensors):
-            return None
+            return None, False
         pkg: CompiledPackageFunction | None = None
         package_key = ""
+        compiled_or_waited = False
         evicted_to_close: list[CompiledPackageFunction] = []
+        gen_before = entry.compile_generation
         with entry.lock:
+            if entry.compile_generation != gen_before:
+                compiled_or_waited = True
             if not entry.aoti_disabled:
                 if not entry.aoti_kernel_digest:
                     from . import lower
@@ -1729,6 +1745,7 @@ class _CompiledFunction:
                 if pkg is not None:
                     entry.aoti_packages.move_to_end(package_key)
                 else:
+                    compiled_or_waited = True
                     try:
                         pkg = _load_or_compile_define_aoti_package(
                             self, define_aoti_dir, package_key, input_tensors
@@ -1752,12 +1769,14 @@ class _CompiledFunction:
                                 evicted_to_close.append(dropped)
                             else:
                                 entry.aoti_retired.append(dropped)
+                    finally:
+                        entry.compile_generation += 1
                 if pkg is not None:
                     entry.aoti_active += 1
         for dropped in evicted_to_close:
             dropped.close()
         if pkg is None:
-            return None
+            return None, compiled_or_waited
         try:
             outputs = pkg.execute(inputs)
         except _ReadOnlyTensorError:
@@ -1778,7 +1797,7 @@ class _CompiledFunction:
                 package_key,
                 exc,
             )
-            return None
+            return None, compiled_or_waited
         finally:
             retired_to_close: list[CompiledPackageFunction] = []
             with entry.lock:
@@ -1789,23 +1808,32 @@ class _CompiledFunction:
             for retired in retired_to_close:
                 retired.close()
         self._compiled_succeeded = True
-        return outputs
+        return outputs, compiled_or_waited
 
     def _execute_compiled(
         self,
         entry: _CompiledGraphCacheEntry,
         inputs: Sequence[worker_memory.ResidentTensor],
-    ) -> list[worker_memory.ResidentTensor]:
+    ) -> tuple[list[worker_memory.ResidentTensor], bool]:
+        compiled_or_waited = False
         if entry.define_aoti_dir:
-            aoti_outputs = self._try_execute_aoti(entry, inputs)
+            aoti_outputs, aoti_compiled = self._try_execute_aoti(entry, inputs)
+            compiled_or_waited = compiled_or_waited or aoti_compiled
             if aoti_outputs is not None:
-                return aoti_outputs
+                return aoti_outputs, compiled_or_waited
             if entry.compiled is None:
+                gen_before = entry.compile_generation
                 with entry.lock:
+                    if entry.compile_generation != gen_before:
+                        compiled_or_waited = True
                     if entry.compiled is None and entry.define_aoti_dir:
-                        compiled_graph = _compile_op_graph(
-                            self, self.device, inductor_cache_dir=entry.inductor_cache_dir
-                        )
+                        compiled_or_waited = True
+                        try:
+                            compiled_graph = _compile_op_graph(
+                                self, self.device, inductor_cache_dir=entry.inductor_cache_dir
+                            )
+                        finally:
+                            entry.compile_generation += 1
                         if compiled_graph is not None:
                             entry.compiled = compiled_graph.compiled
                             entry.backend = compiled_graph.backend
@@ -1814,7 +1842,7 @@ class _CompiledFunction:
                             entry.use_cudagraphs = compiled_graph.use_cudagraphs
                         else:
                             self._detach_compiled_entry()
-                            return execute_function(self, inputs)
+                            return execute_function(self, inputs), compiled_or_waited
 
         def _fallback(exc: Exception, *, already_warmed: bool) -> list[worker_memory.ResidentTensor]:
             if (
@@ -1852,7 +1880,7 @@ class _CompiledFunction:
         ):
             outputs = execute_function(self, inputs)
             self._prev_cudagraph_inputs = _snapshot_input_refs(inputs)
-            return outputs
+            return outputs, compiled_or_waited
 
         def _invoke(compiled: Callable[..., object]) -> object:
             # Materialize pending lazy XLA IR inputs before entering OpenXLA and
@@ -1880,44 +1908,56 @@ class _CompiledFunction:
         ran_cold = False
         raw_out: object = None
         if not entry.warmed:
+            gen_before = entry.compile_generation
             with entry.lock:
+                if entry.compile_generation != gen_before:
+                    compiled_or_waited = True
                 compiled = entry.compiled
                 if compiled is None:
                     self._detach_compiled_entry()
-                    return execute_function(self, inputs)
+                    return execute_function(self, inputs), compiled_or_waited
                 if not entry.warmed:
+                    compiled_or_waited = True
                     try:
-                        raw_out = _invoke(compiled)
+                        try:
+                            raw_out = _invoke(compiled)
+                        finally:
+                            entry.compile_generation += 1
                     except Exception as exc:
                         outputs = _fallback(exc, already_warmed=False)
                         entry.invalidate()
-                        return outputs
+                        return outputs, compiled_or_waited
                     entry.warmed = True
                     ran_cold = True
+                else:
+                    compiled_or_waited = True
 
         if not ran_cold:
             compiled = entry.compiled
             if compiled is None:
                 self._detach_compiled_entry()
-                return execute_function(self, inputs)
+                return execute_function(self, inputs), compiled_or_waited
             try:
                 raw_out = _invoke(compiled)
             except Exception as exc:
                 outputs = _fallback(exc, already_warmed=True)
                 with entry.lock:
                     entry.invalidate()
-                return outputs
+                return outputs, compiled_or_waited
 
         self._compiled_succeeded = True
         raw_outputs: Sequence[object] = (
             raw_out if (_is_object_tuple(raw_out) or _is_object_list(raw_out)) else (raw_out,)
         )
-        return _wrap_package_outputs(
-            self.name or "<unnamed>",
-            self.num_outputs,
-            raw_outputs,
-            inputs,
-            self.output_input_aliases,
+        return (
+            _wrap_package_outputs(
+                self.name or "<unnamed>",
+                self.num_outputs,
+                raw_outputs,
+                inputs,
+                self.output_input_aliases,
+            ),
+            compiled_or_waited,
         )
 
     def execute_with_prefetch(
@@ -1926,11 +1966,13 @@ class _CompiledFunction:
         prefetcher: worker_memory.CallPrefetcher,
         lookahead: int,
         input_skeys: set[worker_memory.StorageKey] | None,
-    ) -> list[worker_memory.ResidentTensor]:
+    ) -> tuple[list[worker_memory.ResidentTensor], bool]:
         entry = self._compiled_entry
         if entry is not None:
             if entry.is_active:
-                return _execute_all_inputs_with_prefetch(self, input_handles, prefetcher, input_skeys)
+                return _execute_all_inputs_with_prefetch(
+                    self._execute_with_compile_info, input_handles, prefetcher, input_skeys
+                )
             self._detach_compiled_entry()
         slots: list[_SlotValue] = [_EMPTY_SLOT] * self.num_slots
         loaded_inputs: set[int] = set()
@@ -1974,7 +2016,7 @@ class _CompiledFunction:
                 prefetcher.schedule(step_handles(num_ops))
                 load_input_slots(self.passthrough_input_slots)
 
-            return _run_function_ops(self, slots, before_op, after_ops)
+            return _run_function_ops(self, slots, before_op, after_ops), False
         finally:
             slots.clear()
 
@@ -2002,11 +2044,11 @@ def _new_int_set() -> set[int]:
 
 
 def _execute_all_inputs_with_prefetch(
-    fn: _SessionFunction,
+    run: Callable[[Sequence[worker_memory.ResidentTensor]], _T],
     input_handles: Sequence[int],
     prefetcher: worker_memory.CallPrefetcher,
     input_skeys: set[worker_memory.StorageKey] | None,
-) -> list[worker_memory.ResidentTensor]:
+) -> _T:
     prefetcher.schedule(input_handles)
     inputs: list[worker_memory.ResidentTensor] = []
     try:
@@ -2018,7 +2060,7 @@ def _execute_all_inputs_with_prefetch(
                 and (skey := worker_memory.storage_key(entry.tensor)) is not None
             ):
                 input_skeys.add(skey)
-        return fn.execute(inputs)
+        return run(inputs)
     finally:
         inputs.clear()
 
@@ -2228,9 +2270,12 @@ class _AOTIPackageFunction:
         prefetcher: worker_memory.CallPrefetcher,
         lookahead: int,
         input_skeys: set[worker_memory.StorageKey] | None,
-    ) -> list[worker_memory.ResidentTensor]:
+    ) -> tuple[list[worker_memory.ResidentTensor], bool]:
         del lookahead
-        return _execute_all_inputs_with_prefetch(self, input_handles, prefetcher, input_skeys)
+        return (
+            _execute_all_inputs_with_prefetch(self.execute, input_handles, prefetcher, input_skeys),
+            False,
+        )
 
     def close(self) -> None:
         self._loader = None
@@ -2248,6 +2293,7 @@ class _XLAPackageFunction:
     _compiled: Callable[..., object] | None
     deterministic: bool = False
     input_alias_groups: tuple[frozenset[int], ...] = ()
+    _warmed: bool = field(default=False, init=False, repr=False)
 
     @property
     def mutates_input_slots(self) -> tuple[int, ...]:
@@ -2271,10 +2317,10 @@ class _XLAPackageFunction:
             raise RuntimeError(f"compiled function {self.name!r} has been closed")
         _check_package_read_only_inputs(self.name, self.num_inputs, self.mutated_inputs, inputs)
 
-    def execute(
+    def _execute_with_compile_info(
         self,
         inputs: Sequence[worker_memory.ResidentTensor],
-    ) -> list[worker_memory.ResidentTensor]:
+    ) -> tuple[list[worker_memory.ResidentTensor], bool]:
         compiled = self._compiled
         if compiled is None:
             raise RuntimeError(f"compiled function {self.name!r} has been closed")
@@ -2282,12 +2328,23 @@ class _XLAPackageFunction:
         args_obj, kwargs_obj = _unflatten_call_args(
             self.name, self.in_spec, [entry.tensor for entry in inputs]
         )
+        ran_cold = not self._warmed
         with torch.no_grad():
             raw_out = compiled(*args_obj, **kwargs_obj)
+        self._warmed = True
         flat_outputs, _ = pytree.tree_flatten(raw_out)
-        return _wrap_package_outputs(
-            self.name, self.num_outputs, flat_outputs, inputs, self.output_input_aliases
+        return (
+            _wrap_package_outputs(
+                self.name, self.num_outputs, flat_outputs, inputs, self.output_input_aliases
+            ),
+            ran_cold,
         )
+
+    def execute(
+        self,
+        inputs: Sequence[worker_memory.ResidentTensor],
+    ) -> list[worker_memory.ResidentTensor]:
+        return self._execute_with_compile_info(inputs)[0]
 
     def execute_with_prefetch(
         self,
@@ -2295,9 +2352,11 @@ class _XLAPackageFunction:
         prefetcher: worker_memory.CallPrefetcher,
         lookahead: int,
         input_skeys: set[worker_memory.StorageKey] | None,
-    ) -> list[worker_memory.ResidentTensor]:
+    ) -> tuple[list[worker_memory.ResidentTensor], bool]:
         del lookahead
-        return _execute_all_inputs_with_prefetch(self, input_handles, prefetcher, input_skeys)
+        return _execute_all_inputs_with_prefetch(
+            self._execute_with_compile_info, input_handles, prefetcher, input_skeys
+        )
 
     def close(self) -> None:
         self._compiled = None
@@ -2357,9 +2416,12 @@ class _ServingStepFunction:
         prefetcher: worker_memory.CallPrefetcher,
         lookahead: int,
         input_skeys: set[worker_memory.StorageKey] | None,
-    ) -> list[worker_memory.ResidentTensor]:
+    ) -> tuple[list[worker_memory.ResidentTensor], bool]:
         del lookahead
-        return _execute_all_inputs_with_prefetch(self, input_handles, prefetcher, input_skeys)
+        return (
+            _execute_all_inputs_with_prefetch(self.execute, input_handles, prefetcher, input_skeys),
+            False,
+        )
 
     def close(self) -> None:
         self.step_fn = None
@@ -3574,8 +3636,8 @@ def _execute_call_function(
     *,
     output_handles: Sequence[int] = (),
     build_meta: bool = True,
-) -> tuple[list[worker_pb2.TensorMeta], worker_stats.OpTimer]:
-    """Runs one session function with lookahead prefetching, returning stored outputs and its stopped timer."""
+) -> tuple[list[worker_pb2.TensorMeta], worker_stats.OpTimer, bool]:
+    """Runs one session function with lookahead prefetching, returning outputs, timer, and cold-compile flag."""
     input_skeys: set[worker_memory.StorageKey] = set()
     out_entries: list[worker_memory.ResidentTensor] = []
     try:
@@ -3596,7 +3658,7 @@ def _execute_call_function(
         input_versions = session.handle_versions(unique_inputs) if can_record else ()
 
         timer = worker_stats.OpTimer(session.device)
-        out_entries = fn.execute_with_prefetch(
+        out_entries, ran_cold = fn.execute_with_prefetch(
             input_handles,
             prefetcher,
             session.memory.config.prefetch_ops,
@@ -3654,7 +3716,7 @@ def _execute_call_function(
             _link_function_aliases(session, fn, input_handles, out_entries, assigned_handles)
         if free_handles:
             session.free_handles(list(free_handles))
-        return outputs, timer
+        return outputs, timer, ran_cold
     finally:
         out_entries.clear()
 
@@ -5812,7 +5874,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         try:
             with _rollback_handles(session) as created:
                 with session.call_prefetcher(input_handles) as prefetcher:
-                    outputs, timer = _execute_call_function(
+                    outputs, timer, ran_cold = _execute_call_function(
                         session,
                         fn,
                         label,
@@ -5824,7 +5886,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                         output_handles=output_handles,
                         build_meta=build_meta,
                     )
-                session.stats.commit_call(function_handle, fn.name, timer)
+                session.stats.commit_call(function_handle, fn.name, timer, compiled=ran_cold)
         except KeyError as e:
             raise _RPCError(grpc.StatusCode.NOT_FOUND, str(e)) from e
         except _ReadOnlyTensorError as e:
@@ -5976,6 +6038,10 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     mean_ms=entry.mean_ms,
                     last_ms=entry.last_ms,
                     freed=entry.freed,
+                    compile_ms=entry.compile_ms,
+                    warm_call_count=entry.warm_call_count,
+                    warm_total_ms=entry.warm_total_ms,
+                    warm_mean_ms=entry.warm_mean_ms,
                 )
                 for entry in fn_stats
             ],
@@ -6291,6 +6357,8 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         handle: int,
         name: str,
         timer: worker_stats.OpTimer,
+        *,
+        compiled: bool = False,
     ) -> None:
         """Commits an in-process function execution timer into session stats."""
         with self._lock:
@@ -6299,7 +6367,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             return
         with session.lock:
             if not session.closed:
-                session.stats.commit_call(int(handle), name, timer)
+                session.stats.commit_call(int(handle), name, timer, compiled=compiled)
 
     def _status_device_name(self) -> str:
         """Returns the worker's canonical device string without eagerly initializing XLA/TPU."""

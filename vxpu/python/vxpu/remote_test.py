@@ -1783,9 +1783,14 @@ class TestRemoteFrontend(unittest.TestCase):
             self.assertEqual(st.live_functions, 1)
             self.assertTrue(any(tier.handle_count >= 2 for tier in st.tiers))
             self.assertEqual(len(st.functions), 1)
-            self.assertEqual(st.functions[0].name, "double_add")
-            self.assertEqual(st.functions[0].call_count, 1)
-            self.assertGreaterEqual(st.functions[0].total_ms, 0.0)
+            fn_stat = st.functions[0]
+            self.assertEqual(fn_stat.name, "double_add")
+            self.assertEqual(fn_stat.call_count, 1)
+            self.assertGreaterEqual(fn_stat.total_ms, 0.0)
+            self.assertEqual(fn_stat.compile_ms, 0.0)
+            self.assertEqual(fn_stat.warm_call_count, 1)
+            self.assertAlmostEqual(fn_stat.warm_total_ms, fn_stat.total_ms, places=9)
+            self.assertAlmostEqual(fn_stat.warm_mean_ms, fn_stat.mean_ms, places=9)
             del y
 
     def test_async_run_ops_batching_parity_and_sync_boundaries(self) -> None:
