@@ -4297,9 +4297,9 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             server.stop(grace=1)
             servicer.close()
 
-        # On CUDA, cache keys separate default from reduce-overhead, AOTI is bypassed,
-        # per-compile options enable triton.cudagraphs alongside prologue_fusion, and
-        # execution calls cudagraph_mark_step_begin() + marks static inputs.
+        # On CUDA, cache keys separate default from reduce-overhead, AOTI stays enabled
+        # when define_aoti_dir is set, and without AOTI per-compile options enable
+        # triton.cudagraphs alongside prologue_fusion + cudagraph_mark_step_begin().
         req_empty = worker_pb2.DefineFunctionRequest(
             name="f", num_inputs=1, ops=ops, output_slots=[2], compile=True, compile_mode=""
         )
@@ -4338,8 +4338,16 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 self.assertEqual(fn_empty._compiled_entry.key, fn_default._compiled_entry.key)  # pyright: ignore[reportPrivateUsage]
                 self.assertNotEqual(fn_empty._compiled_entry.key, fn_ro._compiled_entry.key)  # pyright: ignore[reportPrivateUsage]
                 self.assertEqual(fn_empty._compiled_entry.define_aoti_dir, td)  # pyright: ignore[reportPrivateUsage]
-                self.assertEqual(fn_ro._compiled_entry.define_aoti_dir, "")  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(fn_ro._compiled_entry.define_aoti_dir, td)  # pyright: ignore[reportPrivateUsage]
                 self.assertTrue(fn_ro._compiled_entry.use_cudagraphs)  # pyright: ignore[reportPrivateUsage]
+
+                # Without define_aoti_dir, reduce-overhead compiles through Inductor CUDA graphs.
+                fn_ro_ind = worker_server.compile_function(
+                    req_ro, torch.device("cuda:0"), compiled_cache=cache, define_aoti_dir=""
+                )
+                assert fn_ro_ind._compiled_entry is not None  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(fn_ro_ind._compiled_entry.define_aoti_dir, "")  # pyright: ignore[reportPrivateUsage]
+                self.assertTrue(fn_ro_ind._compiled_entry.use_cudagraphs)  # pyright: ignore[reportPrivateUsage]
                 import torch._inductor.config as inductor_config
 
                 want_opts: dict[str, object] = {"prologue_fusion": True, "triton.cudagraphs": True}
@@ -4349,7 +4357,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
 
                 x_ro = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
                 with mock.patch.object(torch.compiler, "cudagraph_mark_step_begin") as mark_spy:
-                    out = fn_ro.execute([worker_memory.ResidentTensor(x_ro, read_only=True)])
+                    out = fn_ro_ind.execute([worker_memory.ResidentTensor(x_ro, read_only=True)])
                     self.assertEqual(mark_spy.call_count, 1)
                     self.assertEqual(getattr(x_ro, "_dynamo_static_input_type", None), "unguarded")
                     torch.testing.assert_close(out[0].tensor, x_ro * 2.0 + 1.0)
@@ -4364,6 +4372,269 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 x_fb = torch.tensor([4.0, 5.0], dtype=torch.float32)
                 out_fb = fn_fail.execute([worker_memory.ResidentTensor(x_fb)])
                 torch.testing.assert_close(out_fb[0].tensor, x_fb * 2.0 + 1.0)
+
+    def test_define_function_aoti_cudagraph_execution(self) -> None:
+        """Verifies per-function AOTI CUDA graphs: capture, replay, sharing, broadcast, promotion, fallback."""
+        import gc
+        import weakref
+
+        from torch.utils import _pytree as pytree
+
+        op_arg, fn_op, res = worker_pb2.OpArg, worker_pb2.FunctionOp, worker_memory.ResidentTensor
+        # Inputs: 0=kv (mutated), 1=delta (dynamic), 2=w_ro (read_only), 3=w_persist, 4=w_bound.
+        ops = [
+            fn_op(op="aten.add_.Tensor", args=[op_arg(value_slot=0), op_arg(value_slot=1)]),
+            fn_op(op="aten.add.Tensor", args=[op_arg(value_slot=5), op_arg(value_slot=2)]),
+            fn_op(op="aten.mul.Tensor", args=[op_arg(value_slot=6), op_arg(value_slot=3)]),
+            fn_op(op="aten.add.Tensor", args=[op_arg(value_slot=7), op_arg(value_slot=4)]),
+        ]
+        req = worker_pb2.DefineFunctionRequest(
+            name="aoti_cg_step", num_inputs=4, ops=ops, output_slots=[8, 5],
+            compile=True, compile_mode="reduce-overhead", bound_input_handles=[101],
+        )
+        wl_req = worker_pb2.DefineFunctionRequest(
+            name="aoti_wl", num_inputs=2, output_slots=[2], compile=True, compile_mode="reduce-overhead",
+            ops=[fn_op(while_loop=worker_pb2.WhileLoopOp(
+                carried_slots=[0], invariant_slots=[1], max_iterations=4,
+                cond=worker_pb2.FunctionSubgraph(
+                    num_inputs=2, output_slots=[2],
+                    ops=[fn_op(op="aten.lt.Scalar", args=[op_arg(value_slot=0), op_arg(int_val=2)])],
+                ),
+                body=worker_pb2.FunctionSubgraph(
+                    num_inputs=2, output_slots=[2],
+                    ops=[fn_op(op="aten.add.Scalar", args=[op_arg(value_slot=0), op_arg(int_val=1)])],
+                ),
+            ))],
+        )
+
+        capturing: list[_FakeCUDAGraph | None] = [None]
+        counts = [0, 0]  # [captures, replays]
+        on_capture: list[Callable[[], None]] = []
+
+        class _FakeCUDAGraph:
+            def __init__(self) -> None:
+                self.fn: Callable[[], None] | None = None
+
+            def replay(self) -> None:
+                counts[1] += 1
+                assert self.fn is not None
+                self.fn()
+
+        @contextlib.contextmanager
+        def _fake_graph(g: _FakeCUDAGraph) -> Generator[None, None, None]:
+            if on_capture:
+                on_capture[0]()
+            counts[0] += 1
+            capturing[0] = g
+            try:
+                yield
+            finally:
+                capturing[0] = None
+
+        def _noop_sync(*_a: object, **_kw: object) -> None:
+            return None
+
+        class _FakeLoader:
+            def __init__(self) -> None:
+                self.eager_calls = 0
+
+            def get_call_spec(self) -> Sequence[str]:
+                return ()
+
+            def run(self, inputs: list[torch.Tensor]) -> list[object]:
+                kv_t, delta_t, w_ro_t, w_p_t, w_b_t = inputs
+                if (g := capturing[0]) is not None:
+                    out_buf = torch.empty_like(kv_t)
+                    refs = tuple(weakref.ref(t) for t in (kv_t, w_ro_t, w_p_t, w_b_t))
+
+                    def _replay() -> None:
+                        kv_l, ro_l, p_l, b_l = (r() for r in refs)
+                        assert kv_l is not None and ro_l is not None and p_l is not None and b_l is not None
+                        kv_l.add_(delta_t)
+                        out_buf.copy_((kv_l + ro_l) * p_l + b_l)
+
+                    g.fn = _replay
+                    return [out_buf, kv_t]
+                self.eager_calls += 1
+                kv_t.add_(delta_t)
+                return [(kv_t + w_ro_t) * w_p_t + w_b_t, kv_t]
+
+        out_spec = pytree.tree_flatten((torch.empty(0), torch.empty(0)))[1]
+        w_ro = torch.tensor([1.0, 2.0, 3.0])
+        w_p1 = torch.tensor([2.0, 2.0, 2.0])
+        w_p2 = torch.tensor([3.0, 3.0, 3.0])
+        w_b = torch.tensor([0.5, 0.5, 0.5])
+
+        def _mk(kv_t: torch.Tensor, delta_t: torch.Tensor, wp: torch.Tensor = w_p1) -> list[worker_memory.ResidentTensor]:
+            return [res(kv_t), res(delta_t), res(w_ro, read_only=True), res(wp), res(w_b)]
+
+        with tempfile.TemporaryDirectory(prefix="vxpu-aoti-cg-") as td:
+            # while_loop.cond and body both keep define_aoti_dir; only body enables CUDA graphs.
+            wl_fn = worker_server.compile_function(wl_req, torch.device("cuda:0"), define_aoti_dir=td)
+            wl_op = wl_fn.ops[0].while_loop
+            assert wl_op is not None and wl_op.cond._compiled_entry and wl_op.body._compiled_entry  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual((wl_op.cond._compiled_entry.define_aoti_dir, wl_op.cond._compiled_entry.use_cudagraphs), (td, False))  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual((wl_op.body._compiled_entry.define_aoti_dir, wl_op.body._compiled_entry.use_cudagraphs), (td, True))  # pyright: ignore[reportPrivateUsage]
+
+            # Two _CompiledFunctions sharing one cache entry & package keep independent CUDA graphs.
+            cache = worker_server._CompiledGraphCache()  # pyright: ignore[reportPrivateUsage]
+            fn_a = worker_server.compile_function(req, torch.device("cuda:0"), compiled_cache=cache, define_aoti_dir=td)
+            fn_b = worker_server.compile_function(req, torch.device("cuda:0"), compiled_cache=cache, define_aoti_dir=td)
+            assert fn_a._compiled_entry is fn_b._compiled_entry and fn_a._compiled_entry is not None  # pyright: ignore[reportPrivateUsage]
+
+            loader = _FakeLoader()
+            pkg = worker_server._AOTIPackageFunction(  # pyright: ignore[reportPrivateUsage]
+                name="aoti_cg_step", num_inputs=5, num_outputs=2, mutated_inputs=frozenset({0}),
+                _loader=loader, _out_spec=out_spec, output_input_aliases=(frozenset(), frozenset({0})),
+            )
+            kv_a, kv_b = torch.zeros(3), torch.ones(3) * 5.0
+
+            with (
+                mock.patch.object(aoti, "target_device", return_value="cuda:mock"),
+                mock.patch.object(worker_server, "_load_or_compile_define_aoti_package", return_value=pkg),
+                mock.patch.object(torch.cuda, "CUDAGraph", _FakeCUDAGraph),
+                mock.patch.object(torch.cuda, "graph", _fake_graph),
+                mock.patch.object(torch.cuda, "synchronize", _noop_sync),
+            ):
+                # Warm + capture fn_a; verify output isolation and static=(0,2,3,4), dynamic=(1).
+                fn_a.execute(_mk(kv_a, torch.tensor([1.0, 1.0, 1.0])))
+                out_a2 = fn_a.execute(_mk(kv_a, torch.tensor([2.0, 0.0, -1.0])))
+                want_a2 = (torch.tensor([3.0, 1.0, 0.0]) + w_ro) * w_p1 + w_b
+                self.assertEqual((loader.eager_calls, counts[0], counts[1]), (1, 1, 1))
+                st_a = next(iter(fn_a._aoti_cudagraphs._states.values()))  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual([s.slot for s in st_a.static_inputs], [0, 2, 3, 4])
+                self.assertEqual([d.slot for d in st_a.dynamic_buffers], [1])
+                self.assertIs(out_a2[1].tensor, kv_a)
+
+                out_a3 = fn_a.execute(_mk(kv_a, torch.tensor([0.5, 1.5, 2.5])))
+                torch.testing.assert_close(out_a2[0].tensor, want_a2)  # Call 2 output not overwritten
+                torch.testing.assert_close(out_a3[0].tensor, (kv_a + w_ro) * w_p1 + w_b)
+
+                # Warm + capture fn_b with distinct static kv_b; alternating fn_a/fn_b does not thrash.
+                fn_b.execute(_mk(kv_b, torch.tensor([1.0, 1.0, 1.0])))
+                fn_b.execute(_mk(kv_b, torch.tensor([2.0, 2.0, 2.0])))
+                self.assertEqual(counts[0], 2)
+                fn_a.execute(_mk(kv_a, torch.tensor([1.0, 0.0, 0.0])))
+                fn_b.execute(_mk(kv_b, torch.tensor([0.0, 1.0, 0.0])))
+                self.assertEqual(counts[0], 2)  # Zero extra captures on alternating calls
+
+                # Closing fn_b frees its graph while shared pkg and fn_a's graph stay live.
+                fn_b.close()
+                self.assertEqual(len(fn_b._aoti_cudagraphs._states), 0)  # pyright: ignore[reportPrivateUsage]
+                self.assertIsNotNone(pkg._loader)  # pyright: ignore[reportPrivateUsage]
+                fn_a.execute(_mk(kv_a, torch.tensor([0.0, 0.0, 1.0])))
+                self.assertEqual(counts[0], 2)
+
+                # Stale graph is freed before re-capture when static KV address changes, and not pinned.
+                old_g_ref = weakref.ref(st_a.graph)
+                del st_a
+                seen_old_dead: list[bool] = []
+                on_capture.append(lambda: (gc.collect(), seen_old_dead.append(old_g_ref() is None))[1])
+                kv_a2 = torch.ones(3) * 10.0
+                kv_a2_ref = weakref.ref(kv_a2)
+                out_a4 = fn_a.execute(_mk(kv_a2, torch.tensor([1.0, 2.0, 3.0])))
+                on_capture.clear()
+                self.assertEqual(seen_old_dead, [True])
+                self.assertEqual(counts[0], 3)
+                torch.testing.assert_close(out_a4[0].tensor, (kv_a2 + w_ro) * w_p1 + w_b)
+
+                # Persistent input swap (w_p1 -> w_p2 -> w_p2) re-captures dynamic, then promotes back to static.
+                fn_a.execute(_mk(kv_a2, torch.tensor([0.0, 0.0, 0.0]), wp=w_p2))
+                st_swap = next(iter(fn_a._aoti_cudagraphs._states.values()))  # pyright: ignore[reportPrivateUsage]
+                self.assertFalse(st_swap.static_mask[3])
+                out_prom = fn_a.execute(_mk(kv_a2, torch.tensor([1.0, 1.0, 1.0]), wp=w_p2))
+                st_prom = next(iter(fn_a._aoti_cudagraphs._states.values()))  # pyright: ignore[reportPrivateUsage]
+                self.assertTrue(st_prom.static_mask[3])
+                torch.testing.assert_close(out_prom[0].tensor, (kv_a2 + w_ro) * w_p2 + w_b)
+                del st_swap, st_prom, out_a4, out_prom, kv_a2
+                gc.collect()
+                self.assertIsNone(kv_a2_ref())
+
+                # Stride-0 expanded dynamic input captures and replays cleanly; overlapping view runs eager
+                # without permanently disabling CUDA graphs.
+                cg_bcast = worker_server._AOTICudagraphCache()  # pyright: ignore[reportPrivateUsage]
+                b_loader = _FakeLoader()
+                b_pkg = worker_server._AOTIPackageFunction(  # pyright: ignore[reportPrivateUsage]
+                    name="bcast", num_inputs=5, num_outputs=2, mutated_inputs=frozenset({0}),
+                    _loader=b_loader, _out_spec=out_spec,
+                )
+                kv_bc = torch.zeros((2, 3))
+                w_bc = torch.ones((2, 3))
+                mask = (True, False, True, True, True)
+                def _mk_bc(d: torch.Tensor) -> list[worker_memory.ResidentTensor]:
+                    return [res(kv_bc), res(d), res(w_bc, read_only=True), res(w_bc), res(w_bc)]
+
+                cg_bcast.execute("k_b", b_pkg, torch.device("cuda:0"), _mk_bc(torch.tensor([1.0, 2.0, 3.0]).expand(2, 3)), mask)
+                cg_bcast.execute("k_b", b_pkg, torch.device("cuda:0"), _mk_bc(torch.tensor([2.0, 1.0, 0.0]).expand(2, 3)), mask)
+                cg_bcast.execute("k_b", b_pkg, torch.device("cuda:0"), _mk_bc(torch.tensor([0.5, 0.5, 0.5]).expand(2, 3)), mask)
+                torch.testing.assert_close(kv_bc, torch.tensor([[3.5, 3.5, 3.5], [3.5, 3.5, 3.5]]))
+                self.assertIn("k_b", cg_bcast._states)  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(cg_bcast._states["k_b"].dynamic_buffers[0].graph_tensor.stride(), (0, 1))  # pyright: ignore[reportPrivateUsage]
+                # Genuinely overlapping view falls back eagerly without disabling CUDA graphs.
+                ov = torch.arange(5, dtype=torch.float32).as_strided((2, 3), (1, 1))
+                cg_bcast.execute("k_ov", b_pkg, torch.device("cuda:0"), _mk_bc(ov), mask)
+                self.assertNotIn("k_ov", cg_bcast._disabled_keys)  # pyright: ignore[reportPrivateUsage]
+
+                # Static input storage_offset shift triggers re-capture rather than stale replay.
+                base_kv = torch.zeros(6)
+                kv_off = base_kv[:3]
+                cg_bcast.execute("k_off", b_pkg, torch.device("cuda:0"), _mk(kv_off, torch.ones(3)), mask)
+                cg_bcast.execute("k_off", b_pkg, torch.device("cuda:0"), _mk(kv_off, torch.ones(3)), mask)
+                caps_before = counts[0]
+                kv_off.set_(base_kv.untyped_storage(), 3, (3,), (1,))
+                cg_bcast.execute("k_off", b_pkg, torch.device("cuda:0"), _mk(kv_off, torch.ones(3)), mask)
+                self.assertEqual(counts[0], caps_before + 1)
+
+            # Initial replay failure must not publish broken graph state.
+            class _FailReplayGraph(_FakeCUDAGraph):
+                def replay(self) -> None:
+                    raise RuntimeError("replay failed")
+
+            bad_cache = worker_server._AOTICudagraphCache()  # pyright: ignore[reportPrivateUsage]
+            bad_pkg = worker_server._AOTIPackageFunction(  # pyright: ignore[reportPrivateUsage]
+                name="bad_replay", num_inputs=5, num_outputs=2, mutated_inputs=frozenset({0}),
+                _loader=_FakeLoader(), _out_spec=out_spec,
+            )
+            bad_pkg.cg_warmed = True
+            with (
+                mock.patch.object(torch.cuda, "CUDAGraph", _FailReplayGraph),
+                mock.patch.object(torch.cuda, "graph", _fake_graph),
+                mock.patch.object(torch.cuda, "synchronize", _noop_sync),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "replay failed"):
+                    bad_cache.execute("k", bad_pkg, torch.device("cuda:0"), _mk(torch.zeros(3), torch.ones(3)), (True, False, True, True, True))
+                self.assertEqual(len(bad_cache._states), 0)  # pyright: ignore[reportPrivateUsage]
+
+            # Capture failure falls back cleanly to eager execution without double mutation or cross-caller impact.
+            fb_loader = _FakeLoader()
+            fb_pkg = worker_server._AOTIPackageFunction(  # pyright: ignore[reportPrivateUsage]
+                name="aoti_cg_fail", num_inputs=5, num_outputs=2, mutated_inputs=frozenset({0}),
+                _loader=fb_loader, _out_spec=out_spec,
+            )
+            fb_cache = worker_server._AOTICudagraphCache()  # pyright: ignore[reportPrivateUsage]
+            kv_fb = torch.zeros(3)
+
+            @contextlib.contextmanager
+            def _failing_graph(_g: _FakeCUDAGraph) -> Generator[None, None, None]:
+                raise RuntimeError("capture unsupported")
+                yield  # pragma: no cover
+
+            with (
+                mock.patch.object(torch.cuda, "CUDAGraph", _FakeCUDAGraph),
+                mock.patch.object(torch.cuda, "graph", _failing_graph),
+                mock.patch.object(torch.cuda, "synchronize", _noop_sync),
+            ):
+                mask = (True, False, True, True, True)
+                fb_cache.execute("k", fb_pkg, torch.device("cuda:0"), _mk(kv_fb, torch.tensor([1.0, 1.0, 1.0])), mask)
+                out_fb2 = fb_cache.execute("k", fb_pkg, torch.device("cuda:0"), _mk(kv_fb, torch.tensor([2.0, 2.0, 2.0])), mask)
+                out_fb3 = fb_cache.execute("k", fb_pkg, torch.device("cuda:0"), _mk(kv_fb, torch.tensor([3.0, 3.0, 3.0])), mask)
+                self.assertEqual(fb_loader.eager_calls, 3)
+                self.assertIn("k", fb_cache._disabled_keys)  # pyright: ignore[reportPrivateUsage]
+                torch.testing.assert_close(kv_fb, torch.tensor([6.0, 6.0, 6.0]))
+                torch.testing.assert_close(out_fb2[0].tensor, (torch.tensor([3.0, 3.0, 3.0]) + w_ro) * w_p1 + w_b)
+                torch.testing.assert_close(out_fb3[0].tensor, (torch.tensor([6.0, 6.0, 6.0]) + w_ro) * w_p1 + w_b)
+            fn_a.close()
+            cache.clear()
 
     def test_define_function_reduce_overhead_marks_persistent_inputs_static(self) -> None:
         # slot 0: mutated buffer, slot 1: read_only weight,
@@ -10679,13 +10950,17 @@ if _has_torch:
                 resp.data, list(resp.tensor.shape), resp.tensor.dtype, torch.device("cpu")
             )
 
-        def test_define_function_reduce_overhead_cudagraph_parity_and_liveness(self) -> None:
+        def _run_reduce_overhead_kv_cuda(self, *, use_aoti: bool) -> None:
             from torch._dynamo.utils import counters
             import torch._inductor.utils as inductor_utils
 
             with tempfile.TemporaryDirectory(prefix="vxpu-reduce-overhead-cuda-") as td:
-                aoti_env = dict(os.environ, VXPU_WORKER_DEFINE_AOTI="1")
-                with mock.patch.dict(os.environ, aoti_env, clear=True):
+                env = dict(os.environ)
+                if use_aoti:
+                    env["VXPU_WORKER_DEFINE_AOTI"] = "1"
+                else:
+                    env.pop("VXPU_WORKER_DEFINE_AOTI", None)
+                with mock.patch.dict(os.environ, env, clear=True):
                     server, servicer = worker_server.create_server(
                         max_workers=2, device="cuda", keep_alive_s=0, package_dir=td
                     )
@@ -10698,43 +10973,34 @@ if _has_torch:
                         counters.clear()
 
                         stub = worker_pb2_grpc.TensorWorkerStub(channel)
-                        sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cuda")).session_id
+                        sid = stub.CreateSession(
+                            worker_pb2.CreateSessionRequest(device="cuda")
+                        ).session_id
 
-                        # Static KV-cache-style graph:
-                        # inputs: slot 0 = kv_cache [1, 4, 8, 4] (mutated in-place),
-                        #         slot 1 = pos [1] (int64 index),
-                        #         slot 2 = new_kv [1, 4, 1, 4],
-                        #         slot 3 = weight [4, 4].
-                        # op 0 (slot 4): aten.index_copy_.default(kv_cache, 2, pos, new_kv)
-                        # op 1 (slot 5): aten.sum.dim_IntList(slot 4, [2]) -> [1, 4, 4]
-                        # op 2 (slot 6): aten.matmul.default(slot 5, weight) -> [1, 4, 4]
+                        # slot 0: kv_cache (mutated), slots 1..2: (pos, new_kv), slot 3: weight.
+                        op_arg = worker_pb2.OpArg
                         kv_ops = [
                             worker_pb2.FunctionOp(
                                 op="aten.index_copy_.default",
                                 args=[
-                                    worker_pb2.OpArg(value_slot=0),
-                                    worker_pb2.OpArg(int_val=2),
-                                    worker_pb2.OpArg(value_slot=1),
-                                    worker_pb2.OpArg(value_slot=2),
+                                    op_arg(value_slot=0),
+                                    op_arg(int_val=2),
+                                    op_arg(value_slot=1),
+                                    op_arg(value_slot=2),
                                 ],
                             ),
                             worker_pb2.FunctionOp(
                                 op="aten.sum.dim_IntList",
                                 args=[
-                                    worker_pb2.OpArg(value_slot=4),
-                                    worker_pb2.OpArg(
-                                        sequence_val=worker_pb2.OpArgList(
-                                            items=[worker_pb2.OpArg(int_val=2)]
-                                        )
+                                    op_arg(value_slot=4),
+                                    op_arg(
+                                        sequence_val=worker_pb2.OpArgList(items=[op_arg(int_val=2)])
                                     ),
                                 ],
                             ),
                             worker_pb2.FunctionOp(
                                 op="aten.matmul.default",
-                                args=[
-                                    worker_pb2.OpArg(value_slot=5),
-                                    worker_pb2.OpArg(value_slot=3),
-                                ],
+                                args=[op_arg(value_slot=5), op_arg(value_slot=3)],
                             ),
                         ]
                         fn_resp = stub.DefineFunction(
@@ -10753,7 +11019,10 @@ if _has_torch:
                         assert isinstance(compiled_fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
                         assert compiled_fn._compiled_entry is not None  # pyright: ignore[reportPrivateUsage]
                         self.assertTrue(compiled_fn._compiled_entry.use_cudagraphs)  # pyright: ignore[reportPrivateUsage]
-                        self.assertEqual(compiled_fn._compiled_entry.define_aoti_dir, "")  # pyright: ignore[reportPrivateUsage]
+                        if use_aoti:
+                            self.assertNotEqual(compiled_fn._compiled_entry.define_aoti_dir, "")  # pyright: ignore[reportPrivateUsage]
+                        else:
+                            self.assertEqual(compiled_fn._compiled_entry.define_aoti_dir, "")  # pyright: ignore[reportPrivateUsage]
 
                         gen = torch.Generator().manual_seed(0)
                         kv_ref = torch.zeros((1, 4, 8, 4), dtype=torch.float32)
@@ -10761,43 +11030,58 @@ if _has_torch:
                         h_kv = self._put_tensor(stub, sid, kv_ref)
                         h_w = self._put_tensor(stub, sid, w_ref)
 
-                        retained_handles: list[int] = []
-                        expected_outputs: list[torch.Tensor] = []
-                        for step in range(5):
-                            pos = torch.tensor([step], dtype=torch.int64)
-                            new_kv = torch.randn((1, 4, 1, 4), dtype=torch.float32, generator=gen)
-                            kv_ref.index_copy_(2, pos, new_kv)
-                            expected_outputs.append(kv_ref.sum(dim=2) @ w_ref)
-
-                            h_pos = self._put_tensor(stub, sid, pos)
-                            h_new = self._put_tensor(stub, sid, new_kv)
-                            call_resp = stub.CallFunction(
-                                worker_pb2.CallFunctionRequest(
-                                    session_id=sid,
-                                    handle=fn_resp.handle,
-                                    input_handles=[h_kv, h_pos, h_new, h_w],
-                                    free_handles=[h_pos, h_new],
+                        def _run_steps(steps: Sequence[int]) -> None:
+                            retained: list[tuple[int, torch.Tensor]] = []
+                            for step in steps:
+                                pos = torch.tensor([step], dtype=torch.int64)
+                                new_kv = torch.randn((1, 4, 1, 4), dtype=torch.float32, generator=gen)
+                                kv_ref.index_copy_(2, pos, new_kv)
+                                want = kv_ref.sum(dim=2) @ w_ref
+                                h_pos = self._put_tensor(stub, sid, pos)
+                                h_new = self._put_tensor(stub, sid, new_kv)
+                                resp = stub.CallFunction(
+                                    worker_pb2.CallFunctionRequest(
+                                        session_id=sid,
+                                        handle=fn_resp.handle,
+                                        input_handles=[h_kv, h_pos, h_new, h_w],
+                                        free_handles=[h_pos, h_new],
+                                    )
                                 )
-                            )
-                            # Keep every step's output handle live in TensorTable across subsequent steps.
-                            retained_handles.append(int(call_resp.outputs[0].handle))
+                                retained.append((int(resp.outputs[0].handle), want))
+                            for h_out, want in retained:
+                                torch.testing.assert_close(
+                                    self._get_tensor(stub, sid, h_out), want, atol=1e-4, rtol=1e-4
+                                )
 
-                        # Fetch all retained outputs AFTER all 5 calls to verify zero overwrite/aliasing corruption.
-                        for h_out, want_out in zip(retained_handles, expected_outputs, strict=True):
-                            torch.testing.assert_close(
-                                self._get_tensor(stub, sid, h_out), want_out, atol=1e-4, rtol=1e-4
-                            )
-
+                        _run_steps(range(5))
                         torch.testing.assert_close(
                             self._get_tensor(stub, sid, h_kv), kv_ref, atol=1e-5, rtol=1e-5
                         )
-                        self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+                        if use_aoti:
+                            self.assertEqual(compiled_fn.compile_outcome.backend, "aoti")
+                            self.assertEqual(len(compiled_fn._compiled_entry.aoti_packages), 1)  # pyright: ignore[reportPrivateUsage]
+                            self.assertEqual(len(compiled_fn._aoti_cudagraphs._states), 1)  # pyright: ignore[reportPrivateUsage]
+                            # Replacing KV cache triggers clean re-capture without stale pointer reads.
+                            kv_ref = torch.zeros((1, 4, 8, 4), dtype=torch.float32)
+                            h_kv = self._put_tensor(stub, sid, kv_ref)
+                            _run_steps((0, 1))
+                            torch.testing.assert_close(
+                                self._get_tensor(stub, sid, h_kv), kv_ref, atol=1e-5, rtol=1e-5
+                            )
+                        else:
+                            self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
                     finally:
                         torch.compiler.reset()
                         inductor_utils.clear_caches()
                         channel.close()
                         server.stop(grace=1)
                         servicer.close()
+
+        def test_define_function_reduce_overhead_cudagraph_parity_and_liveness(self) -> None:
+            self._run_reduce_overhead_kv_cuda(use_aoti=False)
+
+        def test_define_function_reduce_overhead_aoti_cudagraph_cuda(self) -> None:
+            self._run_reduce_overhead_kv_cuda(use_aoti=True)
 
         def test_define_function_reduce_overhead_persistent_inputs_cudagraph_cuda(self) -> None:
             from torch._dynamo.utils import counters
