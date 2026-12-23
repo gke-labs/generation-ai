@@ -18,7 +18,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -207,15 +206,6 @@ func argNormDim(a *pb.OpArg, rank int) (int, bool) {
 	}
 	return int(d), ok && rank > 0 && d >= 0 && d < int64(rank)
 }
-func isLastDimArg(a *pb.OpArg, rank int) bool { d, ok := argInt(a); return ok && isLastDim(d, rank) }
-func argSingleIntSeq(a *pb.OpArg) (int64, bool) {
-	_, okSeq := a.GetKind().(*pb.OpArg_SequenceVal)
-	items := a.GetSequenceVal().GetItems()
-	if !okSeq || len(items) != 1 {
-		return 0, false
-	}
-	return argInt(items[0])
-}
 
 func bindOp(op *pb.FunctionOp, name string, unpack uint32, params ...string) ([]*pb.OpArg, bool) {
 	if op.GetOp() != name || op.GetUnpackOutputs() != unpack || len(op.GetArgs()) > len(params) {
@@ -261,22 +251,6 @@ func metaMatches(m *pb.SlotMeta, shape []int64, dtype string) bool {
 	return m != nil && m.GetDtype() == dtype && slices.Equal(m.GetShape(), shape)
 }
 
-func matchResidualAdd(op *pb.FunctionOp) (uint32, uint32, bool) {
-	if op.GetOp() != "aten.add.Tensor" || op.GetUnpackOutputs() != 0 || len(op.GetArgs()) != 2 {
-		return 0, 0, false
-	}
-	for i, kw := range op.GetKwargs() {
-		iv, okI := kw.GetValue().GetKind().(*pb.OpArg_IntVal)
-		fv, okF := kw.GetValue().GetKind().(*pb.OpArg_FloatVal)
-		if i > 0 || kw.GetName() != "alpha" || (!(okI && iv.IntVal == 1) && !(okF && fv.FloatVal == 1.0)) {
-			return 0, 0, false
-		}
-	}
-	x, okX := argSlot(op.GetArgs()[0])
-	r, okR := argSlot(op.GetArgs()[1])
-	return x, r, okX && okR
-}
-
 func matchBinaryOp(op *pb.FunctionOp, name string) (uint32, uint32, bool) {
 	if op.GetOp() != name || op.GetUnpackOutputs() != 0 || len(op.GetArgs()) != 2 || len(op.GetKwargs()) != 0 {
 		return 0, 0, false
@@ -284,28 +258,4 @@ func matchBinaryOp(op *pb.FunctionOp, name string) (uint32, uint32, bool) {
 	a, okA := argSlot(op.GetArgs()[0])
 	b, okB := argSlot(op.GetArgs()[1])
 	return a, b, okA && okB
-}
-
-func parseRMSNorm(op *pb.FunctionOp) (inSlot uint32, normDim int64, wSlot uint32, eps float64, ok bool) {
-	args, okB := bindOp(op, "aten.rms_norm.default", 0, "input", "normalized_shape", "weight", "eps")
-	if !okB {
-		return 0, 0, 0, 0, false
-	}
-	inSlot, okIn := argSlot(args[0])
-	normDim, okDim := argSingleIntSeq(args[1])
-	wSlot, okW := argSlot(args[2])
-	if !okIn || !okDim || normDim <= 0 || !okW {
-		return 0, 0, 0, 0, false
-	}
-	switch e := args[3].GetKind().(type) {
-	case *pb.OpArg_FloatVal:
-		if !math.IsNaN(e.FloatVal) && !math.IsInf(e.FloatVal, 0) && e.FloatVal >= 0 {
-			return inSlot, normDim, wSlot, e.FloatVal, true
-		}
-	case *pb.OpArg_IntVal:
-		if e.IntVal >= 0 && e.IntVal <= 1<<53 {
-			return inSlot, normDim, wSlot, float64(e.IntVal), true
-		}
-	}
-	return 0, 0, 0, 0, false
 }

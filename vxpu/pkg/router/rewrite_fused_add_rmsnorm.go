@@ -14,17 +14,27 @@
 
 package router
 
-import (
-	"slices"
-
-	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
-)
+import pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 
 const (
 	fusedAddRMSNormRuleName  = "fused_add_rmsnorm"
 	fusedAddRMSNormCatalogOp = "vxpu::fused_add_rmsnorm"
 	fusedAddRMSNormWorkerOp  = "vxpu.fused_add_rmsnorm.default"
 )
+
+func patResidualAdd(a, b ssaPattern) ssaPattern {
+	return patOp("aten.add.Tensor", a, b).withOptionalKwarg("alpha", patNumEq(1))
+}
+
+func patRMSNorm(in, w ssaPattern) ssaPattern {
+	return patOpNamed("aten.rms_norm.default", []string{"input", "normalized_shape", "weight", "eps"},
+		in, patSeq(patInt("norm_dim")), w, patNum("eps"))
+}
+
+var fusedAddRMSNormPattern = patRMSNorm(
+	patAlias(patResidualAdd(patSlot("x"), patSlot("res")).as("add")),
+	patSlot("w"),
+).as("norm")
 
 func init() {
 	registerRewriteRule(ssaRewriteRule{
@@ -37,31 +47,30 @@ func init() {
 }
 
 func matchFusedAddRMSNorm(g *ssaGraph, norm *ssaNode) *ssaRewrite {
-	inSlot, normDim, wSlot, eps, ok := parseRMSNorm(norm.op)
+	env, ok := matchPattern(g, norm, &fusedAddRMSNormPattern, func(e *patEnv) bool {
+		add := e.node("add")
+		x, res, w := e.slot("x"), e.slot("res"), e.slot("w")
+		normDim, _ := e.intVal("norm_dim")
+		eps, okEps := e.floatVal("eps")
+		return okEps && eps >= 0 && normDim > 0 && g.definedBefore(w, add) &&
+			e.bindDim("D", normDim) &&
+			e.unifyDtype(g, "dt", fusedAddRMSNormDtypes, x, res, w, add.outputs[0], norm.outputs[0]) &&
+			e.unifyShapeSuffix(g, "lead", []string{"D"}, x, res, add.outputs[0], norm.outputs[0]) &&
+			e.unifyShape(g, []string{"D"}, w)
+	})
 	if !ok {
 		return nil
 	}
-	baseSlot, aliases := g.stripTransparent(inSlot, norm, peelAliases)
-	add := g.producer(baseSlot)
-	if add == nil || !g.noBarrierBetween(add, norm) || !g.definedBefore(wSlot, add) {
-		return nil
-	}
-	xSlot, resSlot, ok := matchResidualAdd(add.op)
-	if !ok {
-		return nil
-	}
-	xShape, xDtype := g.meta(xSlot).GetShape(), g.meta(xSlot).GetDtype()
+	add := env.node("add")
+	eps, _ := env.floatVal("eps")
 	normOut, addOut := norm.outputs[0], add.outputs[0]
-	if !fusedAddRMSNormDtypes[xDtype] || len(xShape) == 0 || xShape[len(xShape)-1] != normDim ||
-		slices.ContainsFunc(xShape, func(d int64) bool { return d < 0 }) ||
-		!metaMatches(g.meta(resSlot), xShape, xDtype) || !metaMatches(g.meta(addOut), xShape, xDtype) ||
-		!metaMatches(g.meta(normOut), xShape, xDtype) || !metaMatches(g.meta(wSlot), []int64{normDim}, xDtype) {
-		return nil
-	}
-	rw := g.newRewrite(add, append([]*ssaNode{add, norm}, aliases...)...)
+	rw := g.newRewrite(add, env.matched...)
 	outs := rw.emit(&pb.FunctionOp{
 		Op: fusedAddRMSNormWorkerOp, UnpackOutputs: 2,
-		Args:         []*pb.OpArg{opSlotArg(xSlot), opSlotArg(resSlot), opSlotArg(wSlot), {Kind: &pb.OpArg_FloatVal{FloatVal: eps}}},
+		Args: []*pb.OpArg{
+			opSlotArg(env.slot("x")), opSlotArg(env.slot("res")), opSlotArg(env.slot("w")),
+			{Kind: &pb.OpArg_FloatVal{FloatVal: eps}},
+		},
 		ProvenanceId: firstProvenance(norm, add),
 	}, g.meta(normOut), g.meta(addOut))
 	rw.replaceSlot(normOut, outs[0])

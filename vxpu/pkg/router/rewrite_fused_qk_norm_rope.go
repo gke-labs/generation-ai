@@ -27,10 +27,37 @@ const (
 	fusedQKNormRopeWorkerOp  = "vxpu.fused_qk_norm_rope.default"
 )
 
-var cosSinViewOps = map[string]bool{
-	"aten.alias.default": true, "aten.contiguous.default": true, "aten.detach.default": true,
-	"aten.expand.default": true, "aten.reshape.default": true, "aten.unsqueeze.default": true,
-	"aten.view.default": true,
+var (
+	cosSinViewOps = map[string]bool{
+		"aten.alias.default": true, "aten.contiguous.default": true, "aten.detach.default": true,
+		"aten.expand.default": true, "aten.reshape.default": true, "aten.unsqueeze.default": true,
+		"aten.view.default": true,
+	}
+
+	normRopeBranchPattern = patResidualAdd(
+		patAlias(patOp("aten.mul.Tensor",
+			patAlias(patRMSNorm(patSlot("x"), patSlot("w")).as("norm")),
+			patSlot("cos_in"),
+		).commute().as("cos_mul")),
+		patAlias(patOp("aten.mul.Tensor",
+			patAlias(patOpNamed("aten.cat.default", []string{"tensors", "dim"},
+				patSeq(
+					patAlias(patOpNamed("aten.neg.default", []string{"self"},
+						patAlias(patSliceLastDim("hi", patAlias(patSlot("norm")))),
+					).as("neg")),
+					patAlias(patSliceLastDim("lo", patAlias(patSlot("norm")))),
+				),
+				patInt("cat_dim"),
+			).as("cat")),
+			patSlot("sin_in"),
+		).commute().as("sin_mul")),
+	).commute().as("add")
+)
+
+func patSliceLastDim(prefix string, src ssaPattern) ssaPattern {
+	return patOpNamed("aten.slice.Tensor", []string{"self", "dim", "start", "end", "step"},
+		src, patInt(prefix+"_dim"), patInt(prefix+"_start").orNone(), patInt(prefix+"_end").orNone(), patInt(prefix+"_step").orOmitted(),
+	).as(prefix)
 }
 
 func init() {
@@ -58,6 +85,10 @@ type normRopeBranch struct {
 	sinSlot uint32
 	// eps is the validated RMSNorm epsilon value.
 	eps float64
+	// b, s, and d are the shared batch, sequence, and head dimensions.
+	b, s, d int64
+	// dtype is the shared branch tensor dtype.
+	dtype string
 	// matched holds all pure SSA nodes matched as part of this branch.
 	matched []*ssaNode
 }
@@ -67,21 +98,17 @@ func matchFusedQKNormRope(g *ssaGraph, add *ssaNode) *ssaRewrite {
 	if !ok {
 		return nil
 	}
-	qm, qs := g.meta(q.xSlot), g.meta(q.xSlot).GetShape()
 	for _, kAdd := range findCosRopeAdds(g, q.cosSlot, add) {
 		k, ok := parseNormRopeBranch(g, kAdd)
-		if !ok || k.cosSlot != q.cosSlot || k.sinSlot != q.sinSlot || k.eps != q.eps {
-			continue
-		}
-		km, ks := g.meta(k.xSlot), g.meta(k.xSlot).GetShape()
-		if km.GetDtype() != qm.GetDtype() || ks[0] != qs[0] || ks[1] != qs[1] || ks[3] != qs[3] {
+		if !ok || k.cosSlot != q.cosSlot || k.sinSlot != q.sinSlot || k.eps != q.eps ||
+			k.dtype != q.dtype || k.b != q.b || k.s != q.s || k.d != q.d {
 			continue
 		}
 		anchor := pickQKRopeAnchor(g, q, k)
 		if anchor == nil {
 			continue
 		}
-		rw := g.newRewrite(anchor, append(slices.Clone(q.matched), k.matched...)...)
+		rw := g.newRewrite(anchor, slices.Concat(q.matched, k.matched)...)
 		qOut, kOut := q.add.outputs[0], k.add.outputs[0]
 		outs := rw.emit(&pb.FunctionOp{
 			Op: fusedQKNormRopeWorkerOp, UnpackOutputs: 2,
@@ -99,101 +126,58 @@ func matchFusedQKNormRope(g *ssaGraph, add *ssaNode) *ssaRewrite {
 }
 
 func parseNormRopeBranch(g *ssaGraph, add *ssaNode) (normRopeBranch, bool) {
-	aSlot, bSlot, ok := matchResidualAdd(add.op)
-	shape, dtype := g.meta(add.outputs[0]).GetShape(), g.meta(add.outputs[0]).GetDtype()
-	if !ok || len(shape) != 4 || !fusedAddRMSNormDtypes[dtype] ||
-		shape[0] < 0 || shape[1] < 0 || shape[2] <= 0 || shape[3] <= 0 || shape[3]%2 != 0 {
+	if len(g.meta(add.outputs[0]).GetShape()) != 4 {
 		return normRopeBranch{}, false
 	}
-	for _, pair := range [2][2]uint32{{aSlot, bSlot}, {bSlot, aSlot}} {
-		if br, ok := parseNormRopePair(g, add, pair[0], pair[1], shape, dtype); ok {
-			return br, true
+	var br normRopeBranch
+	_, ok := matchPattern(g, add, &normRopeBranchPattern, func(e *patEnv) bool {
+		addOut, cosMul, sinMul := add.outputs[0], e.slot("cos_mul"), e.slot("sin_mul")
+		catOut, negOut, hiOut, loOut := e.slot("cat"), e.slot("neg"), e.slot("hi"), e.slot("lo")
+		normOut, x, w := e.slot("norm"), e.slot("x"), e.slot("w")
+		eps, okEps := e.floatVal("eps")
+		if !okEps || eps < 0 ||
+			!e.unifyDtype(g, "dt", fusedAddRMSNormDtypes, addOut, cosMul, sinMul, catOut, negOut, hiOut, loOut, normOut, x, w) ||
+			!e.unifyShape(g, []string{"B", "S", "H", "D"}, addOut, cosMul, sinMul, catOut, normOut, x) {
+			return false
 		}
-	}
-	return normRopeBranch{}, false
+		b, s, h, d := e.dim("B"), e.dim("S"), e.dim("H"), e.dim("D")
+		if h <= 0 || d <= 0 || d%2 != 0 || e.intOr("norm_dim", 0) != d || !isLastDim(e.intOr("cat_dim", 0), 4) ||
+			!e.bindDim("half", d/2) ||
+			!e.unifyShape(g, []string{"B", "S", "H", "half"}, negOut, hiOut, loOut) ||
+			!e.unifyShape(g, []string{"D"}, w) ||
+			!matchSliceLastDimBounds(e, "hi", 4, d, d/2, d) ||
+			!matchSliceLastDimBounds(e, "lo", 4, d, 0, d/2) {
+			return false
+		}
+		dt := e.dtype("dt")
+		cosSlot, cosP, okCos := peelCosSin(g, e.slot("cos_in"), add, b, s, h, d, dt)
+		sinSlot, sinP, okSin := peelCosSin(g, e.slot("sin_in"), add, b, s, h, d, dt)
+		if !okCos || !okSin || !slices.Equal(g.meta(cosSlot).GetShape(), g.meta(sinSlot).GetShape()) {
+			return false
+		}
+		br = normRopeBranch{
+			add: add, norm: e.node("norm"), xSlot: x, wSlot: w,
+			cosSlot: cosSlot, sinSlot: sinSlot, eps: eps,
+			b: b, s: s, d: d, dtype: dt, matched: slices.Concat(e.matched, cosP, sinP),
+		}
+		return true
+	})
+	return br, ok
 }
 
-func parseNormRopePair(g *ssaGraph, add *ssaNode, cosMulSlot, sinMulSlot uint32, shape []int64, dtype string) (normRopeBranch, bool) {
-	cosMul, cAl := resolveOp(g, cosMulSlot, add, shape, dtype)
-	sinMul, sAl := resolveOp(g, sinMulSlot, add, shape, dtype)
-	if cosMul == nil || sinMul == nil {
-		return normRopeBranch{}, false
-	}
-	cm0, cm1, okC := matchBinaryOp(cosMul.op, "aten.mul.Tensor")
-	sm0, sm1, okS := matchBinaryOp(sinMul.op, "aten.mul.Tensor")
-	if !okC || !okS {
-		return normRopeBranch{}, false
-	}
-	b, s, h, d := shape[0], shape[1], shape[2], shape[3]
-	for _, sp := range [2][2]uint32{{sm0, sm1}, {sm1, sm0}} {
-		normOut, rotNodes, ok := parseRotateHalf(g, sp[0], add, shape, dtype)
+func matchSliceLastDimBounds(e *patEnv, prefix string, rank int, dimLen, wantStart, wantEnd int64) bool {
+	clamp := func(key string, def int64) int64 {
+		v, ok := e.intVal(key)
 		if !ok {
-			continue
+			return def
 		}
-		cSlot, xAl := cm1, []*ssaNode(nil)
-		if base, al := g.stripTransparent(cm0, add, peelAliases); base == normOut {
-			xAl = al
-		} else if base, al := g.stripTransparent(cm1, add, peelAliases); base == normOut {
-			cSlot, xAl = cm0, al
-		} else {
-			continue
+		if v < 0 {
+			v += dimLen
 		}
-		norm := g.producer(normOut)
-		if !g.noBarrierBetween(norm, add) {
-			continue
-		}
-		xSlot, normDim, wSlot, eps, ok := parseRMSNorm(norm.op)
-		cosSlot, cosP, okCos := peelCosSin(g, cSlot, add, b, s, h, d, dtype)
-		sinSlot, sinP, okSin := peelCosSin(g, sp[1], add, b, s, h, d, dtype)
-		if !ok || normDim != d || !okCos || !okSin ||
-			!metaMatches(g.meta(xSlot), shape, dtype) || !metaMatches(g.meta(normOut), shape, dtype) ||
-			!metaMatches(g.meta(wSlot), []int64{d}, dtype) || !slices.Equal(g.meta(cosSlot).GetShape(), g.meta(sinSlot).GetShape()) {
-			continue
-		}
-		matched := slices.Concat([]*ssaNode{add, cosMul, sinMul, norm}, cAl, sAl, xAl, rotNodes, cosP, sinP)
-		return normRopeBranch{add, norm, xSlot, wSlot, cosSlot, sinSlot, eps, matched}, true
+		return min(max(v, 0), dimLen)
 	}
-	return normRopeBranch{}, false
-}
-
-func parseRotateHalf(g *ssaGraph, slot uint32, at *ssaNode, shape []int64, dtype string) (uint32, []*ssaNode, bool) {
-	cat, catAl := resolveOp(g, slot, at, shape, dtype)
-	if cat == nil {
-		return 0, nil, false
-	}
-	catArgs, okC := bindOp(cat.op, "aten.cat.default", 0, "tensors", "dim")
-	if !okC || !isLastDimArg(catArgs[1], len(shape)) {
-		return 0, nil, false
-	}
-	items := catArgs[0].GetSequenceVal().GetItems()
-	if _, okSeq := catArgs[0].GetKind().(*pb.OpArg_SequenceVal); !okSeq || len(items) != 2 {
-		return 0, nil, false
-	}
-	negHiSlot, okA := argSlot(items[0])
-	loSlot, okB := argSlot(items[1])
-	half := []int64{shape[0], shape[1], shape[2], shape[3] / 2}
-	neg, negAl := resolveOp(g, negHiSlot, at, half, dtype)
-	if !okA || !okB || neg == nil {
-		return 0, nil, false
-	}
-	negArgs, okN := bindOp(neg.op, "aten.neg.default", 0, "self")
-	if !okN {
-		return 0, nil, false
-	}
-	hiArg, okH := argSlot(negArgs[0])
-	hiSlice, hiAl := resolveOp(g, hiArg, at, half, dtype)
-	loSlice, loAl := resolveOp(g, loSlot, at, half, dtype)
-	if !okH || hiSlice == nil || loSlice == nil {
-		return 0, nil, false
-	}
-	hiIn, okHi := parseSliceLastDim(hiSlice.op, len(shape), shape[3], shape[3]/2, shape[3])
-	loIn, okLo := parseSliceLastDim(loSlice.op, len(shape), shape[3], 0, shape[3]/2)
-	hiNorm, hiNAl := g.stripTransparent(hiIn, at, peelAliases)
-	loNorm, loNAl := g.stripTransparent(loIn, at, peelAliases)
-	if !okHi || !okLo || hiNorm != loNorm {
-		return 0, nil, false
-	}
-	return hiNorm, slices.Concat([]*ssaNode{cat, neg, hiSlice, loSlice}, catAl, negAl, hiAl, loAl, hiNAl, loNAl), true
+	return isLastDim(e.intOr(prefix+"_dim", 0), rank) && e.intOr(prefix+"_step", 1) == 1 &&
+		clamp(prefix+"_start", 0) == wantStart && clamp(prefix+"_end", dimLen) == wantEnd
 }
 
 func peelCosSin(g *ssaGraph, slot uint32, at *ssaNode, b, s, h, d int64, dtype string) (uint32, []*ssaNode, bool) {
@@ -309,38 +293,4 @@ func pickQKRopeAnchor(g *ssaGraph, q, k normRopeBranch) *ssaNode {
 		return nil
 	}
 	return &g.nodes[idx]
-}
-
-func resolveOp(g *ssaGraph, slot uint32, at *ssaNode, shape []int64, dtype string) (*ssaNode, []*ssaNode) {
-	base, al := g.stripTransparent(slot, at, peelAliases)
-	p := g.producer(base)
-	if !g.noBarrierBetween(p, at) || !metaMatches(g.meta(base), shape, dtype) {
-		return nil, nil
-	}
-	return p, al
-}
-
-func parseSliceLastDim(op *pb.FunctionOp, rank int, dimLen, wantStart, wantEnd int64) (uint32, bool) {
-	args, ok := bindOp(op, "aten.slice.Tensor", 0, "self", "dim", "start", "end", "step")
-	if !ok || !isLastDimArg(args[1], rank) {
-		return 0, false
-	}
-	src, okS := argSlot(args[0])
-	clamp := func(arg *pb.OpArg, def int64) (int64, bool) {
-		if isNoneArg(arg) {
-			return def, true
-		}
-		v, ok := argInt(arg)
-		if v < 0 {
-			v += dimLen
-		}
-		return min(max(v, 0), dimLen), ok
-	}
-	start, okSt := clamp(args[2], 0)
-	end, okEn := clamp(args[3], dimLen)
-	step, okStep := int64(1), true
-	if args[4] != nil {
-		step, okStep = argInt(args[4])
-	}
-	return src, okS && okSt && okEn && okStep && step == 1 && start == wantStart && end == wantEnd
 }

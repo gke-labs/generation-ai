@@ -16,7 +16,6 @@ package router
 
 import (
 	"math"
-	"slices"
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 )
@@ -25,6 +24,34 @@ const (
 	moeTopKSoftmaxRuleName  = "moe_topk_softmax"
 	moeTopKSoftmaxCatalogOp = "vxpu::moe_topk_softmax"
 	moeTopKSoftmaxWorkerOp  = "vxpu.moe_topk_softmax.default"
+)
+
+var (
+	moeLowFloatDtypes = map[string]bool{"bfloat16": true, "float16": true}
+
+	moeSoftmaxPattern = patAny(
+		patOpNamed("aten._softmax.default", []string{"self", "dim", "half_to_float"},
+			patAlias(patSlot("soft_in")), patInt("soft_dim"), patBool("half_to_float")),
+		patOpNamed("aten.softmax.int", []string{"self", "dim", "dtype"},
+			patAlias(patSlot("soft_in")), patInt("soft_dim"), patDtype("soft_dtype").orNone()),
+	).as("softmax")
+
+	moeTopKSoftmaxPattern = patOpNamed("aten.topk.default", []string{"self", "k", "dim", "largest", "sorted"},
+		patAlias(moeSoftmaxPattern),
+		patInt("k"), patInt("topk_dim").orOmitted(), patBoolEq(true).orOmitted(), patBoolEq(true).orOmitted(),
+	).withUnpack(2).as("topk")
+
+	moeSumLastDimPattern = patOpNamed("aten.sum.dim_IntList", []string{"self", "dim", "keepdim", "dtype"},
+		patSlot("raw_weights"), patSeq(patInt("sum_dim")), patBoolEq(true), patDtype("sum_dtype").orNone(),
+	).as("sum")
+
+	moeWeightRenormPattern = patAny(
+		patOp("aten.div.Tensor", patSlot("raw_weights"), patAlias(moeSumLastDimPattern)),
+		patOpNamed("aten.div.Tensor_mode", []string{"self", "other", "rounding_mode"},
+			patSlot("raw_weights"), patAlias(moeSumLastDimPattern), patNone()),
+	).as("div")
+
+	moeDowncastPattern = patPureCast(patSlot("weights_in")).as("downcast")
 )
 
 func init() {
@@ -38,201 +65,126 @@ func init() {
 }
 
 func matchMoETopKSoftmax(g *ssaGraph, topk *ssaNode, maxRows int64, hasMaxRows bool) *ssaRewrite {
-	probsIn, topK, topkDim, ok := parseTopK(topk.op)
-	if !ok {
-		return nil
-	}
-	probsSlot, probAl := g.stripTransparent(probsIn, topk, peelAliases)
-	softmax := g.producer(probsSlot)
-	shape, probsDtype := g.meta(probsSlot).GetShape(), g.meta(probsSlot).GetDtype()
-	rank := len(shape)
-	rows, okRows := leadingRows(shape)
-	if !g.noBarrierBetween(softmax, topk) || rank == 0 || !fusedAddRMSNormDtypes[probsDtype] ||
-		!okRows || shape[rank-1] <= 0 || topK <= 0 || topK > shape[rank-1] ||
-		(hasMaxRows && rows > maxRows) || !isLastDim(topkDim, rank) {
-		return nil
-	}
-	softInRaw, halfToFloat, softDtype, ok := parseSoftmaxLastDim(softmax.op, rank, probsDtype)
-	if !ok {
-		return nil
-	}
-	softIn, softInAl := g.stripTransparent(softInRaw, topk, peelAliases)
-	softInDtype := g.meta(softIn).GetDtype()
-	outShape := append(slices.Clone(shape[:rank-1]), topK)
-	rawWeights, ids := topk.outputs[0], topk.outputs[1]
-	inDtypeOK := probsDtype == softInDtype
-	if halfToFloat {
-		inDtypeOK = (softInDtype == "float16" || softInDtype == "bfloat16") && probsDtype == "float32"
-	} else if softDtype != "" {
-		inDtypeOK = probsDtype == "float32" || probsDtype == softInDtype
-	}
-	if !inDtypeOK || !fusedAddRMSNormDtypes[softInDtype] || !slices.Equal(g.meta(softIn).GetShape(), shape) ||
-		!metaMatches(g.meta(rawWeights), outShape, probsDtype) || !metaMatches(g.meta(ids), outShape, "int64") {
-		return nil
-	}
-	renormalize, weightsSlot := false, rawWeights
-	var divNode *ssaNode
-	var renormNodes []*ssaNode
-	if !g.isGraphOutput(rawWeights) {
-		if dn, nodes, ok := matchWeightRenorm(g, rawWeights, topk, outShape, probsDtype); ok {
-			renormalize, weightsSlot, divNode, renormNodes = true, dn.outputs[0], dn, nodes
+	env, ok := matchPattern(g, topk, &moeTopKSoftmaxPattern, func(e *patEnv) bool {
+		probs, softIn := e.slot("softmax"), e.slot("soft_in")
+		rawWeights, ids := topk.outputs[0], topk.outputs[1]
+		topK, _ := e.intVal("k")
+		if topK <= 0 || !e.bindDim("K", topK) ||
+			!e.unifyDtype(g, "probs_dt", fusedAddRMSNormDtypes, probs, rawWeights) ||
+			!e.unifyDtype(g, "in_dt", fusedAddRMSNormDtypes, softIn) ||
+			g.meta(ids).GetDtype() != "int64" ||
+			!e.unifyShapeSuffix(g, "lead", []string{"E"}, probs, softIn) ||
+			!e.unifyShapeSuffix(g, "lead", []string{"K"}, rawWeights, ids) {
+			return false
 		}
-	}
-	logitsSlot, weightsOutSlot, castNodes, ok := resolveMoEDtypePair(g, topk, softIn, probsDtype, weightsSlot, shape, outShape)
+		lead := e.shape("lead")
+		rank, experts := len(lead)+1, e.dim("E")
+		rows, okRows := leadingRows(lead)
+		if !okRows || experts <= 0 || topK > experts || (hasMaxRows && rows > maxRows) ||
+			!isLastDim(e.intOr("topk_dim", -1), rank) || !isLastDim(e.intOr("soft_dim", 0), rank) {
+			return false
+		}
+		probsDt, inDt := e.dtype("probs_dt"), e.dtype("in_dt")
+		if halfToFloat, isH2F := e.boolVal("half_to_float"); isH2F && halfToFloat {
+			return moeLowFloatDtypes[inDt] && probsDt == "float32"
+		}
+		if softDt, hasSoftDt := e.dtypeArg("soft_dtype"); hasSoftDt {
+			return softDt == probsDt && (probsDt == "float32" || probsDt == inDt)
+		}
+		return probsDt == inDt
+	})
 	if !ok {
 		return nil
 	}
-	matched := slices.Concat([]*ssaNode{softmax, topk}, probAl, softInAl, renormNodes, castNodes)
-	rw := g.newRewrite(topk, matched...)
+	rawWeights, ids := topk.outputs[0], topk.outputs[1]
+	renormalize, weightsSlot, divNode := matchMoEWeightRenorm(g, env, topk, rawWeights)
+	logitsSlot, weightsOutSlot, ok := resolveMoEDtypePair(g, env, topk, weightsSlot)
+	if !ok {
+		return nil
+	}
+	topK, _ := env.intVal("k")
+	rw := g.newRewrite(topk, env.matched...)
 	outs := rw.emit(&pb.FunctionOp{
 		Op: moeTopKSoftmaxWorkerOp, UnpackOutputs: 2,
 		Args:         []*pb.OpArg{opSlotArg(logitsSlot), {Kind: &pb.OpArg_IntVal{IntVal: topK}}, {Kind: &pb.OpArg_BoolVal{BoolVal: renormalize}}},
-		ProvenanceId: firstProvenance(topk, divNode, softmax),
+		ProvenanceId: firstProvenance(topk, divNode, env.node("softmax")),
 	}, g.meta(weightsOutSlot), g.meta(ids))
 	rw.replaceSlot(weightsOutSlot, outs[0])
 	rw.replaceSlot(ids, outs[1])
 	return rw
 }
 
-func resolveMoEDtypePair(g *ssaGraph, topk *ssaNode, softIn uint32, probsDtype string, weightsSlot uint32, shape, outShape []int64) (uint32, uint32, []*ssaNode, bool) {
-	softInDtype := g.meta(softIn).GetDtype()
-	hasDirect := softInDtype == probsDtype
-	lowLogits, hasLow, lowDtype := softIn, !hasDirect, softInDtype
-	var upcastNodes []*ssaNode
-	if hasDirect && probsDtype == "float32" {
-		if src, casts := g.stripTransparent(softIn, topk, peelCasts); len(casts) == 1 {
-			if sm := g.meta(src); (sm.GetDtype() == "bfloat16" || sm.GetDtype() == "float16") && slices.Equal(sm.GetShape(), shape) {
-				lowLogits, hasLow, lowDtype, upcastNodes = src, true, sm.GetDtype(), casts
-			}
-		}
-	}
-	if hasLow && !g.isGraphOutput(weightsSlot) {
-		if uses := g.uses(weightsSlot); len(uses) == 1 && g.noBarrierBetween(uses[0], topk) && uses[0].op.GetUnpackOutputs() == 0 {
-			if src, ok := parsePureCast(uses[0].op); ok && src == weightsSlot && metaMatches(g.meta(uses[0].outputs[0]), outShape, lowDtype) {
-				return lowLogits, uses[0].outputs[0], append(upcastNodes, uses[0]), true
-			}
-		}
-	}
-	if !hasDirect {
-		return 0, 0, nil, false
-	}
-	return softIn, weightsSlot, nil, true
-}
-
-func matchWeightRenorm(g *ssaGraph, rawWeights uint32, topk *ssaNode, outShape []int64, dtype string) (*ssaNode, []*ssaNode, bool) {
+func matchMoEWeightRenorm(g *ssaGraph, env *patEnv, topk *ssaNode, rawWeights uint32) (bool, uint32, *ssaNode) {
 	uses := g.uses(rawWeights)
-	if len(uses) != 2 {
-		return nil, nil, false
+	if g.isGraphOutput(rawWeights) || len(uses) != 2 {
+		return false, rawWeights, nil
 	}
-	var sumNode, divNode *ssaNode
+	rank := len(env.shape("lead")) + 1
 	for _, u := range uses {
-		if !g.noBarrierBetween(u, topk) {
-			return nil, nil, false
-		}
-		if u.op.GetOp() == "aten.sum.dim_IntList" {
-			sumNode = u
-		} else if u.op.GetOp() == "aten.div.Tensor" || u.op.GetOp() == "aten.div.Tensor_mode" {
-			divNode = u
-		} else {
-			return nil, nil, false
-		}
-	}
-	sumShape := append(slices.Clone(outShape[:len(outShape)-1]), 1)
-	if sumNode == nil || divNode == nil || !matchSumLastKeepDim(sumNode.op, rawWeights, len(outShape), dtype) ||
-		!metaMatches(g.meta(sumNode.outputs[0]), sumShape, dtype) {
-		return nil, nil, false
-	}
-	aSlot, bSlot, ok := parseDivTensor(divNode.op)
-	denomBase, denomAl := g.stripTransparent(bSlot, topk, peelAliases)
-	if !ok || aSlot != rawWeights || denomBase != sumNode.outputs[0] || !metaMatches(g.meta(divNode.outputs[0]), outShape, dtype) {
-		return nil, nil, false
-	}
-	for _, n := range append([]*ssaNode{sumNode}, denomAl...) {
-		if g.isGraphOutput(n.outputs[0]) || len(g.uses(n.outputs[0])) != 1 {
-			return nil, nil, false
+		before := len(env.matched)
+		if env.matchNode(g, u, topk, &moeWeightRenormPattern, func(e *patEnv) bool {
+			sumOut := e.slot("sum")
+			sumDt, hasSumDt := e.dtypeArg("sum_dtype")
+			if e.slot("raw_weights") != rawWeights || !isLastDim(e.intOr("sum_dim", 0), rank) ||
+				!e.bindDim("one", 1) ||
+				!e.unifyDtype(g, "probs_dt", nil, sumOut, u.outputs[0]) ||
+				!e.unifyShapeSuffix(g, "lead", []string{"one"}, sumOut) ||
+				!e.unifyShapeSuffix(g, "lead", []string{"K"}, u.outputs[0]) ||
+				(hasSumDt && sumDt != e.dtype("probs_dt")) {
+				return false
+			}
+			for _, n := range e.matched[before:] {
+				if n != u && (g.isGraphOutput(n.outputs[0]) || len(g.uses(n.outputs[0])) != 1) {
+					return false
+				}
+			}
+			return true
+		}) {
+			return true, u.outputs[0], u
 		}
 	}
-	return divNode, append([]*ssaNode{sumNode, divNode}, denomAl...), true
+	return false, rawWeights, nil
 }
 
-func leadingRows(shape []int64) (int64, bool) {
+func resolveMoEDtypePair(g *ssaGraph, env *patEnv, topk *ssaNode, weightsSlot uint32) (uint32, uint32, bool) {
+	softIn, probsDt, inDt := env.slot("soft_in"), env.dtype("probs_dt"), env.dtype("in_dt")
+	matchDowncast := func(wantDtype string) (uint32, bool) {
+		uses := g.uses(weightsSlot)
+		if g.isGraphOutput(weightsSlot) || len(uses) != 1 {
+			return 0, false
+		}
+		u := uses[0]
+		ok := env.matchNode(g, u, topk, &moeDowncastPattern, func(e *patEnv) bool {
+			return e.slot("weights_in") == weightsSlot &&
+				g.meta(u.outputs[0]).GetDtype() == wantDtype &&
+				e.unifyShapeSuffix(g, "lead", []string{"K"}, u.outputs[0])
+		})
+		return u.outputs[0], ok
+	}
+	if inDt != probsDt {
+		out, ok := matchDowncast(inDt)
+		return softIn, out, ok
+	}
+	if probsDt == "float32" {
+		if low, casts := g.stripTransparent(softIn, topk, peelCasts); len(casts) == 1 &&
+			moeLowFloatDtypes[g.meta(low).GetDtype()] &&
+			env.unifyShapeSuffix(g, "lead", []string{"E"}, low) {
+			if out, ok := matchDowncast(g.meta(low).GetDtype()); ok {
+				env.matched = append(env.matched, casts...)
+				return low, out, true
+			}
+		}
+	}
+	return softIn, weightsSlot, true
+}
+
+func leadingRows(lead []int64) (int64, bool) {
 	rows := int64(1)
-	for _, d := range shape[:max(len(shape)-1, 0)] {
+	for _, d := range lead {
 		if d < 0 || (d > 0 && rows > math.MaxInt64/d) {
 			return 0, false
 		}
 		rows *= d
 	}
-	return rows, len(shape) > 0
-}
-
-func parseSoftmaxLastDim(op *pb.FunctionOp, rank int, outDtype string) (src uint32, halfToFloat bool, dtype string, ok bool) {
-	if args, okB := bindOp(op, "aten._softmax.default", 0, "self", "dim", "half_to_float"); okB {
-		s, okS := argSlot(args[0])
-		h, okH := argBool(args[2])
-		return s, h, "", okS && okH && isLastDimArg(args[1], rank)
-	}
-	args, okB := bindOp(op, "aten.softmax.int", 0, "self", "dim", "dtype")
-	if !okB || !isLastDimArg(args[1], rank) {
-		return 0, false, "", false
-	}
-	s, okS := argSlot(args[0])
-	if !isNoneArg(args[2]) {
-		if _, okDt := args[2].GetKind().(*pb.OpArg_DtypeVal); !okDt || canonicalDtype(args[2].GetDtypeVal()) != outDtype {
-			return 0, false, "", false
-		}
-		dtype = args[2].GetDtypeVal()
-	}
-	return s, false, dtype, okS
-}
-
-func parseTopK(op *pb.FunctionOp) (src uint32, k, dim int64, ok bool) {
-	args, okB := bindOp(op, "aten.topk.default", 2, "self", "k", "dim", "largest", "sorted")
-	if !okB {
-		return 0, 0, 0, false
-	}
-	s, okS := argSlot(args[0])
-	kv, okK := argInt(args[1])
-	dim, okD := int64(-1), true
-	if args[2] != nil {
-		dim, okD = argInt(args[2])
-	}
-	for _, flag := range args[3:5] {
-		if flag != nil {
-			if b, okB := argBool(flag); !okB || !b {
-				return 0, 0, 0, false
-			}
-		}
-	}
-	return s, kv, dim, okS && okK && okD
-}
-
-func matchSumLastKeepDim(op *pb.FunctionOp, wantSrc uint32, rank int, wantDtype string) bool {
-	args, ok := bindOp(op, "aten.sum.dim_IntList", 0, "self", "dim", "keepdim", "dtype")
-	if !ok {
-		return false
-	}
-	s, okS := argSlot(args[0])
-	rawDim, okD := argSingleIntSeq(args[1])
-	kd, okKD := argBool(args[2])
-	if !okS || s != wantSrc || !okD || !isLastDim(rawDim, rank) || !okKD || !kd {
-		return false
-	}
-	if !isNoneArg(args[3]) {
-		_, okDt := args[3].GetKind().(*pb.OpArg_DtypeVal)
-		return okDt && canonicalDtype(args[3].GetDtypeVal()) == wantDtype
-	}
-	return true
-}
-
-func parseDivTensor(op *pb.FunctionOp) (uint32, uint32, bool) {
-	if a, b, ok := matchBinaryOp(op, "aten.div.Tensor"); ok {
-		return a, b, true
-	}
-	if args, ok := bindOp(op, "aten.div.Tensor_mode", 0, "self", "other", "rounding_mode"); ok && isNoneArg(args[2]) {
-		a, okA := argSlot(args[0])
-		b, okB := argSlot(args[1])
-		return a, b, okA && okB
-	}
-	return 0, 0, false
+	return rows, true
 }
