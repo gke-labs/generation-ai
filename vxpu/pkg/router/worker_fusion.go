@@ -199,6 +199,15 @@ func rewriteDefineFunctionForDeviceWithRules(req *pb.DefineFunctionRequest, devi
 	if len(active) > 0 {
 		cur, summary = rewriteDefineFunctionWithRuleSummary(cur, active)
 	}
+	if hasWhileLoop(cur.GetOps()) && len(cur.GetBoundInputHandles()) > 0 {
+		if hoisted, count := hoistWhileLoopBoundWeights(cur); count > 0 {
+			cur = hoisted
+			summary = append(summary, &pb.FunctionRewriteRuleInfo{
+				Rule:         whileLoopLICMRuleName,
+				AppliedCount: uint32(count),
+			})
+		}
+	}
 	if kernelplan.NormalizeDeviceType(device) == "cuda" && hasWhileLoop(cur.GetOps()) {
 		if donated, count := donateWhileLoopBuffers(cur); count > 0 {
 			cur = donated
