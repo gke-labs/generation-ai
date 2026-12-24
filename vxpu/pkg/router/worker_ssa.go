@@ -28,6 +28,10 @@ const (
 	maxFusionArgDepth = 32
 	maxRewritePasses  = 8
 	maxSubgraphDepth  = 16
+	// maxBoundAliasSlots bounds total op outputs and watched-slot map entries
+	// scanned across a request and nested WhileLoopOp subgraphs so malformed
+	// UnpackOutputs cannot exhaust router memory.
+	maxBoundAliasSlots = 1 << 18
 )
 
 type ssaPeelMode uint8
@@ -1132,7 +1136,8 @@ func analyzeOuterBoundHandles(req *pb.DefineFunctionRequest, parentBound map[uin
 		return nil
 	}
 	p := &outerBoundProvenance{bound: maps.Clone(parentBound), alias: maps.Clone(parentBound), tainted: map[uint64]bool{}}
-	if _, ok := scanBoundAliases(req.GetOps(), uint32(totalInputs), p.alias, p.bound, depth, p.tainted); !ok {
+	slotBudget := int64(maxBoundAliasSlots)
+	if _, ok := scanBoundAliases(req.GetOps(), uint32(totalInputs), req.GetSlotMeta(), p.alias, p.bound, depth, &slotBudget, p.tainted); !ok {
 		return nil
 	}
 	return p
@@ -1161,18 +1166,26 @@ func (p *outerBoundProvenance) whileLoopBoundInputs(wl *pb.WhileLoopOp) map[uint
 	return child
 }
 
-func scanBoundAliases(ops []*pb.FunctionOp, startSlot uint32, alias, bound map[uint32]uint64, depth int, tainted map[uint64]bool) (uint32, bool) {
+func scanBoundAliases(ops []*pb.FunctionOp, startSlot uint32, slotMeta []*pb.SlotMeta, alias, bound map[uint32]uint64, depth int, slotBudget *int64, tainted map[uint64]bool) (uint32, bool) {
 	if depth > maxSubgraphDepth {
+		return 0, false
+	}
+	limit := int64(math.MaxUint32)
+	if len(slotMeta) > 0 && int64(len(slotMeta)) < limit {
+		limit = int64(len(slotMeta))
+	}
+	if int64(startSlot) > limit {
 		return 0, false
 	}
 	curSlot := startSlot
 	for _, op := range ops {
 		outCount, ok := opOutputCount(op)
-		if !ok || int64(curSlot)+outCount > math.MaxUint32 {
+		if !ok || outCount > limit-int64(curSlot) || outCount > *slotBudget {
 			return 0, false
 		}
+		*slotBudget -= outCount
 		if wl := op.GetWhileLoop(); wl != nil {
-			if !scanWhileLoopAliases(wl, curSlot, alias, depth, tainted) {
+			if !scanWhileLoopAliases(wl, curSlot, alias, depth, slotBudget, tainted) {
 				return 0, false
 			}
 		} else if inSlots, ok := collectOpValueSlots(op, curSlot); !ok {
@@ -1208,10 +1221,13 @@ func scanBoundAliases(ops []*pb.FunctionOp, startSlot uint32, alias, bound map[u
 		}
 		curSlot += uint32(outCount)
 	}
+	if len(slotMeta) > 0 && int64(curSlot) != int64(len(slotMeta)) {
+		return 0, false
+	}
 	return curSlot, true
 }
 
-func scanWhileLoopAliases(wl *pb.WhileLoopOp, curSlot uint32, alias map[uint32]uint64, depth int, tainted map[uint64]bool) bool {
+func scanWhileLoopAliases(wl *pb.WhileLoopOp, curSlot uint32, alias map[uint32]uint64, depth int, slotBudget *int64, tainted map[uint64]bool) bool {
 	nCarried, watched := len(wl.GetCarriedSlots()), map[uint32]uint64{}
 	for k, s := range wl.GetCarriedSlots() {
 		if s >= curSlot {
@@ -1240,15 +1256,17 @@ func scanWhileLoopAliases(wl *pb.WhileLoopOp, curSlot uint32, alias map[uint32]u
 	}
 	expected, cond, body := int64(nCarried)+int64(len(wl.GetInvariantSlots())), wl.GetCond(), wl.GetBody()
 	if int64(cond.GetNumInputs()) != expected || len(cond.GetOutputSlots()) != 1 ||
-		int64(body.GetNumInputs()) != expected || len(body.GetOutputSlots()) != nCarried {
+		int64(body.GetNumInputs()) != expected || len(body.GetOutputSlots()) != nCarried ||
+		int64(len(watched))*2 > *slotBudget {
 		taintAll()
 		return true
 	}
-	if n, ok := scanBoundAliases(cond.GetOps(), cond.GetNumInputs(), maps.Clone(watched), nil, depth+1, tainted); !ok || cond.GetOutputSlots()[0] >= n {
+	*slotBudget -= int64(len(watched)) * 2
+	if n, ok := scanBoundAliases(cond.GetOps(), cond.GetNumInputs(), cond.GetSlotMeta(), maps.Clone(watched), nil, depth+1, slotBudget, tainted); !ok || cond.GetOutputSlots()[0] >= n {
 		taintAll()
 	}
 	bodyAlias := maps.Clone(watched)
-	bodySlots, ok := scanBoundAliases(body.GetOps(), body.GetNumInputs(), bodyAlias, nil, depth+1, tainted)
+	bodySlots, ok := scanBoundAliases(body.GetOps(), body.GetNumInputs(), body.GetSlotMeta(), bodyAlias, nil, depth+1, slotBudget, tainted)
 	if !ok || slices.ContainsFunc(body.GetOutputSlots(), func(s uint32) bool { return s >= bodySlots }) {
 		taintAll()
 		return true

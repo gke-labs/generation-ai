@@ -865,5 +865,35 @@ func TestRewriteHorizontalMM_WhileLoopSubgraphs(t *testing.T) {
 				}
 			})
 		}
+
+		oversizedCases := []struct {
+			name  string
+			build func() *pb.DefineFunctionRequest
+		}{
+			{"outer_without_slot_meta_oversized_unpack", func() *pb.DefineFunctionRequest {
+				req := makeWhileLoopHMMReq(4, false)
+				req.SlotMeta = nil
+				splitOp := &pb.FunctionOp{Op: "aten.split.Tensor", Args: []*pb.OpArg{slotArg(3), intArg(1)}, UnpackOutputs: 1 << 30}
+				req.Ops = append([]*pb.FunctionOp{splitOp}, req.Ops...)
+				req.OutputSlots = []uint32{5 + (1 << 30), 6 + (1 << 30)}
+				return req
+			}},
+			{"cond_oversized_unpack_fails_closed", func() *pb.DefineFunctionRequest {
+				req := makeWhileLoopHMMReq(4, false)
+				cond := req.Ops[0].WhileLoop.Cond
+				cond.SlotMeta = nil
+				cond.Ops = []*pb.FunctionOp{{Op: "aten.split.Tensor", Args: []*pb.OpArg{slotArg(2), intArg(1)}, UnpackOutputs: 1 << 30}}
+				return req
+			}},
+		}
+		for _, tc := range oversizedCases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := tc.build()
+				orig := proto.CloneOf(req)
+				if got, n := rewriteDefineFunction(req, "cuda:0"); n != 0 || got != req || !proto.Equal(got, orig) {
+					t.Fatalf("expected fail-closed no rewrite, got n=%d", n)
+				}
+			})
+		}
 	})
 }
