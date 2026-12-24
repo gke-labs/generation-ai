@@ -29,8 +29,11 @@ class _FakeSubgraph:
     def __init__(
         self,
         fn: Callable[[Sequence[worker_memory.ResidentTensor]], list[worker_memory.ResidentTensor]],
+        *,
+        cold: bool = False,
     ) -> None:
         self._fn = fn
+        self._cold = cold
         self.calls: int = 0
 
     def execute_with_compile_info(
@@ -42,7 +45,7 @@ class _FakeSubgraph:
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
         del update_cudagraph_snapshot, deferred_snapshots
         self.calls += 1
-        return self._fn(inputs), False
+        return self._fn(inputs), self._cold
 
     def close(self) -> None:
         return
@@ -343,8 +346,9 @@ class SpeculativeLoopTest(unittest.TestCase):
         self.assertAlmostEqual(dst.verify_step_total_ms, 3.5)
         self.assertEqual(dst.active_depth, 3)
 
-    def test_passthrough_done_preserved_without_eos_and_snapshots_recorded(self) -> None:
-        # Incoming done=[True, False] with has_done=True and has_eos=False must stay [True, False].
+    def test_passthrough_done_preserved_without_eos_and_cold_timing_excluded(self) -> None:
+        # Incoming done=[True, False] with has_done=True and has_eos=False must stay [True, False],
+        # and cold compile steps must not pollute base_step_total_ms / verify_step_total_ms.
         def run_body(
             inputs: Sequence[worker_memory.ResidentTensor],
         ) -> list[worker_memory.ResidentTensor]:
@@ -358,8 +362,8 @@ class SpeculativeLoopTest(unittest.TestCase):
         ) -> list[worker_memory.ResidentTensor]:
             return [_rt(inputs[0].tensor + 1)]
 
-        body_sub = _FakeSubgraph(run_body)
-        verify_sub = _FakeSubgraph(run_verify)
+        body_sub = _FakeSubgraph(run_body, cold=True)
+        verify_sub = _FakeSubgraph(run_verify, cold=True)
         spec: speculative_loop.CompiledWhileLoopSpeculation[object] = (
             speculative_loop.CompiledWhileLoopSpeculation(
                 verify_body=verify_sub,
@@ -393,14 +397,9 @@ class SpeculativeLoopTest(unittest.TestCase):
             _rt(torch.zeros((2, 5), dtype=torch.int64)),
             _rt(torch.tensor([True, False], dtype=torch.bool)),
         ]
-        recorded: list[
-            tuple[
-                Sequence[worker_memory.ResidentTensor] | None,
-                Sequence[worker_memory.ResidentTensor] | None,
-            ]
-        ] = []
+        orig_carried = list(carried)
 
-        got, _ = speculative_loop.execute_speculative_while_loop(
+        got, stats = speculative_loop.execute_speculative_while_loop(
             spec,
             body_sub,
             carried,
@@ -411,12 +410,59 @@ class SpeculativeLoopTest(unittest.TestCase):
             None,
             None,
             lambda: carried,
-            record_snapshots=lambda b_in, v_in: recorded.append((b_in, v_in)),
         )
         self.assertTrue(torch.equal(got[3].tensor, torch.tensor([True, False], dtype=torch.bool)))
-        self.assertEqual(len(recorded), 1)
-        self.assertIsNotNone(recorded[0][0])
-        self.assertIsNotNone(recorded[0][1])
+        self.assertEqual(carried, orig_carried)
+        self.assertEqual(body_sub.calls, 1)
+        self.assertEqual(verify_sub.calls, 1)
+        self.assertEqual(stats.decode_steps, 2)
+        self.assertEqual(stats.base_step_count, 0)
+        self.assertEqual(stats.verify_step_count, 0)
+        self.assertEqual(stats.base_step_total_ms, 0.0)
+        self.assertEqual(stats.verify_step_total_ms, 0.0)
+
+        warm_body = _FakeSubgraph(run_body, cold=False)
+        warm_verify = _FakeSubgraph(run_verify, cold=False)
+        warm_spec = speculative_loop.CompiledWhileLoopSpeculation(
+            verify_body=warm_verify,
+            sample_guard=None,
+            max_draft_depth=2,
+            initial_draft_depth=2,
+            max_ngram_order=3,
+            step_idx=0,
+            tok_idx=1,
+            out_tokens_idx=2,
+            has_done=True,
+            done_idx=3,
+            position_offset=0,
+            max_steps=5,
+            max_cache_len=16,
+            pad_token_id=0,
+            has_eos=False,
+            eos_inv_idx=0,
+            prompt_outer_slot=0,
+            verify_carried_indices=(),
+            verify_invariant_indices=(),
+            output_tokens_inplace=False,
+            pos_dtype=torch.int64,
+        )
+        _, warm_stats = speculative_loop.execute_speculative_while_loop(
+            warm_spec,
+            warm_body,
+            carried,
+            (),
+            prompt,
+            0,
+            None,
+            None,
+            None,
+            lambda: carried,
+        )
+        self.assertEqual(warm_stats.decode_steps, 2)
+        self.assertEqual(warm_stats.base_step_count, 1)
+        self.assertEqual(warm_stats.verify_step_count, 1)
+        self.assertGreater(warm_stats.base_step_total_ms, 0.0)
+        self.assertGreater(warm_stats.verify_step_total_ms, 0.0)
 
     def test_while_loop_compile_outcome_includes_verify_body(self) -> None:
         def _empty_fn(name: str) -> worker_server._CompiledFunction:  # pyright: ignore[reportPrivateUsage]
@@ -432,11 +478,10 @@ class SpeculativeLoopTest(unittest.TestCase):
         cond_fn = _empty_fn("cond")
         body_fn = _empty_fn("body")
         verify_fn = _empty_fn("verify")
-        cond_fn._record_compiled("inductor")  # pyright: ignore[reportPrivateUsage]
-        body_fn._record_compiled("inductor")  # pyright: ignore[reportPrivateUsage]
-        verify_fn._compile_outcome = worker_stats.CompileOutcome(  # pyright: ignore[reportPrivateUsage]
-            worker_stats.CompileStatus.UNCOMPILED, "inductor"
-        )
+        for sub in (cond_fn, body_fn, verify_fn):
+            sub._compile_outcome = worker_stats.CompileOutcome(  # pyright: ignore[reportPrivateUsage]
+                worker_stats.CompileStatus.UNCOMPILED, "inductor"
+            )
 
         spec = speculative_loop.CompiledWhileLoopSpeculation(
             verify_body=verify_fn,
@@ -488,6 +533,12 @@ class SpeculativeLoopTest(unittest.TestCase):
         parent._compiled_while_subgraphs = True  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(parent.compile_outcome.status, worker_stats.CompileStatus.UNCOMPILED)
 
+        # Compiling only body (leaving cond and verify_body uninvoked) reports COMPILED.
+        body_fn._record_compiled("inductor")  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(parent.compile_outcome.status, worker_stats.CompileStatus.COMPILED)
+        self.assertEqual(parent.compile_outcome.backend, "inductor")
+
+        # Eager fallback on verify_body still surfaces EAGER_FALLBACK.
         verify_fn.record_eager_fallback("inductor", "verify boom")
         self.assertEqual(parent.compile_outcome.status, worker_stats.CompileStatus.EAGER_FALLBACK)
         self.assertIn("verify boom", parent.compile_outcome.error)

@@ -1877,7 +1877,8 @@ class _CompiledFunction:
         """Aggregates compile outcomes across host-driven while_loop subgraphs."""
         has_uncompiled = False
         has_compiled = False
-        backend = ""
+        compiled_backend = ""
+        uncompiled_backend = ""
         for op in self.ops:
             if op.while_loop is None:
                 continue
@@ -1885,16 +1886,22 @@ class _CompiledFunction:
                 outcome = sub.compile_outcome
                 if outcome.status == worker_stats.CompileStatus.EAGER_FALLBACK:
                     return outcome
-                if outcome.backend and not backend:
-                    backend = outcome.backend
-                if outcome.status == worker_stats.CompileStatus.UNCOMPILED:
-                    has_uncompiled = True
-                elif outcome.status == worker_stats.CompileStatus.COMPILED:
+                if outcome.status == worker_stats.CompileStatus.COMPILED:
                     has_compiled = True
-        if has_uncompiled:
-            return worker_stats.CompileOutcome(worker_stats.CompileStatus.UNCOMPILED, backend)
+                    if outcome.backend and not compiled_backend:
+                        compiled_backend = outcome.backend
+                elif outcome.status == worker_stats.CompileStatus.UNCOMPILED:
+                    has_uncompiled = True
+                    if outcome.backend and not uncompiled_backend:
+                        uncompiled_backend = outcome.backend
         if has_compiled:
-            return worker_stats.CompileOutcome(worker_stats.CompileStatus.COMPILED, backend)
+            return worker_stats.CompileOutcome(
+                worker_stats.CompileStatus.COMPILED, compiled_backend or uncompiled_backend
+            )
+        if has_uncompiled:
+            return worker_stats.CompileOutcome(
+                worker_stats.CompileStatus.UNCOMPILED, uncompiled_backend
+            )
         return worker_stats.CompileOutcome(worker_stats.CompileStatus.DISABLED)
 
     def _record_compiled(self, backend: str) -> None:
@@ -7404,27 +7411,6 @@ def _run_while_loop_op(
             if isinstance(prompt_val, torch.Tensor):
                 prompt_tensor = prompt_val
         spec_plan = wl.speculation
-
-        def _record_spec_snapshots(
-            last_body_inputs: Sequence[worker_memory.ResidentTensor] | None,
-            last_verify_inputs: Sequence[worker_memory.ResidentTensor] | None,
-        ) -> None:
-            if deferred_snapshots is None:
-                return
-            if last_body_inputs is not None:
-                body_snap = wl.body.snapshot_cudagraph_inputs(last_body_inputs)
-                if body_snap is not None:
-                    deferred_snapshots[id(wl.body)] = (wl.body, body_snap)
-            if last_verify_inputs is not None and isinstance(
-                spec_plan.verify_body, _CompiledFunction
-            ):
-                verify_snap = spec_plan.verify_body.snapshot_cudagraph_inputs(last_verify_inputs)
-                if verify_snap is not None:
-                    deferred_snapshots[id(spec_plan.verify_body)] = (
-                        spec_plan.verify_body,
-                        verify_snap,
-                    )
-
         final_carried, run_stats = speculative_loop.execute_speculative_while_loop(
             spec_plan,
             wl.body,
@@ -7436,8 +7422,30 @@ def _run_while_loop_op(
             compiled_flag,
             deferred_snapshots,
             _run_unspeculated,
-            record_snapshots=_record_spec_snapshots,
         )
+        if deferred_snapshots is not None:
+            # Always register weakref snapshots for body and verify_body from
+            # loop-invariant entries so Call 2 classifies persistent invariants
+            # static even if Call 1 ran zero steps of one of the two subgraphs.
+            if id(wl.body) not in deferred_snapshots:
+                body_snap = wl.body.snapshot_cudagraph_inputs([*carried, *invariants])
+                if body_snap is not None:
+                    deferred_snapshots[id(wl.body)] = (wl.body, body_snap)
+            if isinstance(spec_plan.verify_body, _CompiledFunction) and (
+                id(spec_plan.verify_body) not in deferred_snapshots
+            ):
+                verify_sample = [
+                    carried[0],
+                    carried[0],
+                    *(carried[c_idx] for c_idx in spec_plan.verify_carried_indices),
+                    *(invariants[i_idx] for i_idx in spec_plan.verify_invariant_indices),
+                ]
+                verify_snap = spec_plan.verify_body.snapshot_cudagraph_inputs(verify_sample)
+                if verify_snap is not None:
+                    deferred_snapshots[id(spec_plan.verify_body)] = (
+                        spec_plan.verify_body,
+                        verify_snap,
+                    )
         if speculation_stats is not None:
             speculation_stats.append(run_stats)
         return final_carried

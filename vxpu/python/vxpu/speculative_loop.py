@@ -28,14 +28,6 @@ from vxpu import worker_memory, worker_pb2
 
 _TSnapshots_contra = TypeVar("_TSnapshots_contra", contravariant=True)
 
-SnapshotRecorder = Callable[
-    [
-        Sequence[worker_memory.ResidentTensor] | None,
-        Sequence[worker_memory.ResidentTensor] | None,
-    ],
-    None,
-]
-
 
 class CompiledSubgraphRunner(Protocol[_TSnapshots_contra]):
     """Protocol for compiled or eager DefineFunction subgraphs invoked during speculation."""
@@ -94,8 +86,6 @@ class _SpecLoopState:
     verify_step_count: int = 0
     verify_step_total_ms: float = 0.0
     draft_step_total_ms: float = 0.0
-    last_body_inputs: list[worker_memory.ResidentTensor] | None = None
-    last_verify_inputs: list[worker_memory.ResidentTensor] | None = None
 
 
 def propose_ngram_drafts(
@@ -105,12 +95,15 @@ def propose_ngram_drafts(
     hist_len = len(history)
     if max_drafts <= 0 or max_ngram_order <= 0 or hist_len < 2:
         return []
+    last = history[hist_len - 1]
     upper_n = min(max_ngram_order, hist_len - 1)
     for n in range(upper_n, 0, -1):
         suffix_start = hist_len - n
         for start in range(suffix_start - 1, -1, -1):
+            if history[start + n - 1] != last:
+                continue
             matched = True
-            for offset in range(n):
+            for offset in range(n - 1):
                 if history[start + offset] != history[suffix_start + offset]:
                     matched = False
                     break
@@ -145,11 +138,15 @@ def merge_speculation_stats(
 
 
 def _tensor_to_int_list_1d(t: torch.Tensor) -> list[int]:
+    if int(t.shape[0]) == 1:
+        return [int(t.item())]
     cpu = t.detach().cpu()
     return [int(cpu[i].item()) for i in range(int(cpu.shape[0]))]
 
 
 def _tensor_to_bool_list_1d(t: torch.Tensor) -> list[bool]:
+    if int(t.shape[0]) == 1:
+        return [bool(t.item())]
     cpu = t.detach().cpu()
     return [bool(cpu[i].item()) for i in range(int(cpu.shape[0]))]
 
@@ -254,28 +251,32 @@ def _run_base_step(
     body_fn: CompiledSubgraphRunner[_TSnapshots_contra],
     state: _SpecLoopState,
     invariants: Sequence[worker_memory.ResidentTensor],
+    eos_set: frozenset[int],
     batch_size: int,
     compiled_flag: list[bool] | None,
     deferred_snapshots: _TSnapshots_contra | None,
 ) -> None:
     loop_inputs = [*state.carried, *invariants]
-    state.last_body_inputs = loop_inputs
     t_base = time.perf_counter()
     next_carried, body_cold = body_fn.execute_with_compile_info(
         loop_inputs,
         update_cudagraph_snapshot=False,
         deferred_snapshots=deferred_snapshots,
     )
+    del loop_inputs
     if body_cold and compiled_flag is not None:
         compiled_flag[0] = True
     state.carried = next_carried
     state.step_val += 1
     prev_done = state.done_flags
     state.cur_tokens = _tensor_to_int_list_1d(state.carried[spec.tok_idx].tensor)
-    if spec.has_done:
-        state.done_flags = _tensor_to_bool_list_1d(state.carried[spec.done_idx].tensor)
-    state.base_step_total_ms += (time.perf_counter() - t_base) * 1e3
-    state.base_step_count += 1
+    if spec.has_eos:
+        state.done_flags = [
+            prev_done[b] or (state.cur_tokens[b] in eos_set) for b in range(batch_size)
+        ]
+    if not body_cold:
+        state.base_step_total_ms += (time.perf_counter() - t_base) * 1e3
+        state.base_step_count += 1
     state.decode_steps += 1
     state.emitted_iters += 1
     for b in range(batch_size):
@@ -343,9 +344,10 @@ def _match_and_commit_verified_tokens(
     if not spec.output_tokens_inplace:
         out_buf = out_buf.clone()
     out_buf[:, state.step_val : state.step_val + num_emitted] = emitted_t
-    state.carried[spec.out_tokens_idx] = worker_memory.ResidentTensor(
-        tensor=out_buf, read_only=False
-    )
+    if not spec.output_tokens_inplace:
+        state.carried[spec.out_tokens_idx] = worker_memory.ResidentTensor(
+            tensor=out_buf, read_only=False
+        )
     for j in range(num_emitted):
         for b in range(batch_size):
             if not (spec.has_eos and was_done_cols[j][b]):
@@ -401,7 +403,6 @@ def _run_verify_step(
         *(state.carried[c_idx] for c_idx in spec.verify_carried_indices),
         *(invariants[i_idx] for i_idx in spec.verify_invariant_indices),
     ]
-    state.last_verify_inputs = verify_inputs
 
     t_verify = time.perf_counter()
     verify_outs, verify_cold = spec.verify_body.execute_with_compile_info(
@@ -409,13 +410,15 @@ def _run_verify_step(
         update_cudagraph_snapshot=False,
         deferred_snapshots=deferred_snapshots,
     )
+    del verify_inputs
     if verify_cold and compiled_flag is not None:
         compiled_flag[0] = True
     for out_offset, c_idx in enumerate(spec.verify_carried_indices):
         state.carried[c_idx] = verify_outs[1 + out_offset]
     target_grid = _tensor_to_int_grid_2d(verify_outs[0].tensor)
-    state.verify_step_total_ms += (time.perf_counter() - t_verify) * 1e3
-    state.verify_step_count += 1
+    if not verify_cold:
+        state.verify_step_total_ms += (time.perf_counter() - t_verify) * 1e3
+        state.verify_step_count += 1
     state.decode_steps += 1
 
     _match_and_commit_verified_tokens(
@@ -444,7 +447,6 @@ def execute_speculative_while_loop(
     compiled_flag: list[bool] | None,
     deferred_snapshots: _TSnapshots_contra | None,
     run_unspeculated: Callable[[], list[worker_memory.ResidentTensor]],
-    record_snapshots: SnapshotRecorder | None = None,
 ) -> tuple[list[worker_memory.ResidentTensor], worker_pb2.SpeculationRunStats]:
     """Runs a planner-verified speculative while_loop or fails closed to run_unspeculated."""
     active_depth = spec.initial_draft_depth if requested_depth is None else requested_depth
@@ -469,7 +471,7 @@ def execute_speculative_while_loop(
         else frozenset()
     )
     state = _SpecLoopState(
-        carried=carried,
+        carried=list(carried),
         step_val=step_val,
         emitted_iters=0,
         cur_tokens=cur_tokens,
@@ -493,7 +495,14 @@ def execute_speculative_while_loop(
         )
         if max_proposed == 0:
             _run_base_step(
-                spec, body_fn, state, invariants, batch_size, compiled_flag, deferred_snapshots
+                spec,
+                body_fn,
+                state,
+                invariants,
+                eos_set,
+                batch_size,
+                compiled_flag,
+                deferred_snapshots,
             )
         else:
             _run_verify_step(
@@ -512,9 +521,6 @@ def execute_speculative_while_loop(
                 compiled_flag,
                 deferred_snapshots,
             )
-
-    if record_snapshots is not None:
-        record_snapshots(state.last_body_inputs, state.last_verify_inputs)
 
     stats = worker_pb2.SpeculationRunStats(
         decode_steps=state.decode_steps,
