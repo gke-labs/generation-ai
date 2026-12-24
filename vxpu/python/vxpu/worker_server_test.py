@@ -4884,9 +4884,14 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             body: worker_pb2.FunctionSubgraph | None = valid_body,
             carried_slots: Sequence[int] = (0,),
             invariant_slots: Sequence[int] = (1,),
+            fixed_iterations: int = 0,
+            lowering: int = worker_pb2.WHILE_LOOP_LOWERING_UNSPECIFIED,
         ) -> worker_pb2.DefineFunctionRequest:
             wl = worker_pb2.WhileLoopOp(
-                carried_slots=list(carried_slots), invariant_slots=list(invariant_slots)
+                carried_slots=list(carried_slots),
+                invariant_slots=list(invariant_slots),
+                fixed_iterations=fixed_iterations,
+                lowering=lowering,  # pyright: ignore[reportArgumentType]
             )
             if cond is not None:
                 wl.cond.CopyFrom(cond)
@@ -4957,6 +4962,14 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                         output_slots=[2],
                     )
                 ),
+            ),
+            (
+                "scan lowering requires fixed_iterations > 0",
+                _loop_req(lowering=worker_pb2.WHILE_LOOP_LOWERING_SCAN, fixed_iterations=0),
+            ),
+            (
+                "unknown while_loop lowering",
+                _loop_req(lowering=99),
             ),
         ]
         for label, bad_req in invalid_reqs:
@@ -10848,6 +10861,273 @@ class TestWorkerServicerXLA(unittest.TestCase):
                 channel.close()
                 server.stop(grace=1)
                 servicer.close()
+
+    @staticmethod
+    def _counter_while_loop_req(
+        name: str,
+        *,
+        fixed_iterations: int = 0,
+        lowering: worker_pb2.WhileLoopLowering = worker_pb2.WHILE_LOOP_LOWERING_UNSPECIFIED,
+        compile_fn: bool = True,
+    ) -> worker_pb2.DefineFunctionRequest:
+        arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
+        return worker_pb2.DefineFunctionRequest(
+            name=name,
+            num_inputs=4,
+            ops=[op(while_loop=worker_pb2.WhileLoopOp(
+                cond=worker_pb2.FunctionSubgraph(
+                    num_inputs=4,
+                    ops=[op(op="aten.lt.Tensor", args=[arg(value_slot=0), arg(value_slot=2)])],
+                    output_slots=[4],
+                ),
+                body=worker_pb2.FunctionSubgraph(
+                    num_inputs=4,
+                    ops=[
+                        op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+                        op(op="aten.add.Tensor", args=[arg(value_slot=1), arg(value_slot=3)]),
+                    ],
+                    output_slots=[4, 5],
+                ),
+                carried_slots=[0, 1],
+                invariant_slots=[2, 3],
+                fixed_iterations=fixed_iterations,
+                lowering=lowering,
+            ))],
+            output_slots=[4, 5],
+            compile=compile_fn,
+        )
+
+    def test_while_loop_fixed_iterations_scan_lowering(self) -> None:
+        arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
+        dev = torch.device("cpu")
+        scan = worker_pb2.WHILE_LOOP_LOWERING_SCAN
+        native = worker_pb2.WHILE_LOOP_LOWERING_NATIVE
+
+        fn4 = worker_server.compile_function(
+            self._counter_while_loop_req("scan4", fixed_iterations=4, lowering=scan, compile_fn=False), dev
+        )
+        fn3 = worker_server.compile_function(
+            self._counter_while_loop_req("scan3", fixed_iterations=3, lowering=scan, compile_fn=False), dev
+        )
+        fn_nat = worker_server.compile_function(
+            self._counter_while_loop_req("nat4", fixed_iterations=4, lowering=native, compile_fn=False), dev
+        )
+        fn_unspec = worker_server.compile_function(
+            self._counter_while_loop_req("unspec4", fixed_iterations=4, compile_fn=False), dev
+        )
+
+        # Cache keys must distinguish fixed_iterations and lowering values.
+        keys = {
+            worker_server._compiled_graph_cache_key(fn, dev)  # pyright: ignore[reportPrivateUsage]
+            for fn in (fn4, fn3, fn_nat, fn_unspec)
+        }
+        self.assertEqual(len(keys), 4)
+
+        gm = worker_server._build_fx_graph_module(fn4)  # pyright: ignore[reportPrivateUsage]
+        targets = [n.target for n in gm.graph.nodes if n.op == "call_function"]
+        self.assertIn(torch.ops.higher_order.scan, targets)
+        self.assertNotIn(torch.ops.higher_order.while_loop, targets)
+
+        # NATIVE and UNSPECIFIED emit higher_order.while_loop even when fixed_iterations > 0.
+        for fn_wl in (fn_nat, fn_unspec):
+            wl_targets = [
+                n.target
+                for n in worker_server._build_fx_graph_module(fn_wl).graph.nodes  # pyright: ignore[reportPrivateUsage]
+                if n.op == "call_function"
+            ]
+            self.assertIn(torch.ops.higher_order.while_loop, wl_targets)
+            self.assertNotIn(torch.ops.higher_order.scan, wl_targets)
+
+        # Pass limit=1 (< fixed_iterations=4) to prove SCAN bypasses cond and runs 4 times.
+        acc0 = torch.tensor([1.0, -2.0], dtype=torch.float32)
+        delta = torch.tensor([0.5, 1.0], dtype=torch.float32)
+        inputs = (torch.tensor(0, dtype=torch.int64), acc0, torch.tensor(1, dtype=torch.int64), delta)
+        want_step = torch.tensor(4, dtype=torch.int64)
+        want_acc = acc0 + 4.0 * delta
+
+        eager_fx = gm(*inputs)
+        compiled_fx = torch.compile(gm, backend="aot_eager", fullgraph=True)(*inputs)
+        host_outs = fn4.execute([worker_memory.ResidentTensor(t) for t in inputs])
+        for pair in (eager_fx, compiled_fx, tuple(o.tensor for o in host_outs)):
+            self.assertEqual(len(pair), 2)
+            torch.testing.assert_close(pair[0], want_step)
+            torch.testing.assert_close(pair[1], want_acc)
+
+        # Edge cases: no invariants, passthrough carried slot (input-output alias), and
+        # duplicate carried output (output-output alias) must compile cleanly under scan.
+        alias_req = worker_pb2.DefineFunctionRequest(
+            name="scan_alias",
+            num_inputs=3,
+            ops=[op(while_loop=worker_pb2.WhileLoopOp(
+                cond=worker_pb2.FunctionSubgraph(
+                    num_inputs=3,
+                    ops=[op(op="aten.lt.Scalar", args=[arg(value_slot=0), arg(int_val=0)])],
+                    output_slots=[3],
+                ),
+                body=worker_pb2.FunctionSubgraph(
+                    num_inputs=3,
+                    ops=[op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=2)])],
+                    # out[0]=step+2, out[1]=passthrough carried[1], out[2]=duplicate of out[0]
+                    output_slots=[3, 1, 3],
+                ),
+                carried_slots=[0, 1, 2],
+                invariant_slots=[],
+                fixed_iterations=3,
+                lowering=scan,
+            ))],
+            output_slots=[3, 4, 5],
+            compile=False,
+        )
+        alias_fn = worker_server.compile_function(alias_req, dev)
+        alias_gm = worker_server._build_fx_graph_module(alias_fn)  # pyright: ignore[reportPrivateUsage]
+        alias_compiled = torch.compile(alias_gm, backend="aot_eager", fullgraph=True)
+        a0, a1, a2 = (
+            torch.tensor(1, dtype=torch.int64),
+            torch.tensor([3.0, 4.0], dtype=torch.float32),
+            torch.tensor(0, dtype=torch.int64),
+        )
+        out_alias = alias_compiled(a0, a1, a2)
+        torch.testing.assert_close(out_alias[0], torch.tensor(7, dtype=torch.int64))
+        torch.testing.assert_close(out_alias[1], a1)
+        torch.testing.assert_close(out_alias[2], torch.tensor(7, dtype=torch.int64))
+
+    def test_tpu_and_openxla_while_loop_lowering_modes(self) -> None:
+        from torch._dynamo import exc as dynamo_exc
+
+        acc0 = torch.tensor([1.0, -2.0], dtype=torch.float32)
+        delta = torch.tensor([0.5, 1.0], dtype=torch.float32)
+        dev = torch.device("cpu")
+        subgraphs = worker_pb2.WHILE_LOOP_LOWERING_SUBGRAPHS
+        scan = worker_pb2.WHILE_LOOP_LOWERING_SCAN
+        native = worker_pb2.WHILE_LOOP_LOWERING_NATIVE
+
+        def _run_and_assert(fn: worker_server._CompiledFunction, limit: int, want_iters: int) -> None:  # pyright: ignore[reportPrivateUsage]
+            outs, _ = fn.execute_with_compile_info([
+                worker_memory.ResidentTensor(torch.tensor(0, dtype=torch.int64)),
+                worker_memory.ResidentTensor(acc0.clone()),
+                worker_memory.ResidentTensor(torch.tensor(limit, dtype=torch.int64)),
+                worker_memory.ResidentTensor(delta),
+            ])
+            torch.testing.assert_close(outs[0].tensor, torch.tensor(want_iters, dtype=torch.int64))
+            torch.testing.assert_close(outs[1].tensor, acc0 + float(want_iters) * delta)
+
+        for backend in ("tpu", "openxla"):
+            with self.subTest(backend=backend):
+                seen_codes: list[str] = []
+                mode = ["ok"]
+                ok = worker_stats.CompileOutcome(worker_stats.CompileStatus.COMPILED, backend)
+
+                def _fake_compile(
+                    mod: torch.nn.Module, *, backend: str = "inductor", **_kw: object
+                ) -> Callable[..., object]:
+                    gm = getattr(mod, "graph_module", None)
+                    code = gm.code if isinstance(gm, torch.fx.GraphModule) else ""
+                    seen_codes.append(code)
+                    if mode[0] == "compile_fail":
+                        raise RuntimeError("whole-graph compile failed")
+
+                    def _wrapped(*args: object) -> object:
+                        if mode[0] == "call_fail":
+                            raise dynamo_exc.BackendCompilerFailed(
+                                backend, RuntimeError("whole-graph first-call failed"), None
+                            )
+                        return mod(*args)
+
+                    return _wrapped
+
+                stub_mod = (
+                    self._make_xla_stub([]) if backend == "openxla" else types.ModuleType("torch_tpu")
+                )
+                if backend == "openxla":
+                    setattr(stub_mod, "sync", lambda wait=False: None)
+                mod_key = "torch_xla" if backend == "openxla" else "torch_tpu"
+                cache = worker_server._CompiledGraphCache()  # pyright: ignore[reportPrivateUsage]
+                with (
+                    mock.patch.dict(sys.modules, {mod_key: stub_mod}),
+                    mock.patch.object(
+                        worker_server, "_compile_backend_for_device", return_value=backend
+                    ),
+                    mock.patch.object(torch, "compile", side_effect=_fake_compile),
+                ):
+                    # 1. SUBGRAPHS compiles cond+body (or body-only with fixed_iterations > 0)
+                    # individually without emitting higher_order.while_loop or scan.
+                    fn_sub = worker_server.compile_function(
+                        self._counter_while_loop_req("sub", lowering=subgraphs),
+                        dev,
+                        compiled_cache=cache,
+                    )
+                    _run_and_assert(fn_sub, limit=2, want_iters=2)
+                    self.assertEqual(len(seen_codes), 2)
+                    self.assertTrue(all("higher_order." not in c for c in seen_codes))
+                    self.assertEqual(fn_sub.compile_outcome, ok)
+
+                    seen_codes.clear()
+                    fn_sub_fixed = worker_server.compile_function(
+                        self._counter_while_loop_req(
+                            "sub_fixed", fixed_iterations=4, lowering=subgraphs
+                        ),
+                        dev,
+                        compiled_cache=cache,
+                    )
+                    _run_and_assert(fn_sub_fixed, limit=1, want_iters=4)
+                    self.assertEqual(seen_codes, [])  # body reused from cache; cond skipped
+                    self.assertEqual(fn_sub_fixed.compile_outcome, ok)
+
+                    # 2. SCAN compiles whole-graph higher_order.scan and reports COMPILED.
+                    fn_scan = worker_server.compile_function(
+                        self._counter_while_loop_req("scan_ok", fixed_iterations=4, lowering=scan),
+                        dev,
+                        compiled_cache=cache,
+                    )
+                    _run_and_assert(fn_scan, limit=1, want_iters=4)
+                    self.assertEqual(len(seen_codes), 1)
+                    self.assertIn("higher_order.scan", seen_codes[0])
+                    self.assertNotIn("higher_order.while_loop", seen_codes[0])
+                    self.assertEqual(fn_scan.compile_outcome, ok)
+
+                    # 3. SCAN and NATIVE failures report EAGER_FALLBACK honestly (compile and first-call).
+                    created = [fn_sub, fn_sub_fixed, fn_scan]
+                    for label, req, want_iters, fail_mode in (
+                        ("scan_call_fail", self._counter_while_loop_req("sc_cf", fixed_iterations=5, lowering=scan), 5, "call_fail"),
+                        ("scan_compile_fail", self._counter_while_loop_req("sc_ef", fixed_iterations=3, lowering=scan), 3, "compile_fail"),
+                        ("native_call_fail", self._counter_while_loop_req("nat_cf", fixed_iterations=5, lowering=native), 1, "call_fail"),
+                        ("native_compile_fail", self._counter_while_loop_req("nat_ef", fixed_iterations=3, lowering=native), 1, "compile_fail"),
+                    ):
+                        seen_codes.clear()
+                        mode[0] = fail_mode
+                        if fail_mode == "compile_fail":
+                            with self.assertLogs("vxpu.worker_server", level="WARNING"):
+                                fn_f = worker_server.compile_function(req, dev, compiled_cache=cache)
+                            _run_and_assert(fn_f, limit=1, want_iters=want_iters)
+                        else:
+                            fn_f = worker_server.compile_function(req, dev, compiled_cache=cache)
+                            with self.assertLogs("vxpu.worker_server", level="WARNING"):
+                                _run_and_assert(fn_f, limit=1, want_iters=want_iters)
+                            _run_and_assert(fn_f, limit=1, want_iters=want_iters)
+                        created.append(fn_f)
+                        want_hop = "higher_order.scan" if label.startswith("scan") else "higher_order.while_loop"
+                        self.assertIn(want_hop, seen_codes[0], msg=label)
+                        self.assertEqual(
+                            fn_f.compile_outcome.status,
+                            worker_stats.CompileStatus.EAGER_FALLBACK,
+                            msg=label,
+                        )
+                        self.assertEqual(fn_f.compile_outcome.backend, backend, msg=label)
+                        self.assertTrue(fn_f.compile_outcome.error, msg=label)
+
+                    for fn in created:
+                        fn.close()
+
+        # Host-driven Inductor SUBGRAPHS with fixed_iterations > 0 skips unused cond and reports COMPILED.
+        fn_cpu = worker_server.compile_function(
+            self._counter_while_loop_req("cpu_sub_fixed", fixed_iterations=4, lowering=subgraphs), dev
+        )
+        _run_and_assert(fn_cpu, limit=1, want_iters=4)
+        self.assertEqual(
+            fn_cpu.compile_outcome,
+            worker_stats.CompileOutcome(worker_stats.CompileStatus.COMPILED, "inductor"),
+        )
+        fn_cpu.close()
 
     def _put_tensor(
         self, stub: worker_pb2_grpc.TensorWorkerStub, sid: str, tensor: torch.Tensor

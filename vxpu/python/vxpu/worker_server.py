@@ -1177,6 +1177,16 @@ class _CompiledArg:
         return self.literal
 
 
+_VALID_WHILE_LOOP_LOWERINGS: frozenset[int] = frozenset(
+    {
+        worker_pb2.WHILE_LOOP_LOWERING_UNSPECIFIED,
+        worker_pb2.WHILE_LOOP_LOWERING_SUBGRAPHS,
+        worker_pb2.WHILE_LOOP_LOWERING_SCAN,
+        worker_pb2.WHILE_LOOP_LOWERING_NATIVE,
+    }
+)
+
+
 @dataclass(frozen=True)
 class _CompiledWhileLoop:
     cond: _CompiledFunction
@@ -1184,6 +1194,21 @@ class _CompiledWhileLoop:
     carried_slots: tuple[int, ...]
     invariant_slots: tuple[int, ...]
     max_iterations: int
+    fixed_iterations: int = 0
+    lowering: int = worker_pb2.WHILE_LOOP_LOWERING_UNSPECIFIED
+
+    @property
+    def uses_fixed_host_loop(self) -> bool:
+        """Reports whether host execution runs fixed_iterations without evaluating cond."""
+        return self.fixed_iterations > 0 and self.lowering in (
+            worker_pb2.WHILE_LOOP_LOWERING_SUBGRAPHS,
+            worker_pb2.WHILE_LOOP_LOWERING_SCAN,
+        )
+
+    @property
+    def host_subgraphs(self) -> tuple[_CompiledFunction, ...]:
+        """Returns the subgraphs executed during host-driven loop execution."""
+        return (self.body,) if self.uses_fixed_host_loop else (self.cond, self.body)
 
 
 @dataclass(frozen=True)
@@ -1844,7 +1869,7 @@ class _CompiledFunction:
         for op in self.ops:
             if op.while_loop is None:
                 continue
-            for sub in (op.while_loop.cond, op.while_loop.body):
+            for sub in op.while_loop.host_subgraphs:
                 outcome = sub.compile_outcome
                 if outcome.status == worker_stats.CompileStatus.EAGER_FALLBACK:
                     return outcome
@@ -1991,6 +2016,20 @@ class _CompiledFunction:
         if entry is not None and entry.use_cudagraphs:
             self._prev_cudagraph_inputs = snapshot
 
+    def _should_compile_while_subgraphs(self, backend: str) -> bool:
+        """Reports whether while_loop ops in this function should compile per subgraph."""
+        if not self.has_while_loop:
+            return False
+        for op in self.ops:
+            wl = op.while_loop
+            if wl is None:
+                continue
+            if wl.lowering == worker_pb2.WHILE_LOOP_LOWERING_SUBGRAPHS:
+                return True
+            if backend == "inductor" and wl.lowering != worker_pb2.WHILE_LOOP_LOWERING_SCAN:
+                return True
+        return False
+
     def compile(
         self,
         compiled_cache: _CompiledGraphCache | None = None,
@@ -2015,30 +2054,23 @@ class _CompiledFunction:
         backend = _compile_backend_for_device(self.device)
         if not self.ops or not backend:
             return
-        # On CPU and CUDA, compile each while_loop's cond and body subgraphs
-        # individually so the worker drives the loop on the host and supports
-        # reduce-overhead CUDA graphs and in-place KV-cache mutations in body.
-        # On XLA/TPU, compile the entire graph via higher_order.while_loop into
-        # native stablehlo.while.
-        if self.has_while_loop and backend == "inductor":
+        # Compile active host subgraphs individually when the planner requests
+        # WHILE_LOOP_LOWERING_SUBGRAPHS on any backend, or by default on
+        # Inductor (CPU/CUDA) for UNSPECIFIED/NATIVE loops. Otherwise compile
+        # the whole graph via higher_order.scan (SCAN) or
+        # higher_order.while_loop (UNSPECIFIED/NATIVE on TPU/OpenXLA).
+        if self._should_compile_while_subgraphs(backend):
             for op in self.ops:
                 if op.while_loop is not None:
-                    op.while_loop.cond.compile(
-                        compiled_cache,
-                        inductor_cache_dir=inductor_cache_dir,
-                        xla_cache_dir=xla_cache_dir,
-                        torchtpu_cache_dir=torchtpu_cache_dir,
-                        define_aoti_dir=define_aoti_dir,
-                        define_aoti_mode=define_aoti_mode,
-                    )
-                    op.while_loop.body.compile(
-                        compiled_cache,
-                        inductor_cache_dir=inductor_cache_dir,
-                        xla_cache_dir=xla_cache_dir,
-                        torchtpu_cache_dir=torchtpu_cache_dir,
-                        define_aoti_dir=define_aoti_dir,
-                        define_aoti_mode=define_aoti_mode,
-                    )
+                    for sub in op.while_loop.host_subgraphs:
+                        sub.compile(
+                            compiled_cache,
+                            inductor_cache_dir=inductor_cache_dir,
+                            xla_cache_dir=xla_cache_dir,
+                            torchtpu_cache_dir=torchtpu_cache_dir,
+                            define_aoti_dir=define_aoti_dir,
+                            define_aoti_mode=define_aoti_mode,
+                        )
             self._compiled_while_subgraphs = True
             self._compile_outcome = self._while_loop_compile_outcome()
             return
@@ -5185,6 +5217,14 @@ def _compile_while_loop_op(
     wl = op_proto.while_loop
     if not wl.HasField("cond") or not wl.HasField("body"):
         raise ValueError(f"op[{op_idx}] (while_loop): cond and body subgraphs are required")
+    lowering = int(wl.lowering)
+    if lowering not in _VALID_WHILE_LOOP_LOWERINGS:
+        raise ValueError(f"op[{op_idx}] (while_loop): unsupported lowering value {lowering}")
+    fixed_iterations = int(wl.fixed_iterations)
+    if lowering == worker_pb2.WHILE_LOOP_LOWERING_SCAN and fixed_iterations <= 0:
+        raise ValueError(
+            f"op[{op_idx}] (while_loop): WHILE_LOOP_LOWERING_SCAN requires fixed_iterations > 0"
+        )
     carried_slots = tuple(int(s) for s in wl.carried_slots)
     invariant_slots = tuple(int(s) for s in wl.invariant_slots)
     if not carried_slots:
@@ -5264,6 +5304,8 @@ def _compile_while_loop_op(
             carried_slots=carried_slots,
             invariant_slots=invariant_slots,
             max_iterations=int(wl.max_iterations),
+            fixed_iterations=fixed_iterations,
+            lowering=lowering,
         ),
     )
 
@@ -5346,7 +5388,12 @@ def _apply_while_loop_dataflow(
         for src_slot in carried_sources[k]:
             alias_children[src_slot].append(out_slot)
         slot_origins.append(carried_origins[k])
-    return op, num_slots + num_carried, wl.cond.deterministic and wl.body.deterministic
+    loop_det = (
+        wl.body.deterministic
+        if wl.uses_fixed_host_loop
+        else (wl.cond.deterministic and wl.body.deterministic)
+    )
+    return op, num_slots + num_carried, loop_det
 
 
 def _remap_compiled_arg(arg: _CompiledArg, slot_map: Mapping[int, int]) -> _CompiledArg:
@@ -5907,10 +5954,12 @@ def _compiled_graph_cache_key(
                 hasher.update(b"W")
                 hasher.update(
                     struct.pack(
-                        "!QQQ",
+                        "!QQQQQ",
                         len(wl.carried_slots),
                         len(wl.invariant_slots),
                         wl.max_iterations,
+                        wl.fixed_iterations,
+                        wl.lowering,
                     )
                 )
                 for slot in wl.carried_slots:
@@ -6046,7 +6095,7 @@ def _build_fx_bounded_cond_module(
     # clone the scalar cond output when cond_fn can return an input or view.
     cond_root.add_module(
         "cond_true",
-        _build_fx_graph_module(cond_fn, clone_outputs=bool(cond_fn.aliased_output_indices)),
+        _build_fx_graph_module(cond_fn, clone_output_indices=cond_fn.aliased_output_indices),
     )
     false_graph = torch.fx.Graph()
     false_inputs = [false_graph.placeholder(f"in_{i}") for i in range(cond_fn.total_inputs)]
@@ -6079,6 +6128,17 @@ def _build_fx_bounded_cond_module(
     return torch.fx.GraphModule(cond_root, graph)
 
 
+def _scan_clone_output_indices(fn: _CompiledFunction) -> frozenset[int]:
+    """Returns output indices in fn that may alias an input or an earlier output."""
+    to_clone = set(fn.aliased_output_indices)
+    seen_origins: set[int] = set()
+    for idx, origins in enumerate(fn.output_origins):
+        if seen_origins & origins:
+            to_clone.add(idx)
+        seen_origins.update(origins)
+    return frozenset(to_clone)
+
+
 def _emit_fx_while_loop(
     root: torch.nn.Module,
     graph: torch.fx.Graph,
@@ -6086,7 +6146,37 @@ def _emit_fx_while_loop(
     wl: _CompiledWhileLoop,
     loop_seq: int,
 ) -> None:
-    """Emits a torch.ops.higher_order.while_loop call and appends its output nodes."""
+    """Emits a higher_order.scan or higher_order.while_loop call and appends its outputs."""
+    if wl.lowering == worker_pb2.WHILE_LOOP_LOWERING_SUBGRAPHS:
+        raise RuntimeError(
+            "WHILE_LOOP_LOWERING_SUBGRAPHS cannot be lowered into an outer FX graph"
+        )
+    carried_nodes = tuple(nodes[s] for s in wl.carried_slots)
+    invariant_nodes = tuple(nodes[s] for s in wl.invariant_slots)
+    if wl.lowering == worker_pb2.WHILE_LOOP_LOWERING_SCAN:
+        combine_name = f"scan_body_{loop_seq}"
+        root.add_module(
+            combine_name,
+            _build_fx_graph_module(
+                wl.body,
+                single_output=False,
+                clone_output_indices=_scan_clone_output_indices(wl.body),
+                scan_num_carried=len(wl.carried_slots),
+            ),
+        )
+        combine_attr = graph.get_attr(combine_name)
+        xs_node = graph.call_function(
+            torch.ops.aten.new_zeros.default,
+            args=(carried_nodes[0], [wl.fixed_iterations]),
+            kwargs={"dtype": torch.int64},
+        )
+        scan_node = graph.call_function(
+            torch.ops.higher_order.scan,
+            args=(combine_attr, carried_nodes, (xs_node,), invariant_nodes),
+        )
+        for offset in range(len(wl.carried_slots)):
+            nodes.append(graph.call_function(operator.getitem, args=(scan_node, offset)))
+        return
     cond_name = f"while_cond_{loop_seq}"
     body_name = f"while_body_{loop_seq}"
     root.add_module(
@@ -6103,8 +6193,6 @@ def _emit_fx_while_loop(
     )
     cond_attr = graph.get_attr(cond_name)
     body_attr = graph.get_attr(body_name)
-    carried_nodes = tuple(nodes[s] for s in wl.carried_slots)
-    invariant_nodes = tuple(nodes[s] for s in wl.invariant_slots)
     out_offset = 0
     if wl.max_iterations > 0:
         step_init = graph.call_function(
@@ -6127,14 +6215,26 @@ def _build_fx_graph_module(
     *,
     single_output: bool = False,
     max_iterations: int = 0,
-    clone_outputs: bool = False,
+    clone_output_indices: frozenset[int] = frozenset(),
+    scan_num_carried: int = 0,
 ) -> torch.fx.GraphModule:
-    """Builds an FX GraphModule for fn, lowering while_loop ops to higher_order.while_loop."""
+    """Builds an FX GraphModule for fn, lowering while_loop ops to higher_order ops."""
     root = torch.nn.Module()
     reshape_fn = resolve_aten_op("aten.reshape.default") if fn.safe_reshape_ops else None
     graph = torch.fx.Graph()
     step_node = graph.placeholder("loop_step") if max_iterations > 0 else None
-    nodes: list[torch.fx.Node] = [graph.placeholder(f"in_{i}") for i in range(fn.total_inputs)]
+    if scan_num_carried > 0:
+        # higher_order.scan passes (*carried, *xs_slices, *additional_inputs) to combine_fn.
+        nodes: list[torch.fx.Node] = [
+            graph.placeholder(f"in_{i}") for i in range(scan_num_carried)
+        ]
+        scan_x_node: torch.fx.Node | None = graph.placeholder("scan_x")
+        nodes.extend(
+            graph.placeholder(f"in_{i}") for i in range(scan_num_carried, fn.total_inputs)
+        )
+    else:
+        scan_x_node = None
+        nodes = [graph.placeholder(f"in_{i}") for i in range(fn.total_inputs)]
     loop_seq = 0
     for op_idx, op in enumerate(fn.ops):
         if op.while_loop is not None:
@@ -6162,20 +6262,27 @@ def _build_fx_graph_module(
             nodes.append(node)
     if single_output:
         out_node = nodes[fn.output_slots[0]]
-        if clone_outputs:
+        if 0 in clone_output_indices:
             out_node = graph.call_function(torch.ops.aten.clone.default, args=(out_node,))
         graph.output(out_node)
     else:
         out_nodes = tuple(
             graph.call_function(torch.ops.aten.clone.default, args=(nodes[slot],))
-            if clone_outputs
+            if idx in clone_output_indices
             else nodes[slot]
-            for slot in fn.output_slots
+            for idx, slot in enumerate(fn.output_slots)
         )
         if max_iterations > 0:
             assert step_node is not None
             next_step = graph.call_function(torch.ops.aten.add.Scalar, args=(step_node, 1))
             out_nodes = (next_step, *out_nodes)
+        if scan_x_node is not None:
+            dummy_y = graph.call_function(
+                torch.ops.aten.new_zeros.default,
+                args=(scan_x_node, []),
+                kwargs={"dtype": torch.bool},
+            )
+            out_nodes = (*out_nodes, dummy_y)
         graph.output(out_nodes)
     graph.lint()
     return torch.fx.GraphModule(root, graph)
@@ -7036,29 +7143,42 @@ def _run_while_loop_op(
     ]
     iterations = 0
     last_body_inputs: list[worker_memory.ResidentTensor] | None = None
-    while True:
-        if wl.max_iterations > 0 and iterations >= wl.max_iterations:
-            break
-        loop_inputs = [*carried, *invariants]
-        cond_out, cond_cold = wl.cond.execute_with_compile_info(
-            loop_inputs,
-            update_cudagraph_snapshot=False,
-            deferred_snapshots=deferred_snapshots,
-        )
-        if cond_cold and compiled_flag is not None:
-            compiled_flag[0] = True
-        if not _validate_cond_output(cond_out, op_idx):
-            break
-        last_body_inputs = loop_inputs
-        next_carried, body_cold = wl.body.execute_with_compile_info(
-            loop_inputs,
-            update_cudagraph_snapshot=False,
-            deferred_snapshots=deferred_snapshots,
-        )
-        if body_cold and compiled_flag is not None:
-            compiled_flag[0] = True
-        carried = next_carried
-        iterations += 1
+    if wl.uses_fixed_host_loop:
+        for _ in range(wl.fixed_iterations):
+            loop_inputs = [*carried, *invariants]
+            last_body_inputs = loop_inputs
+            next_carried, body_cold = wl.body.execute_with_compile_info(
+                loop_inputs,
+                update_cudagraph_snapshot=False,
+                deferred_snapshots=deferred_snapshots,
+            )
+            if body_cold and compiled_flag is not None:
+                compiled_flag[0] = True
+            carried = next_carried
+    else:
+        while True:
+            if wl.max_iterations > 0 and iterations >= wl.max_iterations:
+                break
+            loop_inputs = [*carried, *invariants]
+            cond_out, cond_cold = wl.cond.execute_with_compile_info(
+                loop_inputs,
+                update_cudagraph_snapshot=False,
+                deferred_snapshots=deferred_snapshots,
+            )
+            if cond_cold and compiled_flag is not None:
+                compiled_flag[0] = True
+            if not _validate_cond_output(cond_out, op_idx):
+                break
+            last_body_inputs = loop_inputs
+            next_carried, body_cold = wl.body.execute_with_compile_info(
+                loop_inputs,
+                update_cudagraph_snapshot=False,
+                deferred_snapshots=deferred_snapshots,
+            )
+            if body_cold and compiled_flag is not None:
+                compiled_flag[0] = True
+            carried = next_carried
+            iterations += 1
     if last_body_inputs is not None and deferred_snapshots is not None:
         snapshot = wl.body.snapshot_cudagraph_inputs(last_body_inputs)
         if snapshot is not None:
