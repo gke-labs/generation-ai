@@ -2567,7 +2567,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         ]
         with (
             tempfile.TemporaryDirectory() as aoti_dir,
-            mock.patch.dict(os.environ, {"VXPU_WORKER_DEFINE_AOTI": "1"}),
+            mock.patch.dict(os.environ, {"VXPU_WORKER_DEFINE_AOTI": "sync"}),
         ):
             aoti_server, aoti_servicer = worker_server.create_server(
                 package_dir=aoti_dir,
@@ -2887,7 +2887,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         #        keeps its wait in compile_ms while subsequent warm calls stay warm.
         with (
             tempfile.TemporaryDirectory() as aoti_dir,
-            mock.patch.dict(os.environ, {"VXPU_WORKER_DEFINE_AOTI": "1"}),
+            mock.patch.dict(os.environ, {"VXPU_WORKER_DEFINE_AOTI": "sync"}),
         ):
             aoti_server, aoti_servicer = worker_server.create_server(package_dir=aoti_dir)
             aoti_port = aoti_server.add_insecure_port("127.0.0.1:0")
@@ -5902,7 +5902,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             x2 = torch.tensor([0.5, 3.0, -1.5], dtype=torch.float32)
             x_other = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0], dtype=torch.float32)
             base_env = {k: v for k, v in os.environ.items() if k != "VXPU_WORKER_DEFINE_AOTI"}
-            aoti_env = dict(base_env, VXPU_WORKER_DEFINE_AOTI="1")
+            aoti_env = dict(base_env, VXPU_WORKER_DEFINE_AOTI="sync")
 
             # 1. Invalid VXPU_WORKER_DEFINE_AOTI fails at servicer startup, not per RPC;
             # default off keeps Inductor behavior and writes no define_aoti files.
@@ -6364,7 +6364,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         with self._LocalModelstoreStub() as stub, tempfile.TemporaryDirectory(prefix="vxpu-aoti-ms-") as td:
             x = torch.tensor([1.0, -2.0, 4.0, 0.5], dtype=torch.float32)
             expected = x * 2.5 + 1.5
-            aoti_env = dict(os.environ, VXPU_WORKER_DEFINE_AOTI="1")
+            aoti_env = dict(os.environ, VXPU_WORKER_DEFINE_AOTI="sync")
 
             # Path traversal and empty repository names are rejected upfront.
             for bad_repo, bad_path in (("", "k.pt2"), ("vxpu-packages/define-aoti", "../escape.pt2")):
@@ -6824,6 +6824,379 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                     finally:
                         c_pkg1.close()
                         c_pkg2.close()
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _open_define_aoti_worker(
+        package_dir: str,
+        *,
+        modelstore_url: str = "",
+        device_str: str = "cpu",
+    ) -> Generator[
+        tuple[worker_pb2_grpc.TensorWorkerStub, worker_server.TensorWorkerServicer, str],
+        None,
+        None,
+    ]:
+        srv, servicer = worker_server.create_server(
+            device=device_str,
+            keep_alive_s=0,
+            package_dir=package_dir,
+            modelstore_url=modelstore_url,
+        )
+        port = srv.add_insecure_port("127.0.0.1:0")
+        srv.start()
+        channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+        try:
+            stub = worker_pb2_grpc.TensorWorkerStub(channel)
+            sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device=device_str)).session_id
+            yield stub, servicer, sid
+        finally:
+            channel.close()
+            srv.stop(grace=1)
+            servicer.close()
+
+    @staticmethod
+    def _call_define_fn(
+        stub: worker_pb2_grpc.TensorWorkerStub,
+        sid: str,
+        fn_handle: int,
+        inputs: Sequence[torch.Tensor],
+    ) -> list[torch.Tensor]:
+        in_handles = [
+            stub.PutTensor(
+                worker_pb2.PutTensorRequest(
+                    session_id=sid,
+                    shape=list(t.shape),
+                    dtype=worker_server.dtype_to_name(t.dtype),
+                    data=worker_server.tensor_to_bytes(t),
+                )
+            ).tensor.handle
+            for t in inputs
+        ]
+        call_resp = stub.CallFunction(
+            worker_pb2.CallFunctionRequest(
+                session_id=sid, handle=fn_handle, input_handles=in_handles
+            )
+        )
+        outs: list[torch.Tensor] = []
+        for out_meta in call_resp.outputs:
+            got = stub.GetTensor(worker_pb2.GetTensorRequest(session_id=sid, handle=out_meta.handle))
+            outs.append(
+                worker_server.bytes_to_tensor(
+                    got.data, list(got.tensor.shape), got.tensor.dtype, torch.device("cpu")
+                )
+            )
+        return outs
+
+    def test_define_function_aoti_auto_lifecycle_and_overrides(self) -> None:
+        import torch._inductor.config as inductor_config
+        from vxpu import lower as vxpu_lower
+
+        # Include a vxpu.* custom op so background subprocess compilation exercises resolve_op.
+        norm_ops = [
+            worker_pb2.FunctionOp(
+                op="vxpu.fused_add_rmsnorm.default",
+                args=[
+                    worker_pb2.OpArg(value_slot=0),
+                    worker_pb2.OpArg(value_slot=1),
+                    worker_pb2.OpArg(value_slot=2),
+                ],
+                kwargs=[worker_pb2.NamedOpArg(name="eps", value=worker_pb2.OpArg(float_val=1e-5))],
+                unpack_outputs=2,
+            ),
+        ]
+        scale_ops = [
+            worker_pb2.FunctionOp(
+                op="aten.mul.Scalar",
+                args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=3.5)],
+            ),
+            worker_pb2.FunctionOp(
+                op="aten.add.Scalar",
+                args=[worker_pb2.OpArg(value_slot=1), worker_pb2.OpArg(float_val=2.0)],
+            ),
+        ]
+        resize_ops = [
+            worker_pb2.FunctionOp(
+                op="aten.resize_.default",
+                args=[
+                    worker_pb2.OpArg(value_slot=0),
+                    worker_pb2.OpArg(sequence_val=worker_pb2.OpArgList(items=[worker_pb2.OpArg(int_val=6)])),
+                ],
+            ),
+        ]
+
+        def wait_settled(
+            builder: worker_server._DefineAOTIBuilder,  # pyright: ignore[reportPrivateUsage]
+            key: str,
+            timeout: float = 60.0,
+        ) -> str | None:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                st = builder.state(key)
+                if st != "pending":
+                    return st
+                time.sleep(0.05)
+            return builder.state(key)
+
+        with self._LocalModelstoreStub() as store, tempfile.TemporaryDirectory(
+            prefix="vxpu-aoti-auto-"
+        ) as td:
+            store.upload_gate.set()
+            base_env = {k: v for k, v in os.environ.items() if k != "VXPU_WORKER_DEFINE_AOTI"}
+            pkg_cfg = os.path.join(td, "cfg")
+            expected_dir = os.path.join(os.path.abspath(pkg_cfg), "define_aoti")
+
+            # 1. Config overrides and default CUDA-only auto cache hit without Inductor.
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                self.assertEqual(worker_server._resolve_define_aoti_config(pkg_cfg), (expected_dir, "auto", True))  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(worker_server._resolve_define_aoti_config(""), ("", "off", False))  # pyright: ignore[reportPrivateUsage]
+            for val, expected_cfg in (
+                ("0", ("", "off", False)),
+                ("false", ("", "off", False)),
+                ("off", ("", "off", False)),
+                ("auto", (expected_dir, "auto", False)),
+                ("1", (expected_dir, "auto", False)),
+                ("sync", (expected_dir, "sync", False)),
+            ):
+                with mock.patch.dict(os.environ, dict(base_env, VXPU_WORKER_DEFINE_AOTI=val), clear=True):
+                    self.assertEqual(worker_server._resolve_define_aoti_config(pkg_cfg), expected_cfg)  # pyright: ignore[reportPrivateUsage]
+
+            cuda_pkg_dir = os.path.join(td, "cuda_hit")
+            cuda_aoti_dir = os.path.join(cuda_pkg_dir, "define_aoti")
+            os.makedirs(cuda_aoti_dir, exist_ok=True)
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                cuda_servicer = worker_server.TensorWorkerServicer(
+                    default_device="cpu", keep_alive_s=0, package_dir=cuda_pkg_dir
+                )
+            try:
+                cuda_fn = worker_server.compile_function(
+                    worker_pb2.DefineFunctionRequest(
+                        name="cuda_hit", num_inputs=1, ops=scale_ops, output_slots=[2], compile=True
+                    ),
+                    torch.device("cuda:0"),
+                    compiled_cache=cuda_servicer._compiled_graph_cache,  # pyright: ignore[reportPrivateUsage]
+                    define_aoti_dir=cuda_servicer._define_aoti_dir,  # pyright: ignore[reportPrivateUsage]
+                    define_aoti_mode=cuda_servicer._define_aoti_mode,  # pyright: ignore[reportPrivateUsage]
+                )
+                cuda_entry = cuda_fn._compiled_entry  # pyright: ignore[reportPrivateUsage]
+                assert cuda_entry is not None
+                x_cuda = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
+
+                class _FakePkg:
+                    output_input_aliases: tuple[frozenset[int], ...] = ()
+
+                    def execute(self, ins: Sequence[worker_memory.ResidentTensor]) -> list[worker_memory.ResidentTensor]:
+                        return [worker_memory.ResidentTensor(ins[0].tensor * 3.5 + 2.0)]
+
+                    def close(self) -> None:
+                        return
+
+                with (
+                    mock.patch.object(aoti, "target_device", return_value="cuda-sm90"),
+                    mock.patch.object(worker_server, "load_compiled_function", return_value=_FakePkg()) as load_mock,
+                    mock.patch.object(worker_server, "_compile_op_graph", side_effect=AssertionError("Inductor should not run")),
+                ):
+                    cuda_key = worker_server._define_aoti_package_key(  # pyright: ignore[reportPrivateUsage]
+                        cuda_entry.key[1], torch.device("cuda:0"), [x_cuda], vxpu_lower.kernel_digest()
+                    )
+                    with open(os.path.join(cuda_aoti_dir, f"{cuda_key}.pt2"), "wb") as f:
+                        f.write(b"placeholder")
+                    out_hit = cuda_fn.execute([worker_memory.ResidentTensor(x_cuda)])
+                    torch.testing.assert_close(out_hit[0].tensor, x_cuda * 3.5 + 2.0)
+                    self.assertEqual((load_mock.call_count, cuda_fn.compile_outcome.backend), (1, "aoti"))
+                cuda_fn.close()
+            finally:
+                cuda_servicer.close()
+
+            # 2. Auto miss serves immediately via Inductor, builds a vxpu.* graph in an isolated
+            # subprocess, pushes to modelstore, hot-swaps to AOTI, and suppresses failed keys.
+            w = torch.tensor([1.0, 0.5, 1.5, 2.0], dtype=torch.float32)
+            triples = [
+                (torch.tensor([[1.0, -2.0, 0.5, 1.5], [0.25, 1.0, -0.5, 2.0]]),
+                 torch.tensor([[0.5, 0.25, -1.0, 0.5], [1.0, -0.5, 0.25, -1.0]]), w),
+                (torch.tensor([[0.5, 1.5, -1.0, 0.25], [-0.5, 2.0, 1.0, -0.25]]),
+                 torch.tensor([[-0.25, 0.5, 0.75, 1.0], [0.5, 0.5, -0.25, 0.25]]), w),
+                (torch.tensor([[2.0, -0.5, 1.0, -1.5], [1.5, 0.25, -1.0, 0.5]]),
+                 torch.tensor([[0.25, 1.0, -0.5, 0.75], [-0.5, 0.25, 1.0, -0.5]]), w),
+            ]
+            real_subproc = worker_server._run_define_aoti_build_subprocess  # pyright: ignore[reportPrivateUsage]
+            build_started = threading.Event()
+            allow_build = threading.Event()
+            built_keys: list[str] = []
+
+            def gated_subproc(
+                job: worker_server._DefineAOTIBuildJob,  # pyright: ignore[reportPrivateUsage]
+                stop_ev: threading.Event,
+            ) -> str | None:
+                built_keys.append(job.package_key)
+                build_started.set()
+                allow_build.wait(timeout=30.0)
+                return real_subproc(job, stop_ev)
+
+            prev_det = inductor_config.deterministic
+            inductor_config.deterministic = False
+            try:
+                with (
+                    mock.patch.dict(os.environ, dict(base_env, VXPU_WORKER_DEFINE_AOTI="auto"), clear=True),
+                    mock.patch.object(worker_server, "_run_define_aoti_build_subprocess", side_effect=gated_subproc),
+                    self._open_define_aoti_worker(os.path.join(td, "w1"), modelstore_url=store.url) as (stub1, servicer1, sid1),
+                ):
+                    fn1 = stub1.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=sid1, name="auto_norm", num_inputs=3,
+                            ops=norm_ops, output_slots=[3, 4], compile=True,
+                        )
+                    ).handle
+                    compiled_fn1 = servicer1._sessions[sid1].functions[fn1]  # pyright: ignore[reportPrivateUsage]
+                    builder1 = servicer1._define_aoti_builder  # pyright: ignore[reportPrivateUsage]
+                    assert builder1 is not None
+
+                    # Call 1 (miss): serves via Inductor before background build runs.
+                    out1 = self._call_define_fn(stub1, sid1, fn1, triples[0])
+                    ref1 = torch.ops.vxpu.fused_add_rmsnorm.default(*triples[0], eps=1e-5)
+                    for got_t, ref_t in zip(out1, ref1, strict=True):
+                        torch.testing.assert_close(got_t, ref_t)
+                    self.assertEqual(compiled_fn1.compile_outcome.backend, "inductor")
+                    self.assertTrue(build_started.wait(timeout=5.0))
+                    self.assertEqual(len(built_keys), 1)
+                    gets_after_miss = store.get_count
+
+                    # Call 2 (in flight): stays on Inductor without duplicate builds or modelstore polls.
+                    out2 = self._call_define_fn(stub1, sid1, fn1, triples[1])
+                    ref2 = torch.ops.vxpu.fused_add_rmsnorm.default(*triples[1], eps=1e-5)
+                    for got_t, ref_t in zip(out2, ref2, strict=True):
+                        torch.testing.assert_close(got_t, ref_t)
+                    self.assertEqual((len(built_keys), store.get_count), (1, gets_after_miss))
+
+                    # Release build, confirm modelstore push + parent inductor_config untouched + hot-swap.
+                    allow_build.set()
+                    self.assertEqual(wait_settled(builder1, built_keys[0]), "built")
+                    expected_tag = ("vxpu-packages/define-aoti", built_keys[0])
+                    push_deadline = time.monotonic() + 10.0
+                    while time.monotonic() < push_deadline:
+                        with store.lock:
+                            if expected_tag in store.pushed_tags:
+                                break
+                        time.sleep(0.02)
+                    with store.lock:
+                        self.assertIn(expected_tag, store.pushed_tags)
+                    self.assertFalse(inductor_config.deterministic)
+
+                    out3 = self._call_define_fn(stub1, sid1, fn1, triples[2])
+                    ref3 = torch.ops.vxpu.fused_add_rmsnorm.default(*triples[2], eps=1e-5)
+                    for got_t, ref_t in zip(out3, ref3, strict=True):
+                        torch.testing.assert_close(got_t, ref_t)
+                    self.assertEqual(compiled_fn1.compile_outcome.backend, "aoti")
+
+                    # Failed background build logs once and suppresses retries for process lifetime.
+                    fail_fn = stub1.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=sid1, name="auto_fail_resize", num_inputs=1,
+                            ops=resize_ops, output_slots=[1], compile=True,
+                        )
+                    ).handle
+                    r1 = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+                    r2 = torch.arange(6, 12, dtype=torch.float32).reshape(2, 3)
+                    with self.assertLogs("vxpu.worker_server", level="WARNING") as fail_logs:
+                        torch.testing.assert_close(self._call_define_fn(stub1, sid1, fail_fn, [r1])[0], r1.reshape(6))
+                        deadline = time.monotonic() + 5.0
+                        while len(built_keys) < 2 and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        self.assertEqual(len(built_keys), 2)
+                        self.assertEqual(wait_settled(builder1, built_keys[1]), "failed")
+                    self.assertEqual(
+                        len([m for m in fail_logs.output if "background AOTInductor build failed" in m]), 1
+                    )
+                    with self.assertNoLogs("vxpu.worker_server", level="WARNING"):
+                        torch.testing.assert_close(self._call_define_fn(stub1, sid1, fail_fn, [r2])[0], r2.reshape(6))
+                    self.assertEqual(len(built_keys), 2)
+            finally:
+                inductor_config.deterministic = prev_det
+
+            # 3. Auto/"1" cache hits (modelstore remote hit, then local disk hit): zero Inductor compile.
+            pkg_dir_hit = os.path.join(td, "w_hit")
+            for env_val, ms_url in (("1", store.url), ("auto", "")):
+                with (
+                    mock.patch.dict(os.environ, dict(base_env, VXPU_WORKER_DEFINE_AOTI=env_val), clear=True),
+                    mock.patch.object(worker_server, "_compile_op_graph", side_effect=AssertionError("Inductor should not run")),
+                    self._open_define_aoti_worker(pkg_dir_hit, modelstore_url=ms_url) as (stub_h, servicer_h, sid_h),
+                ):
+                    fn_h = stub_h.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=sid_h, name="auto_norm", num_inputs=3,
+                            ops=norm_ops, output_slots=[3, 4], compile=True,
+                        )
+                    ).handle
+                    out_h = self._call_define_fn(stub_h, sid_h, fn_h, triples[1])
+                    ref_h = torch.ops.vxpu.fused_add_rmsnorm.default(*triples[1], eps=1e-5)
+                    for got_t, ref_t in zip(out_h, ref_h, strict=True):
+                        torch.testing.assert_close(got_t, ref_t)
+                    self.assertEqual(servicer_h._sessions[sid_h].functions[fn_h].compile_outcome.backend, "aoti")  # pyright: ignore[reportPrivateUsage]
+
+            # 4. "0" opt-out disables AOTI completely; "sync" builds inline on first call.
+            x1 = torch.tensor([1.0, -2.0, 4.0], dtype=torch.float32)
+            with (
+                mock.patch.dict(os.environ, dict(base_env, VXPU_WORKER_DEFINE_AOTI="0"), clear=True),
+                mock.patch.object(worker_server, "load_compiled_function", side_effect=AssertionError("AOTI should be disabled")),
+            ):
+                torch.testing.assert_close(
+                    self._run_define_aoti_calls(pkg_dir_hit, scale_ops, [2], [x1], name="opt_out")[0],
+                    x1 * 3.5 + 2.0,
+                )
+            with (
+                mock.patch.dict(os.environ, dict(base_env, VXPU_WORKER_DEFINE_AOTI="sync"), clear=True),
+                self._open_define_aoti_worker(os.path.join(td, "w_sync")) as (stub_s, servicer_s, sid_s),
+            ):
+                fn_s = stub_s.DefineFunction(
+                    worker_pb2.DefineFunctionRequest(
+                        session_id=sid_s, name="sync_scale", num_inputs=1,
+                        ops=scale_ops, output_slots=[2], compile=True,
+                    )
+                ).handle
+                torch.testing.assert_close(self._call_define_fn(stub_s, sid_s, fn_s, [x1])[0], x1 * 3.5 + 2.0)
+                self.assertEqual(servicer_s._sessions[sid_s].functions[fn_s].compile_outcome.backend, "aoti")  # pyright: ignore[reportPrivateUsage]
+
+            # 5. Bounded concurrency (max 1 active build) and clean cancellation on close().
+            active_lock = threading.Lock()
+            active = [0, 0]  # [current, max]
+            cancel_started, cancel_seen = threading.Event(), threading.Event()
+
+            def blocking_subproc(
+                _job: worker_server._DefineAOTIBuildJob,  # pyright: ignore[reportPrivateUsage]
+                stop_ev: threading.Event,
+            ) -> str | None:
+                with active_lock:
+                    active[0] += 1
+                    active[1] = max(active[1], active[0])
+                cancel_started.set()
+                if stop_ev.wait(timeout=30.0):
+                    cancel_seen.set()
+                with active_lock:
+                    active[0] -= 1
+                return "cancelled"
+
+            with (
+                mock.patch.dict(os.environ, dict(base_env, VXPU_WORKER_DEFINE_AOTI="auto"), clear=True),
+                mock.patch.object(worker_server, "_run_define_aoti_build_subprocess", side_effect=blocking_subproc),
+            ):
+                t_close_start = 0.0
+                with self._open_define_aoti_worker(os.path.join(td, "w_cancel")) as (stub_c, servicer_c, sid_c):
+                    fn_c = stub_c.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=sid_c, name="cancel_scale", num_inputs=1,
+                            ops=scale_ops, output_slots=[2], compile=True,
+                        )
+                    ).handle
+                    self._call_define_fn(stub_c, sid_c, fn_c, [torch.tensor([1.0, 2.0, 3.0])])
+                    self._call_define_fn(stub_c, sid_c, fn_c, [torch.tensor([1.0, 2.0, 3.0, 4.0])])
+                    self.assertTrue(cancel_started.wait(timeout=5.0))
+                    self.assertEqual(active[1], 1)
+                    builder_c = servicer_c._define_aoti_builder  # pyright: ignore[reportPrivateUsage]
+                    t_close_start = time.monotonic()
+                self.assertLess(time.monotonic() - t_close_start, 5.0)
+                self.assertTrue(cancel_seen.is_set())
+                assert builder_c is not None and builder_c._worker is not None  # pyright: ignore[reportPrivateUsage]
+                self.assertFalse(builder_c._worker.is_alive())  # pyright: ignore[reportPrivateUsage]
 
     def test_define_function_many_distinct_compiled_graphs_and_dynamo_cleanup(self) -> None:
         from torch._dynamo import config as dynamo_config, eval_frame as dynamo_eval_frame
@@ -11616,7 +11989,7 @@ if _has_torch:
                 aoti_dir = os.path.join(pkg_dir, "define_aoti")
                 x1 = torch.tensor([1.0, -2.0, 4.0], dtype=torch.float32)
                 x2 = torch.tensor([0.5, 3.0, -1.5], dtype=torch.float32)
-                aoti_env = dict(os.environ, VXPU_WORKER_DEFINE_AOTI="1")
+                aoti_env = dict(os.environ, VXPU_WORKER_DEFINE_AOTI="sync")
 
                 with (
                     mock.patch.dict(os.environ, aoti_env, clear=True),
@@ -11672,9 +12045,9 @@ if _has_torch:
             with tempfile.TemporaryDirectory(prefix="vxpu-reduce-overhead-cuda-") as td:
                 env = dict(os.environ)
                 if use_aoti:
-                    env["VXPU_WORKER_DEFINE_AOTI"] = "1"
+                    env["VXPU_WORKER_DEFINE_AOTI"] = "sync"
                 else:
-                    env.pop("VXPU_WORKER_DEFINE_AOTI", None)
+                    env["VXPU_WORKER_DEFINE_AOTI"] = "0"
                 with mock.patch.dict(os.environ, env, clear=True):
                     server, servicer = worker_server.create_server(
                         max_workers=2, device="cuda", keep_alive_s=0, package_dir=td
