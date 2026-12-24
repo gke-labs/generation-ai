@@ -15,6 +15,7 @@
 package router
 
 import (
+	"maps"
 	"math"
 	"slices"
 
@@ -27,6 +28,10 @@ const (
 	maxFusionArgDepth = 32
 	maxRewritePasses  = 8
 	maxSubgraphDepth  = 16
+	// maxBoundAliasSlots bounds total op outputs and watched-slot map entries
+	// scanned across a request and nested WhileLoopOp subgraphs so malformed
+	// UnpackOutputs cannot exhaust router memory.
+	maxBoundAliasSlots = 1 << 18
 )
 
 type ssaPeelMode uint8
@@ -288,6 +293,8 @@ type ssaGraph struct {
 	req *pb.DefineFunctionRequest
 	// numInputs is the total count of dynamic and bound input slots occupying 0..numInputs-1.
 	numInputs uint32
+	// boundInputs maps read-only bound input slots (< numInputs) to their non-zero session tensor handles.
+	boundInputs map[uint32]uint64
 	// nodes holds one ssaNode per op in topological execution order.
 	nodes []ssaNode
 	// slots stores per-slot metadata, producer node index, and consumer indices.
@@ -364,6 +371,21 @@ type slotPassState struct {
 	earliestRead int
 }
 
+func rootBoundInputs(req *pb.DefineFunctionRequest) map[uint32]uint64 {
+	handles, dyn := req.GetBoundInputHandles(), req.GetNumInputs()
+	if len(handles) == 0 || int64(dyn)+int64(len(handles)) > math.MaxUint32 {
+		return nil
+	}
+	out := make(map[uint32]uint64, len(handles))
+	for i, h := range handles {
+		if h == 0 {
+			return nil
+		}
+		out[dyn+uint32(i)] = h
+	}
+	return out
+}
+
 // newSSAGraph validates provenance, slot bounds, and SSA dominance, then builds
 // an immutable ssaGraph with def-use links and mutation barrier epochs.
 // WhileLoopOp nodes act as opaque mutation barriers in the enclosing graph.
@@ -388,7 +410,7 @@ func newSSAGraph(req *pb.DefineFunctionRequest) (*ssaGraph, bool) {
 	if total != int64(len(slotMeta)) {
 		return nil, false
 	}
-	g := &ssaGraph{req: req, numInputs: uint32(totalInputs), nodes: make([]ssaNode, len(ops)), slots: make([]ssaSlotInfo, len(slotMeta))}
+	g := &ssaGraph{req: req, numInputs: uint32(totalInputs), boundInputs: rootBoundInputs(req), nodes: make([]ssaNode, len(ops)), slots: make([]ssaSlotInfo, len(slotMeta))}
 	for i, m := range slotMeta {
 		g.slots[i] = ssaSlotInfo{meta: m, producer: -1}
 	}
@@ -955,7 +977,7 @@ func rewriteDefineFunctionWithRuleSummary(req *pb.DefineFunctionRequest, rules [
 		return req, nil
 	}
 	counts := make([]uint32, len(rules))
-	rewritten, changed := rewriteDefineFunctionAtDepth(req, rules, 0, counts)
+	rewritten, changed := rewriteDefineFunctionAtDepth(req, rootBoundInputs(req), rules, 0, counts)
 	if !changed {
 		return req, nil
 	}
@@ -981,6 +1003,7 @@ func rewriteDefineFunctionWithRuleSummary(req *pb.DefineFunctionRequest, rules [
 
 func rewriteDefineFunctionAtDepth(
 	req *pb.DefineFunctionRequest,
+	boundInputs map[uint32]uint64,
 	rules []ssaRewriteRule,
 	depth int,
 	counts []uint32,
@@ -999,6 +1022,7 @@ func rewriteDefineFunctionAtDepth(
 				}
 				break
 			}
+			g.boundInputs = boundInputs
 			applied := collectPassRewrites(g, rules)
 			if len(applied) == 0 {
 				break
@@ -1017,7 +1041,7 @@ func rewriteDefineFunctionAtDepth(
 	}
 	if depth < maxSubgraphDepth && hasWhileLoop(cur.GetOps()) {
 		var subChanged bool
-		cur, subChanged = rewriteWhileLoopSubgraphs(cur, changed, rules, depth+1, localCounts)
+		cur, subChanged = rewriteWhileLoopSubgraphs(cur, boundInputs, changed, rules, depth+1, localCounts)
 		changed = changed || subChanged
 	}
 	if !changed {
@@ -1031,6 +1055,7 @@ func rewriteDefineFunctionAtDepth(
 
 func rewriteWhileLoopSubgraphs(
 	req *pb.DefineFunctionRequest,
+	parentBound map[uint32]uint64,
 	owned bool,
 	rules []ssaRewriteRule,
 	childDepth int,
@@ -1044,6 +1069,7 @@ func rewriteWhileLoopSubgraphs(
 		}
 		return out
 	}
+	outerBound := analyzeOuterBoundHandles(req, parentBound, childDepth-1)
 	prov := req.GetProvenance()
 	for i, op := range req.GetOps() {
 		wl := op.GetWhileLoop()
@@ -1051,14 +1077,15 @@ func rewriteWhileLoopSubgraphs(
 			continue
 		}
 		expectedInputs := int64(len(wl.GetCarriedSlots())) + int64(len(wl.GetInvariantSlots()))
+		childBound := outerBound.whileLoopBoundInputs(wl)
 		if cond := wl.GetCond(); int64(cond.GetNumInputs()) == expectedInputs && len(cond.GetOutputSlots()) == 1 {
-			if rewritten, ok := rewriteSubgraph(cond, prov, rules, childDepth, counts); ok {
+			if rewritten, ok := rewriteSubgraph(cond, childBound, prov, rules, childDepth, counts); ok {
 				ensureOwned().Ops[i].WhileLoop.Cond = rewritten
 				changed = true
 			}
 		}
 		if body := wl.GetBody(); int64(body.GetNumInputs()) == expectedInputs && len(body.GetOutputSlots()) == len(wl.GetCarriedSlots()) {
-			if rewritten, ok := rewriteSubgraph(body, prov, rules, childDepth, counts); ok {
+			if rewritten, ok := rewriteSubgraph(body, childBound, prov, rules, childDepth, counts); ok {
 				ensureOwned().Ops[i].WhileLoop.Body = rewritten
 				changed = true
 			}
@@ -1069,6 +1096,7 @@ func rewriteWhileLoopSubgraphs(
 
 func rewriteSubgraph(
 	sub *pb.FunctionSubgraph,
+	boundInputs map[uint32]uint64,
 	prov *pb.FunctionProvenance,
 	rules []ssaRewriteRule,
 	depth int,
@@ -1081,7 +1109,7 @@ func rewriteSubgraph(
 		SlotMeta:    sub.GetSlotMeta(),
 		Provenance:  prov,
 	}
-	rewritten, changed := rewriteDefineFunctionAtDepth(subReq, rules, depth, counts)
+	rewritten, changed := rewriteDefineFunctionAtDepth(subReq, boundInputs, rules, depth, counts)
 	if !changed {
 		return sub, false
 	}
@@ -1091,6 +1119,164 @@ func rewriteSubgraph(
 		OutputSlots: rewritten.GetOutputSlots(),
 		SlotMeta:    rewritten.GetSlotMeta(),
 	}, true
+}
+
+type outerBoundProvenance struct {
+	// bound maps bound inputs and single-handle foldable transforms to their bound handle.
+	bound map[uint32]uint64
+	// alias maps slots that may alias a bound input or foldable transform to that handle.
+	alias map[uint32]uint64
+	// tainted records bound handles that may be mutated or returned through a WhileLoopOp body output.
+	tainted map[uint64]bool
+}
+
+func analyzeOuterBoundHandles(req *pb.DefineFunctionRequest, parentBound map[uint32]uint64, depth int) *outerBoundProvenance {
+	totalInputs := int64(req.GetNumInputs()) + int64(len(req.GetBoundInputHandles()))
+	if len(parentBound) == 0 || totalInputs > math.MaxUint32 {
+		return nil
+	}
+	p := &outerBoundProvenance{bound: maps.Clone(parentBound), alias: maps.Clone(parentBound), tainted: map[uint64]bool{}}
+	slotBudget := int64(maxBoundAliasSlots)
+	if _, ok := scanBoundAliases(req.GetOps(), uint32(totalInputs), req.GetSlotMeta(), p.alias, p.bound, depth, &slotBudget, p.tainted); !ok {
+		return nil
+	}
+	return p
+}
+
+func (p *outerBoundProvenance) whileLoopBoundInputs(wl *pb.WhileLoopOp) map[uint32]uint64 {
+	if p == nil {
+		return nil
+	}
+	carried := make(map[uint64]bool)
+	for _, s := range wl.GetCarriedSlots() {
+		if h := p.alias[s]; h != 0 {
+			carried[h] = true
+		}
+	}
+	nCarried := len(wl.GetCarriedSlots())
+	var child map[uint32]uint64
+	for j, s := range wl.GetInvariantSlots() {
+		if h := p.bound[s]; h != 0 && !p.tainted[h] && !carried[h] {
+			if child == nil {
+				child = make(map[uint32]uint64)
+			}
+			child[uint32(nCarried+j)] = h
+		}
+	}
+	return child
+}
+
+func scanBoundAliases(ops []*pb.FunctionOp, startSlot uint32, slotMeta []*pb.SlotMeta, alias, bound map[uint32]uint64, depth int, slotBudget *int64, tainted map[uint64]bool) (uint32, bool) {
+	if depth > maxSubgraphDepth {
+		return 0, false
+	}
+	limit := int64(math.MaxUint32)
+	if len(slotMeta) > 0 && int64(len(slotMeta)) < limit {
+		limit = int64(len(slotMeta))
+	}
+	if int64(startSlot) > limit {
+		return 0, false
+	}
+	curSlot := startSlot
+	for _, op := range ops {
+		outCount, ok := opOutputCount(op)
+		if !ok || outCount > limit-int64(curSlot) || outCount > *slotBudget {
+			return 0, false
+		}
+		*slotBudget -= outCount
+		if wl := op.GetWhileLoop(); wl != nil {
+			if !scanWhileLoopAliases(wl, curSlot, alias, depth, slotBudget, tainted) {
+				return 0, false
+			}
+		} else if inSlots, ok := collectOpValueSlots(op, curSlot); !ok {
+			return 0, false
+		} else if !isPureOp(op) {
+			for _, s := range inSlots {
+				if h := alias[s]; h != 0 {
+					tainted[h] = true
+				}
+			}
+		} else {
+			if isMayAliasOp(op) {
+				if src, ok := selfSlotArg(op); !ok {
+					for _, s := range inSlots {
+						if h := alias[s]; h != 0 {
+							tainted[h] = true
+						}
+					}
+				} else if h := alias[src]; h != 0 {
+					for off := range outCount {
+						alias[curSlot+uint32(off)] = h
+					}
+				}
+			}
+			if bound != nil && isFoldableWeightOp(op) && len(inSlots) > 0 {
+				if h := bound[inSlots[0]]; h != 0 && !slices.ContainsFunc(inSlots[1:], func(s uint32) bool { return bound[s] != h }) {
+					for off := range outCount {
+						slot := curSlot + uint32(off)
+						bound[slot], alias[slot] = h, h
+					}
+				}
+			}
+		}
+		curSlot += uint32(outCount)
+	}
+	if len(slotMeta) > 0 && int64(curSlot) != int64(len(slotMeta)) {
+		return 0, false
+	}
+	return curSlot, true
+}
+
+func scanWhileLoopAliases(wl *pb.WhileLoopOp, curSlot uint32, alias map[uint32]uint64, depth int, slotBudget *int64, tainted map[uint64]bool) bool {
+	nCarried, watched := len(wl.GetCarriedSlots()), map[uint32]uint64{}
+	for k, s := range wl.GetCarriedSlots() {
+		if s >= curSlot {
+			return false
+		}
+		if h := alias[s]; h != 0 {
+			// Zero iterations return the carried input unchanged.
+			watched[uint32(k)], alias[curSlot+uint32(k)] = h, h
+		}
+	}
+	for j, s := range wl.GetInvariantSlots() {
+		if s >= curSlot {
+			return false
+		}
+		if h := alias[s]; h != 0 {
+			watched[uint32(nCarried+j)] = h
+		}
+	}
+	if len(watched) == 0 {
+		return true
+	}
+	taintAll := func() {
+		for _, h := range watched {
+			tainted[h] = true
+		}
+	}
+	expected, cond, body := int64(nCarried)+int64(len(wl.GetInvariantSlots())), wl.GetCond(), wl.GetBody()
+	if int64(cond.GetNumInputs()) != expected || len(cond.GetOutputSlots()) != 1 ||
+		int64(body.GetNumInputs()) != expected || len(body.GetOutputSlots()) != nCarried ||
+		int64(len(watched))*2 > *slotBudget {
+		taintAll()
+		return true
+	}
+	*slotBudget -= int64(len(watched)) * 2
+	if n, ok := scanBoundAliases(cond.GetOps(), cond.GetNumInputs(), cond.GetSlotMeta(), maps.Clone(watched), nil, depth+1, slotBudget, tainted); !ok || cond.GetOutputSlots()[0] >= n {
+		taintAll()
+	}
+	bodyAlias := maps.Clone(watched)
+	bodySlots, ok := scanBoundAliases(body.GetOps(), body.GetNumInputs(), body.GetSlotMeta(), bodyAlias, nil, depth+1, slotBudget, tainted)
+	if !ok || slices.ContainsFunc(body.GetOutputSlots(), func(s uint32) bool { return s >= bodySlots }) {
+		taintAll()
+		return true
+	}
+	for _, out := range body.GetOutputSlots() {
+		if h := bodyAlias[out]; h != 0 {
+			tainted[h] = true
+		}
+	}
+	return true
 }
 
 func collectPassRewrites(g *ssaGraph, rules []ssaRewriteRule) []*ssaRewrite {

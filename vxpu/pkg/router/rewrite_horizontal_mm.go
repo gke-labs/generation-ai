@@ -58,7 +58,7 @@ type horizontalMMMember struct {
 // performs unbounded N-way sibling grouping, arbitrary-depth bound-weight
 // reachability, and joint multi-member anchor scheduling.
 func matchHorizontalMM(g *ssaGraph, seed *ssaNode) *ssaRewrite {
-	if len(g.req.GetBoundInputHandles()) == 0 || hasWhileLoop(g.req.GetOps()) {
+	if len(g.boundInputs) == 0 || hasWhileLoop(g.req.GetOps()) {
 		return nil
 	}
 	first, mDim, kDim, dtype, ok := parseHorizontalMM(g, seed)
@@ -303,8 +303,7 @@ func matchTranspose2D(g *ssaGraph, wSlot uint32, n, k int64, dtype string) (uint
 }
 
 func derivesFromBoundWeights(g *ssaGraph, wSlot uint32) bool {
-	dyn := g.req.GetNumInputs()
-	if dyn >= g.numInputs {
+	if len(g.boundInputs) == 0 {
 		return false
 	}
 	seen, queue, hasBoundLeaf := map[uint32]bool{wSlot: true}, []uint32{wSlot}, false
@@ -313,7 +312,7 @@ func derivesFromBoundWeights(g *ssaGraph, wSlot uint32) bool {
 		cur := queue[0]
 		queue, dagSlots = queue[1:], append(dagSlots, cur)
 		if cur < g.numInputs {
-			if cur < dyn {
+			if g.boundInputs[cur] == 0 {
 				return false
 			}
 			hasBoundLeaf = true
@@ -375,7 +374,6 @@ func selfSlotArg(op *pb.FunctionOp) (uint32, bool) {
 }
 
 func isMutatedPath(g *ssaGraph, roots []uint32) bool {
-	dyn, handles := g.req.GetNumInputs(), g.req.GetBoundInputHandles()
 	seen, queue := make(map[uint32]bool, len(roots)*2), make([]uint32, 0, len(roots)*2)
 	push := func(s uint32) {
 		if !seen[s] {
@@ -417,10 +415,10 @@ func isMutatedPath(g *ssaGraph, roots []uint32) bool {
 				}
 			}
 		}
-		if cur >= dyn && cur < g.numInputs {
-			for i, bh := range handles {
-				if bh == handles[cur-dyn] {
-					push(dyn + uint32(i))
+		if h := g.boundInputs[cur]; h != 0 {
+			for s, bh := range g.boundInputs {
+				if bh == h {
+					push(s)
 				}
 			}
 		}

@@ -638,12 +638,22 @@ print(f"WHILE_LOOP_DONATION_OK device={target_device}")
 	if gotOrig := countBodyOps(loopArtifact.GetPreRewrite(), "aten.index_copy.default"); gotOrig != 3 {
 		t.Fatalf("original while_loop body has %d aten.index_copy.default ops, want 3", gotOrig)
 	}
+	ruleCount := func(rewrites []*pb.FunctionRewriteRuleInfo, name string) uint32 {
+		for _, r := range rewrites {
+			if r.GetRule() == name {
+				return r.GetAppliedCount()
+			}
+		}
+		return 0
+	}
 	if reqDevice == "cuda" {
 		if gotRewritten := countBodyOps(loopArtifact.GetPostRewrite(), "aten.index_copy_.default"); gotRewritten != 3 {
 			t.Fatalf("CUDA rewritten while_loop body has %d aten.index_copy_.default ops, want 3", gotRewritten)
 		}
-		if len(loopArtifact.GetRewrites()) != 1 || loopArtifact.GetRewrites()[0].GetRule() != whileLoopBufferDonationRuleName || loopArtifact.GetRewrites()[0].GetAppliedCount() != 3 {
-			t.Fatalf("CUDA trace rewrites = %v, want [{%s 3}]", loopArtifact.GetRewrites(), whileLoopBufferDonationRuleName)
+		if ruleCount(loopArtifact.GetRewrites(), whileLoopBufferDonationRuleName) != 3 ||
+			ruleCount(loopArtifact.GetRewrites(), horizontalMMRuleName) != 1 {
+			t.Fatalf("CUDA trace rewrites = %v, want %s=3 and %s=1",
+				loopArtifact.GetRewrites(), whileLoopBufferDonationRuleName, horizontalMMRuleName)
 		}
 		return
 	}
@@ -654,7 +664,9 @@ print(f"WHILE_LOOP_DONATION_OK device={target_device}")
 	if gotCUDA := countBodyOps(cudaRewritten, "aten.index_copy_.default"); gotCUDA != 3 {
 		t.Fatalf("real remote_compile request rewritten for cuda:0 has %d aten.index_copy_.default ops, want 3", gotCUDA)
 	}
-	if len(cudaSummary) != 1 || cudaSummary[0].GetRule() != whileLoopBufferDonationRuleName || cudaSummary[0].GetAppliedCount() != 3 {
-		t.Fatalf("cuda:0 rewrite summary = %v, want [{%s 3}]", cudaSummary, whileLoopBufferDonationRuleName)
+	if ruleCount(cudaSummary, whileLoopBufferDonationRuleName) != 3 ||
+		ruleCount(cudaSummary, horizontalMMRuleName) != 1 {
+		t.Fatalf("cuda:0 rewrite summary = %v, want %s=3 and %s=1",
+			cudaSummary, whileLoopBufferDonationRuleName, horizontalMMRuleName)
 	}
 }
