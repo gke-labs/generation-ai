@@ -473,11 +473,11 @@ func TestSpeculativeLoopController_AdaptiveDepthAndBackoff(t *testing.T) {
 	var ctrl speculativeLoopController
 	ctrl.register("s1", 42, 4, 3)
 
-	if d, ok := ctrl.chooseDepth("s1", 42); !ok || d != 3 {
-		t.Fatalf("initial chooseDepth = (%d, %v), want (3, true)", d, ok)
+	if d, drafter, ok := ctrl.choose("s1", 42); !ok || d != 3 || drafter != pb.SpeculationDrafter_SPECULATION_DRAFTER_NGRAM {
+		t.Fatalf("initial choose = (%d, %v, %v), want (3, NGRAM, true)", d, drafter, ok)
 	}
 
-	// High acceptance keeps full depth (upgrades from 3 -> 4).
+	// High acceptance keeps full depth (upgrades from 3 -> 4) and stays on NGRAM.
 	dec, ok := ctrl.observe("s1", 42, &pb.SpeculationRunStats{
 		DecodeSteps:        10,
 		DraftedByPosition:  []int64{10, 10, 10, 10},
@@ -486,17 +486,18 @@ func TestSpeculativeLoopController_AdaptiveDepthAndBackoff(t *testing.T) {
 		VerifyStepTotalMs:  10.5,
 		DraftStepTotalMs:   0.1,
 		ActiveDepth:        3,
+		ActiveDrafter:      pb.SpeculationDrafter_SPECULATION_DRAFTER_NGRAM,
 	})
 	if !ok || dec.Depth != 4 {
 		t.Fatalf("high acceptance observe = (%+v, %v), want depth 4", dec, ok)
 	}
-	if d, ok := ctrl.chooseDepth("s1", 42); !ok || d != 4 {
-		t.Fatalf("chooseDepth after high acceptance = (%d, %v), want (4, true)", d, ok)
+	if d, drafter, ok := ctrl.choose("s1", 42); !ok || d != 4 || drafter != pb.SpeculationDrafter_SPECULATION_DRAFTER_NGRAM {
+		t.Fatalf("choose after high acceptance = (%d, %v, %v), want (4, NGRAM, true)", d, drafter, ok)
 	}
 
-	// Zero acceptance backs off immediately to depth 0.
+	// Zero acceptance on NGRAM probes MARKOV first, then backs off to depth 0 when MARKOV also fails.
 	ctrl.register("s1", 43, 3, 3)
-	dec0, ok := ctrl.observe("s1", 43, &pb.SpeculationRunStats{
+	zeroStats := &pb.SpeculationRunStats{
 		DecodeSteps:        12,
 		DraftedByPosition:  []int64{12, 12, 12},
 		AcceptedByPosition: []int64{0, 0, 0},
@@ -506,42 +507,50 @@ func TestSpeculativeLoopController_AdaptiveDepthAndBackoff(t *testing.T) {
 		VerifyStepTotalMs:  12.0,
 		DraftStepTotalMs:   0.2,
 		ActiveDepth:        3,
-	})
-	if !ok || dec0.Depth != 0 {
-		t.Fatalf("zero acceptance observe = (%+v, %v), want depth 0", dec0, ok)
 	}
-	if d, ok := ctrl.chooseDepth("s1", 43); !ok || d != 0 {
-		t.Fatalf("chooseDepth after zero acceptance = (%d, %v), want (0, true)", d, ok)
+	decProbe, ok := ctrl.observe("s1", 43, zeroStats)
+	if !ok || decProbe.Depth != 3 {
+		t.Fatalf("zero acceptance NGRAM observe = (%+v, %v), want MARKOV probe at depth 3", decProbe, ok)
+	}
+	if d, drafter, ok := ctrl.choose("s1", 43); !ok || d != 3 || drafter != pb.SpeculationDrafter_SPECULATION_DRAFTER_MARKOV {
+		t.Fatalf("choose during MARKOV probe = (%d, %v, %v), want (3, MARKOV, true)", d, drafter, ok)
+	}
+	dec0, ok := ctrl.observe("s1", 43, zeroStats)
+	if !ok || dec0.Depth != 0 {
+		t.Fatalf("zero acceptance MARKOV observe = (%+v, %v), want depth 0", dec0, ok)
+	}
+	if d, _, ok := ctrl.choose("s1", 43); !ok || d != 0 {
+		t.Fatalf("choose after both drafters fail = (%d, %v), want (0, true)", d, ok)
 	}
 
-	// Depth-0 calls stay disabled until speculativeProbeInterval, then re-probe.
+	// Depth-0 calls stay disabled until speculativeProbeInterval, then re-probe starting from NGRAM.
 	for range speculativeProbeInterval {
 		ctrl.observe("s1", 43, &pb.SpeculationRunStats{ActiveDepth: 0})
 	}
-	if d, ok := ctrl.chooseDepth("s1", 43); !ok || d != 3 {
-		t.Fatalf("chooseDepth after probe interval = (%d, %v), want (3, true)", d, ok)
+	if d, drafter, ok := ctrl.choose("s1", 43); !ok || d != 3 || drafter != pb.SpeculationDrafter_SPECULATION_DRAFTER_NGRAM {
+		t.Fatalf("choose after probe interval = (%d, %v, %v), want (3, NGRAM, true)", d, drafter, ok)
 	}
 
 	// Cleanup via forgetFunctions, forgetSession, and forgetSessionPrefix.
 	ctrl.forgetFunctions("s1", []uint64{42})
-	if _, ok := ctrl.chooseDepth("s1", 42); ok {
+	if _, _, ok := ctrl.choose("s1", 42); ok {
 		t.Fatalf("expected handle 42 forgotten")
 	}
 	ctrl.forgetSession("s1")
-	if _, ok := ctrl.chooseDepth("s1", 43); ok {
+	if _, _, ok := ctrl.choose("s1", 43); ok {
 		t.Fatalf("expected session s1 forgotten")
 	}
 	ctrl.register("modelA:sess1", 1, 3, 3)
 	ctrl.register("modelA:sess2", 2, 3, 3)
 	ctrl.register("modelB:sess1", 3, 3, 3)
 	ctrl.forgetSessionPrefix("modelA:")
-	if _, ok := ctrl.chooseDepth("modelA:sess1", 1); ok {
+	if _, _, ok := ctrl.choose("modelA:sess1", 1); ok {
 		t.Fatalf("expected modelA:sess1 forgotten by prefix")
 	}
-	if _, ok := ctrl.chooseDepth("modelA:sess2", 2); ok {
+	if _, _, ok := ctrl.choose("modelA:sess2", 2); ok {
 		t.Fatalf("expected modelA:sess2 forgotten by prefix")
 	}
-	if _, ok := ctrl.chooseDepth("modelB:sess1", 3); !ok {
+	if _, _, ok := ctrl.choose("modelB:sess1", 3); !ok {
 		t.Fatalf("expected modelB:sess1 preserved")
 	}
 
@@ -550,13 +559,156 @@ func TestSpeculativeLoopController_AdaptiveDepthAndBackoff(t *testing.T) {
 	srv.speculativeLoops.register("modelX:s1", 7, 3, 3)
 	srv.speculativeLoops.register("modelX:s2", 8, 3, 3)
 	srv.removeInstanceSession("modelX", "s1")
-	if _, ok := srv.speculativeLoops.chooseDepth("modelX:s1", 7); ok {
+	if _, _, ok := srv.speculativeLoops.choose("modelX:s1", 7); ok {
 		t.Fatalf("expected removeInstanceSession to release modelX:s1")
 	}
 	srv.resetInstanceMetrics("modelX")
-	if _, ok := srv.speculativeLoops.chooseDepth("modelX:s2", 8); ok {
+	if _, _, ok := srv.speculativeLoops.choose("modelX:s2", 8); ok {
 		t.Fatalf("expected resetInstanceMetrics to release modelX:s2")
 	}
+}
+
+func TestSpeculativeLoopController_AdaptiveDrafterSelection(t *testing.T) {
+	const (
+		ngram  = pb.SpeculationDrafter_SPECULATION_DRAFTER_NGRAM
+		markov = pb.SpeculationDrafter_SPECULATION_DRAFTER_MARKOV
+	)
+	specStats := func(drafter pb.SpeculationDrafter, drafted, accepted []int64, baseCount, verifyCount int64, verifyMs, draftMs float64) *pb.SpeculationRunStats {
+		return &pb.SpeculationRunStats{
+			DecodeSteps:        max(baseCount+verifyCount, 6),
+			DraftedByPosition:  drafted,
+			AcceptedByPosition: accepted,
+			BaseStepCount:      baseCount,
+			BaseStepTotalMs:    float64(baseCount),
+			VerifyStepCount:    verifyCount,
+			VerifyStepTotalMs:  verifyMs,
+			DraftStepTotalMs:   draftMs,
+			ActiveDepth:        3,
+			ActiveDrafter:      drafter,
+		}
+	}
+
+	t.Run("high_acceptance_ngram_stays_without_probing", func(t *testing.T) {
+		var ctrl speculativeLoopController
+		ctrl.register("s1", 1, 4, 3)
+		s := specStats(ngram, []int64{10, 10, 10, 10}, []int64{9, 8, 7, 6}, 1, 10, 10.8, 0.1)
+		for range 5 {
+			if dec, ok := ctrl.observe("s1", 1, s); !ok || dec.Depth <= 0 {
+				t.Fatalf("high acceptance NGRAM observe = (%+v, %v), want positive depth", dec, ok)
+			}
+			if d, drafter, ok := ctrl.choose("s1", 1); !ok || d == 0 || drafter != ngram {
+				t.Fatalf("choose = (%d, %v, %v), want positive depth on NGRAM", d, drafter, ok)
+			}
+		}
+	})
+
+	t.Run("low_ngram_probes_markov_and_sticks_when_markov_strong", func(t *testing.T) {
+		var ctrl speculativeLoopController
+		ctrl.register("s1", 2, 4, 3)
+
+		// Low acceptance on NGRAM triggers MARKOV probe instead of immediate K=0 backoff.
+		if _, ok := ctrl.observe("s1", 2, specStats(ngram, []int64{12, 12, 12, 0}, []int64{0, 0, 0, 0}, 2, 10, 12.0, 0.2)); !ok {
+			t.Fatalf("expected NGRAM observation to trigger MARKOV probe")
+		}
+		if d, drafter, ok := ctrl.choose("s1", 2); !ok || d != 3 || drafter != markov {
+			t.Fatalf("choose during probe = (%d, %v, %v), want (3, MARKOV, true)", d, drafter, ok)
+		}
+
+		// Stale pipelined NGRAM stats during the MARKOV probe must not abort probing.
+		if _, updated := ctrl.observe("s1", 2, specStats(ngram, []int64{6, 6, 6, 0}, []int64{0, 0, 0, 0}, 0, 0, 0, 0)); updated {
+			t.Fatalf("expected stale NGRAM stats during MARKOV probe to be ignored")
+		}
+
+		// Strong MARKOV acceptance wins and sticks across subsequent calls.
+		dec, ok := ctrl.observe("s1", 2, specStats(markov, []int64{10, 10, 10, 10}, []int64{9, 8, 7, 6}, 1, 10, 11.0, 0.2))
+		if !ok || dec.Depth != 4 {
+			t.Fatalf("strong MARKOV observe = (%+v, %v), want depth 4", dec, ok)
+		}
+		if d, drafter, ok := ctrl.choose("s1", 2); !ok || d != 4 || drafter != markov {
+			t.Fatalf("choose after MARKOV win = (%d, %v, %v), want (4, MARKOV, true)", d, drafter, ok)
+		}
+	})
+
+	t.Run("zero_draft_ngram_warms_and_selects_markov", func(t *testing.T) {
+		var ctrl speculativeLoopController
+		ctrl.register("s1", 3, 3, 3)
+
+		// Call 1 (NGRAM): disjoint prompt yields zero drafts -> probes MARKOV.
+		if _, ok := ctrl.observe("s1", 3, specStats(ngram, []int64{0, 0, 0}, []int64{0, 0, 0}, 6, 0, 0, 0)); !ok {
+			t.Fatalf("expected zero-draft NGRAM call to trigger MARKOV probe")
+		}
+		// Call 2 (MARKOV probe 1): empty table warms up with zero drafts, stays on MARKOV.
+		if _, ok := ctrl.observe("s1", 3, specStats(markov, []int64{0, 0, 0}, []int64{0, 0, 0}, 6, 0, 0, 0)); !ok {
+			t.Fatalf("expected warming MARKOV probe call to keep probing")
+		}
+		if d, drafter, ok := ctrl.choose("s1", 3); !ok || d != 3 || drafter != markov {
+			t.Fatalf("choose after warming MARKOV call = (%d, %v, %v), want (3, MARKOV, true)", d, drafter, ok)
+		}
+		// Call 3 (MARKOV probe 2): warm table drafts and accepts -> sticks with MARKOV.
+		dec, ok := ctrl.observe("s1", 3, specStats(markov, []int64{6, 6, 6}, []int64{6, 5, 4}, 0, 6, 6.4, 0.1))
+		if !ok || dec.Depth != 3 {
+			t.Fatalf("warm MARKOV probe observe = (%+v, %v), want depth 3", dec, ok)
+		}
+		if d, drafter, ok := ctrl.choose("s1", 3); !ok || d != 3 || drafter != markov {
+			t.Fatalf("choose after warm MARKOV win = (%d, %v, %v), want (3, MARKOV, true)", d, drafter, ok)
+		}
+	})
+
+	t.Run("marginal_ngram_keeps_ngram_when_markov_worse", func(t *testing.T) {
+		var ctrl speculativeLoopController
+		ctrl.register("s1", 4, 3, 3)
+
+		// Marginal NGRAM (20% acceptance -> Depth=1, Alpha<0.25) triggers one MARKOV probe.
+		if _, ok := ctrl.observe("s1", 4, specStats(ngram, []int64{10, 10, 10}, []int64{2, 0, 0}, 10, 10, 10.8, 0.1)); !ok {
+			t.Fatalf("expected marginal NGRAM to trigger MARKOV probe")
+		}
+		// Worse MARKOV (0% acceptance) reverts to NGRAM at its measured depth 1.
+		dec, ok := ctrl.observe("s1", 4, specStats(markov, []int64{10, 10, 10}, []int64{0, 0, 0}, 10, 10, 10.8, 0.1))
+		if !ok || dec.Depth != 1 {
+			t.Fatalf("worse MARKOV observe = (%+v, %v), want fallback to NGRAM depth 1", dec, ok)
+		}
+		if d, drafter, ok := ctrl.choose("s1", 4); !ok || d != 1 || drafter != ngram {
+			t.Fatalf("choose after worse MARKOV = (%d, %v, %v), want (1, NGRAM, true)", d, drafter, ok)
+		}
+	})
+
+	t.Run("recomputes_ngram_with_measured_base_cost", func(t *testing.T) {
+		var ctrl speculativeLoopController
+		ctrl.register("s1", 6, 3, 3)
+
+		// NGRAM has no timed base step yet, so its initial decision uses optimistic fallback costs
+		// despite 1.75ms/verify-step latency.
+		if _, ok := ctrl.observe("s1", 6, specStats(ngram, []int64{10, 10, 10}, []int64{2, 0, 0}, 0, 10, 17.5, 0.2)); !ok {
+			t.Fatalf("expected marginal NGRAM to trigger MARKOV probe")
+		}
+		// MARKOV records a warm 1.0ms base step with the same 1.75ms/verify-step latency and 40% acceptance.
+		// Re-scoring NGRAM against the measured base step drops NGRAM to K=0 so MARKOV wins.
+		dec, ok := ctrl.observe("s1", 6, specStats(markov, []int64{10, 10, 10}, []int64{4, 0, 0}, 2, 10, 17.5, 0.2))
+		if !ok || dec.Depth != 1 {
+			t.Fatalf("MARKOV observe = (%+v, %v), want depth 1", dec, ok)
+		}
+		if d, drafter, ok := ctrl.choose("s1", 6); !ok || d != 1 || drafter != markov {
+			t.Fatalf("choose after measured-cost comparison = (%d, %v, %v), want (1, MARKOV, true)", d, drafter, ok)
+		}
+	})
+
+	t.Run("both_poor_back_off_to_zero", func(t *testing.T) {
+		var ctrl speculativeLoopController
+		ctrl.register("s1", 5, 3, 3)
+
+		// NGRAM poor -> probes MARKOV; MARKOV poor -> parks cleanly at K=0.
+		ctrl.observe("s1", 5, specStats(ngram, []int64{12, 12, 12}, []int64{0, 0, 0}, 2, 10, 12.0, 0.2))
+		if d, drafter, ok := ctrl.choose("s1", 5); !ok || d != 3 || drafter != markov {
+			t.Fatalf("choose after poor NGRAM = (%d, %v, %v), want (3, MARKOV, true)", d, drafter, ok)
+		}
+		dec, ok := ctrl.observe("s1", 5, specStats(markov, []int64{12, 12, 12}, []int64{0, 0, 0}, 2, 10, 12.0, 0.2))
+		if !ok || dec.Depth != 0 {
+			t.Fatalf("poor MARKOV observe = (%+v, %v), want depth 0", dec, ok)
+		}
+		if d, _, ok := ctrl.choose("s1", 5); !ok || d != 0 {
+			t.Fatalf("choose after both poor = (%d, %v), want (0, true)", d, ok)
+		}
+	})
 }
 
 func TestTensorWorker_WhileLoopSpeculativeDecode(t *testing.T) {
@@ -674,17 +826,28 @@ with torch_vxpu.connect(router_addr, device=target_device) as sess:
     z_fn1 = [f for f in st_z1.functions if f.HasField("speculation")][-1]
     assert z_fn1.speculation.verify_step_count > 0, f"call1 should probe verify_body, got {z_fn1.speculation}"
     assert sum(z_fn1.speculation.accepted_by_position) == 0, f"expected 0 accepted drafts on adversarial prompt, got {z_fn1.speculation}"
-    v_after_c1 = z_fn1.speculation.verify_step_count
+    assert z_fn1.speculation.active_drafter == worker_pb2.SPECULATION_DRAFTER_NGRAM, f"expected call1 NGRAM, got {z_fn1.speculation}"
 
-    # Call 2: Go router must now send speculation_depth=0 -> ZERO additional verify steps!
+    # Call 2: Go router probes MARKOV before parking at K=0; adversarial prompt still rejects.
     with torch.no_grad():
         got_z2 = comp_zero(prompt_zero.to("vxpu"), torch.tensor(False, device="vxpu"), torch.tensor(1.0, device="vxpu")).cpu()
     assert torch.equal(got_z2, want_zero), f"zero-accept call2 mismatch: got={got_z2.tolist()} want={want_zero.tolist()}"
     st_z2 = get_stats(sess)
     z_fn2 = [f for f in st_z2.functions if f.handle == z_fn1.handle][0]
-    assert z_fn2.speculation.active_depth == 0, f"expected Go backoff to active_depth=0 on call2, got {z_fn2.speculation}"
-    assert z_fn2.speculation.verify_step_count == v_after_c1, (
-        f"expected zero additional verify steps after backoff, got {z_fn2.speculation.verify_step_count} vs {v_after_c1}"
+    assert z_fn2.speculation.active_drafter == worker_pb2.SPECULATION_DRAFTER_MARKOV, (
+        f"expected Go router to probe MARKOV on call2, got {z_fn2.speculation}"
+    )
+    v_after_c2 = z_fn2.speculation.verify_step_count
+
+    # Call 3: Both NGRAM and MARKOV failed, so Go router sends speculation_depth=0 -> ZERO additional verify steps!
+    with torch.no_grad():
+        got_z3 = comp_zero(prompt_zero.to("vxpu"), torch.tensor(False, device="vxpu"), torch.tensor(1.0, device="vxpu")).cpu()
+    assert torch.equal(got_z3, want_zero), f"zero-accept call3 mismatch: got={got_z3.tolist()} want={want_zero.tolist()}"
+    st_z3 = get_stats(sess)
+    z_fn3 = [f for f in st_z3.functions if f.handle == z_fn1.handle][0]
+    assert z_fn3.speculation.active_depth == 0, f"expected Go backoff to active_depth=0 on call3, got {z_fn3.speculation}"
+    assert z_fn3.speculation.verify_step_count == v_after_c2, (
+        f"expected zero additional verify steps after backoff, got {z_fn3.speculation.verify_step_count} vs {v_after_c2}"
     )
 
 print(f"SPECULATIVE_WHILE_LOOP_OK device={target_device}")
