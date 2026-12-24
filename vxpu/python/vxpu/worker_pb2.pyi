@@ -514,7 +514,7 @@ class DefineFunctionResponse(_message.Message):
     def __init__(self, handle: _Optional[int] = ..., name: _Optional[str] = ..., num_inputs: _Optional[int] = ..., num_outputs: _Optional[int] = ...) -> None: ...
 
 class SpeculationRunStats(_message.Message):
-    __slots__ = ("decode_steps", "drafted_by_position", "accepted_by_position", "base_step_count", "base_step_total_ms", "verify_step_count", "verify_step_total_ms", "draft_step_total_ms", "active_depth")
+    __slots__ = ("decode_steps", "drafted_by_position", "accepted_by_position", "base_step_count", "base_step_total_ms", "verify_step_count", "verify_step_total_ms", "draft_step_total_ms", "active_depth", "active_drafter")
     DECODE_STEPS_FIELD_NUMBER: _ClassVar[int]
     DRAFTED_BY_POSITION_FIELD_NUMBER: _ClassVar[int]
     ACCEPTED_BY_POSITION_FIELD_NUMBER: _ClassVar[int]
@@ -524,6 +524,7 @@ class SpeculationRunStats(_message.Message):
     VERIFY_STEP_TOTAL_MS_FIELD_NUMBER: _ClassVar[int]
     DRAFT_STEP_TOTAL_MS_FIELD_NUMBER: _ClassVar[int]
     ACTIVE_DEPTH_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_DRAFTER_FIELD_NUMBER: _ClassVar[int]
     decode_steps: int
     drafted_by_position: _containers.RepeatedScalarFieldContainer[int]
     accepted_by_position: _containers.RepeatedScalarFieldContainer[int]
@@ -533,23 +534,26 @@ class SpeculationRunStats(_message.Message):
     verify_step_total_ms: float
     draft_step_total_ms: float
     active_depth: int
-    def __init__(self, decode_steps: _Optional[int] = ..., drafted_by_position: _Optional[_Iterable[int]] = ..., accepted_by_position: _Optional[_Iterable[int]] = ..., base_step_count: _Optional[int] = ..., base_step_total_ms: _Optional[float] = ..., verify_step_count: _Optional[int] = ..., verify_step_total_ms: _Optional[float] = ..., draft_step_total_ms: _Optional[float] = ..., active_depth: _Optional[int] = ...) -> None: ...
+    active_drafter: SpeculationDrafter
+    def __init__(self, decode_steps: _Optional[int] = ..., drafted_by_position: _Optional[_Iterable[int]] = ..., accepted_by_position: _Optional[_Iterable[int]] = ..., base_step_count: _Optional[int] = ..., base_step_total_ms: _Optional[float] = ..., verify_step_count: _Optional[int] = ..., verify_step_total_ms: _Optional[float] = ..., draft_step_total_ms: _Optional[float] = ..., active_depth: _Optional[int] = ..., active_drafter: _Optional[_Union[SpeculationDrafter, str]] = ...) -> None: ...
 
 class CallFunctionRequest(_message.Message):
-    __slots__ = ("session_id", "handle", "input_handles", "free_handles", "prefix_ops", "speculation_depth")
+    __slots__ = ("session_id", "handle", "input_handles", "free_handles", "prefix_ops", "speculation_depth", "speculation_drafter")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     HANDLE_FIELD_NUMBER: _ClassVar[int]
     INPUT_HANDLES_FIELD_NUMBER: _ClassVar[int]
     FREE_HANDLES_FIELD_NUMBER: _ClassVar[int]
     PREFIX_OPS_FIELD_NUMBER: _ClassVar[int]
     SPECULATION_DEPTH_FIELD_NUMBER: _ClassVar[int]
+    SPECULATION_DRAFTER_FIELD_NUMBER: _ClassVar[int]
     session_id: str
     handle: int
     input_handles: _containers.RepeatedScalarFieldContainer[int]
     free_handles: _containers.RepeatedScalarFieldContainer[int]
     prefix_ops: _containers.RepeatedCompositeFieldContainer[BatchOp]
     speculation_depth: int
-    def __init__(self, session_id: _Optional[str] = ..., handle: _Optional[int] = ..., input_handles: _Optional[_Iterable[int]] = ..., free_handles: _Optional[_Iterable[int]] = ..., prefix_ops: _Optional[_Iterable[_Union[BatchOp, _Mapping[_Any, _Any]]]] = ..., speculation_depth: _Optional[int] = ...) -> None: ...
+    speculation_drafter: SpeculationDrafter
+    def __init__(self, session_id: _Optional[str] = ..., handle: _Optional[int] = ..., input_handles: _Optional[_Iterable[int]] = ..., free_handles: _Optional[_Iterable[int]] = ..., prefix_ops: _Optional[_Iterable[_Union[BatchOp, _Mapping[_Any, _Any]]]] = ..., speculation_depth: _Optional[int] = ..., speculation_drafter: _Optional[_Union[SpeculationDrafter, str]] = ...) -> None: ...
 
 class CallFunctionResponse(_message.Message):
     __slots__ = ("outputs", "speculation")
@@ -878,18 +882,20 @@ class StreamFreeHandles(_message.Message):
     def __init__(self, handles: _Optional[_Iterable[int]] = ...) -> None: ...
 
 class StreamCallFunction(_message.Message):
-    __slots__ = ("function_handle", "input_handles", "output_handles", "free_handles", "speculation_depth")
+    __slots__ = ("function_handle", "input_handles", "output_handles", "free_handles", "speculation_depth", "speculation_drafter")
     FUNCTION_HANDLE_FIELD_NUMBER: _ClassVar[int]
     INPUT_HANDLES_FIELD_NUMBER: _ClassVar[int]
     OUTPUT_HANDLES_FIELD_NUMBER: _ClassVar[int]
     FREE_HANDLES_FIELD_NUMBER: _ClassVar[int]
     SPECULATION_DEPTH_FIELD_NUMBER: _ClassVar[int]
+    SPECULATION_DRAFTER_FIELD_NUMBER: _ClassVar[int]
     function_handle: int
     input_handles: _containers.RepeatedScalarFieldContainer[int]
     output_handles: _containers.RepeatedScalarFieldContainer[int]
     free_handles: _containers.RepeatedScalarFieldContainer[int]
     speculation_depth: int
-    def __init__(self, function_handle: _Optional[int] = ..., input_handles: _Optional[_Iterable[int]] = ..., output_handles: _Optional[_Iterable[int]] = ..., free_handles: _Optional[_Iterable[int]] = ..., speculation_depth: _Optional[int] = ...) -> None: ...
+    speculation_drafter: SpeculationDrafter
+    def __init__(self, function_handle: _Optional[int] = ..., input_handles: _Optional[_Iterable[int]] = ..., output_handles: _Optional[_Iterable[int]] = ..., free_handles: _Optional[_Iterable[int]] = ..., speculation_depth: _Optional[int] = ..., speculation_drafter: _Optional[_Union[SpeculationDrafter, str]] = ...) -> None: ...
 
 class StreamGetTensor(_message.Message):
     __slots__ = ("request_id", "handle")

@@ -869,6 +869,9 @@ message SpeculationRunStats {
   // ActiveDepth is the draft depth K executed for this call, or zero when
   // speculation was disabled or fell back to the un-speculated loop.
   uint32 active_depth = 9;
+  // ActiveDrafter is the drafting strategy executed for this call, or
+  // SPECULATION_DRAFTER_UNSPECIFIED when speculation did not run.
+  SpeculationDrafter active_drafter = 10;
 }
 
 // CallFunctionRequest invokes a defined or compiled function on session tensor
@@ -898,6 +901,11 @@ message CallFunctionRequest {
   // the original un-speculated loop; when unset, the worker uses the plan's
   // initial_draft_depth.
   optional uint32 speculation_depth = 6;
+  // SpeculationDrafter optionally overrides the drafting strategy for any
+  // speculative WhileLoopOp in this call. When unset or
+  // SPECULATION_DRAFTER_UNSPECIFIED, the worker uses the plan's configured
+  // drafter.
+  optional SpeculationDrafter speculation_drafter = 7;
 }
 
 // CallFunctionResponse returns metadata for each output tensor produced by the call.
@@ -1438,6 +1446,11 @@ message StreamCallFunction {
   // the original un-speculated loop; when unset, the worker uses the plan's
   // initial_draft_depth.
   optional uint32 speculation_depth = 5;
+  // SpeculationDrafter optionally overrides the drafting strategy for any
+  // speculative WhileLoopOp in this call. When unset or
+  // SPECULATION_DRAFTER_UNSPECIFIED, the worker uses the plan's configured
+  // drafter.
+  optional SpeculationDrafter speculation_drafter = 6;
 }
 
 // StreamGetTensor is an ordered synchronization point that flushes all prior
