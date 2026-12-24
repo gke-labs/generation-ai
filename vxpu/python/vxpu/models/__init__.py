@@ -15,6 +15,18 @@
 
 """Pure-PyTorch model implementations compatible with Hugging Face checkpoints."""
 
+from .deepseek_v2 import (
+    DeepSeekV2Attention,
+    DeepSeekV2Cache,
+    DeepSeekV2Config,
+    DeepSeekV2DecoderLayer,
+    DeepSeekV2Experts,
+    DeepSeekV2ForCausalLM,
+    DeepSeekV2MoE,
+    DeepSeekV2Model,
+    DeepSeekV2RotaryEmbedding,
+    load_deepseek_v2_from_hf,
+)
 from .hf_loader import (
     DEFAULT_SCALE_ATTRS,
     FileTensorSource,
@@ -73,6 +85,15 @@ from .qwen4 import (
 
 __all__ = [
     "DEFAULT_SCALE_ATTRS",
+    "DeepSeekV2Attention",
+    "DeepSeekV2Cache",
+    "DeepSeekV2Config",
+    "DeepSeekV2DecoderLayer",
+    "DeepSeekV2Experts",
+    "DeepSeekV2ForCausalLM",
+    "DeepSeekV2MoE",
+    "DeepSeekV2Model",
+    "DeepSeekV2RotaryEmbedding",
     "FileTensorSource",
     "FullAttention",
     "GatedDeltaNet",
@@ -110,6 +131,7 @@ __all__ = [
     "cast_weight",
     "dequantize_fp8",
     "fp8_linear",
+    "load_deepseek_v2_from_hf",
     "load_direct_tensors",
     "load_muse_glimmer_from_hf",
     "load_qwen2_5_from_hf",
