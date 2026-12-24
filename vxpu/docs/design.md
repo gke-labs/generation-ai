@@ -1181,27 +1181,37 @@ session's tensor or function tables.
 `FunctionOp.while_loop` (`WhileLoopOp`) and nested `FunctionSubgraph` messages.
 Each `WhileLoopOp` specifies initial `carried_slots` (non-empty), optional
 `invariant_slots`, a `cond` subgraph returning a single 0-D boolean scalar
-tensor, a `body` subgraph returning updated carried state tensors, and an
-optional `max_iterations` safety bound. Both `cond` and `body` accept the
-carried state tensors followed by the invariant tensors. `DefineFunction`
+tensor, a `body` subgraph returning updated carried state tensors, an optional
+`max_iterations` safety bound, an optional `fixed_iterations` count, and an
+optional `lowering` mode (`WhileLoopLowering`). Both `cond` and `body` accept
+the carried state tensors followed by the invariant tensors. `DefineFunction`
 validates subgraph arities, slot ranges, nesting depth, `slot_meta`,
-`provenance_id` bounds, and read-only purity on `cond` up front. It also
+`provenance_id` bounds, `lowering` values (requiring `fixed_iterations > 0` for
+`WHILE_LOOP_LOWERING_SCAN`), and read-only purity on `cond` up front. It also
 propagates `body` mutations and output aliasing into the enclosing function.
-Execution adapts to the target accelerator:
-- On **CUDA** and **CPU** with `compile=true`, the worker compiles each loop's
-  `cond` and `body` subgraphs individually and drives the loop on the worker
-  host. When `compile_mode="reduce-overhead"` on CUDA, the worker compiles
-  `body` with TorchInductor CUDA graphs, marks non-mutated carried inputs and
-  pre-loop invariant outputs as dynamic, and advances invariant static-address
-  snapshots across outer `CallFunction` invocations rather than across
-  iterations of one call. Per-call invariants therefore stay dynamic while
-  persistent invariant weights and in-place KV-cache buffers stay static without
-  hitting PyTorch Inductor's `while_loop` + CUDA graph limitations.
-- On **XLA** and **TPU** with `compile=true`, the worker lowers `WhileLoopOp`
-  into `torch.ops.higher_order.while_loop` inside the outer FX `GraphModule`
-  (carrying a scalar `int64` counter when `max_iterations > 0`), so OpenXLA and
-  TorchTPU compile the entire loop into native `stablehlo.while` with zero host
-  bounces.
+Execution follows `lowering` and the target accelerator:
+- `WHILE_LOOP_LOWERING_SUBGRAPHS` compiles the loop's active host subgraphs
+  (`body` only when `fixed_iterations > 0`, otherwise `cond` and `body`)
+  individually on any backend (`cpu`, `cuda`, `tpu`, or `openxla`) and drives
+  the loop on the worker host without attempting whole-graph control-flow
+  lowering.
+- `WHILE_LOOP_LOWERING_SCAN` lowers `WhileLoopOp` directly to
+  `torch.ops.higher_order.scan` in whole-graph FX compilation over
+  `fixed_iterations` steps without per-step `cond` evaluation. If `scan`
+  compilation or first-call execution fails, the worker records
+  `CompileStatus.EAGER_FALLBACK` honestly and runs the loop eagerly for
+  `fixed_iterations` steps.
+- `WHILE_LOOP_LOWERING_UNSPECIFIED` and `WHILE_LOOP_LOWERING_NATIVE` preserve
+  backend defaults. On **CUDA** and **CPU** with `compile=true`, the worker
+  compiles `cond` and `body` individually and drives the loop on the host; when
+  `compile_mode="reduce-overhead"` on CUDA, the worker compiles `body` with
+  TorchInductor CUDA graphs, marks non-mutated carried inputs and pre-loop
+  invariant outputs as dynamic, and advances invariant static-address snapshots
+  across outer `CallFunction` invocations rather than across iterations of one
+  call. On **XLA** and **TPU** with `compile=true`, the worker lowers
+  `WhileLoopOp` into `torch.ops.higher_order.while_loop` (carrying a scalar
+  `int64` counter when `max_iterations > 0`) and records
+  `CompileStatus.EAGER_FALLBACK` on failure.
 - When `compile=false` (or when compilation falls back), the worker runs the
   loop eagerly on the host.
 In `vxpu-router`, the SSA rewriter treats each `while_loop` op as an opaque

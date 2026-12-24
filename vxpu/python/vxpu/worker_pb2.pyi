@@ -21,6 +21,13 @@ from typing import Any as _Any, ClassVar as _ClassVar, Optional as _Optional, Un
 
 DESCRIPTOR: _descriptor.FileDescriptor
 
+class WhileLoopLowering(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    WHILE_LOOP_LOWERING_UNSPECIFIED: _ClassVar[WhileLoopLowering]
+    WHILE_LOOP_LOWERING_SUBGRAPHS: _ClassVar[WhileLoopLowering]
+    WHILE_LOOP_LOWERING_SCAN: _ClassVar[WhileLoopLowering]
+    WHILE_LOOP_LOWERING_NATIVE: _ClassVar[WhileLoopLowering]
+
 class FunctionCompileStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     FUNCTION_COMPILE_STATUS_UNSPECIFIED: _ClassVar[FunctionCompileStatus]
@@ -37,6 +44,10 @@ class MemoryTier(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     MEMORY_TIER_DISK: _ClassVar[MemoryTier]
     MEMORY_TIER_BLOB: _ClassVar[MemoryTier]
     MEMORY_TIER_DROPPED: _ClassVar[MemoryTier]
+WHILE_LOOP_LOWERING_UNSPECIFIED: WhileLoopLowering
+WHILE_LOOP_LOWERING_SUBGRAPHS: WhileLoopLowering
+WHILE_LOOP_LOWERING_SCAN: WhileLoopLowering
+WHILE_LOOP_LOWERING_NATIVE: WhileLoopLowering
 FUNCTION_COMPILE_STATUS_UNSPECIFIED: FunctionCompileStatus
 FUNCTION_COMPILE_STATUS_DISABLED: FunctionCompileStatus
 FUNCTION_COMPILE_STATUS_UNCOMPILED: FunctionCompileStatus
@@ -374,18 +385,22 @@ class FunctionSubgraph(_message.Message):
     def __init__(self, num_inputs: _Optional[int] = ..., ops: _Optional[_Iterable[_Union[FunctionOp, _Mapping[_Any, _Any]]]] = ..., output_slots: _Optional[_Iterable[int]] = ..., slot_meta: _Optional[_Iterable[_Union[SlotMeta, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class WhileLoopOp(_message.Message):
-    __slots__ = ("cond", "body", "carried_slots", "invariant_slots", "max_iterations")
+    __slots__ = ("cond", "body", "carried_slots", "invariant_slots", "max_iterations", "fixed_iterations", "lowering")
     COND_FIELD_NUMBER: _ClassVar[int]
     BODY_FIELD_NUMBER: _ClassVar[int]
     CARRIED_SLOTS_FIELD_NUMBER: _ClassVar[int]
     INVARIANT_SLOTS_FIELD_NUMBER: _ClassVar[int]
     MAX_ITERATIONS_FIELD_NUMBER: _ClassVar[int]
+    FIXED_ITERATIONS_FIELD_NUMBER: _ClassVar[int]
+    LOWERING_FIELD_NUMBER: _ClassVar[int]
     cond: FunctionSubgraph
     body: FunctionSubgraph
     carried_slots: _containers.RepeatedScalarFieldContainer[int]
     invariant_slots: _containers.RepeatedScalarFieldContainer[int]
     max_iterations: int
-    def __init__(self, cond: _Optional[_Union[FunctionSubgraph, _Mapping[_Any, _Any]]] = ..., body: _Optional[_Union[FunctionSubgraph, _Mapping[_Any, _Any]]] = ..., carried_slots: _Optional[_Iterable[int]] = ..., invariant_slots: _Optional[_Iterable[int]] = ..., max_iterations: _Optional[int] = ...) -> None: ...
+    fixed_iterations: int
+    lowering: WhileLoopLowering
+    def __init__(self, cond: _Optional[_Union[FunctionSubgraph, _Mapping[_Any, _Any]]] = ..., body: _Optional[_Union[FunctionSubgraph, _Mapping[_Any, _Any]]] = ..., carried_slots: _Optional[_Iterable[int]] = ..., invariant_slots: _Optional[_Iterable[int]] = ..., max_iterations: _Optional[int] = ..., fixed_iterations: _Optional[int] = ..., lowering: _Optional[_Union[WhileLoopLowering, str]] = ...) -> None: ...
 
 class FunctionOp(_message.Message):
     __slots__ = ("op", "args", "kwargs", "unpack_outputs", "provenance_id", "while_loop")

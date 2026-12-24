@@ -563,6 +563,28 @@ message FunctionSubgraph {
   repeated SlotMeta slot_meta = 4;
 }
 
+// WhileLoopLowering instructs TensorWorker how to compile a WhileLoopOp.
+enum WhileLoopLowering {
+  // WHILE_LOOP_LOWERING_UNSPECIFIED lets TensorWorker use the backend default:
+  // whole-graph higher_order.while_loop on TPU and OpenXLA, and per-subgraph
+  // host-driven compilation on Inductor (CPU and CUDA).
+  WHILE_LOOP_LOWERING_UNSPECIFIED = 0;
+  // WHILE_LOOP_LOWERING_SUBGRAPHS compiles the loop's active host subgraphs
+  // individually on any backend (CPU, CUDA, TPU, or OpenXLA) and drives the
+  // loop on the worker host without attempting whole-graph control-flow
+  // lowering.
+  WHILE_LOOP_LOWERING_SUBGRAPHS = 1;
+  // WHILE_LOOP_LOWERING_SCAN lowers the loop directly to
+  // torch.ops.higher_order.scan in whole-graph FX compilation. Requires
+  // fixed_iterations > 0.
+  WHILE_LOOP_LOWERING_SCAN = 2;
+  // WHILE_LOOP_LOWERING_NATIVE lowers the loop to
+  // torch.ops.higher_order.while_loop in whole-graph FX compilation on TPU and
+  // OpenXLA (and preserves per-subgraph host compilation on Inductor),
+  // ignoring fixed_iterations for FX lowering.
+  WHILE_LOOP_LOWERING_NATIVE = 3;
+}
+
 // WhileLoopOp describes a structured while loop inside a DefineFunction op
 // graph. Before each iteration, the worker evaluates Cond over the current
 // carried state tensors followed by the invariant input tensors. While Cond
@@ -593,6 +615,15 @@ message WhileLoopOp {
   // zero, the loop runs until Cond returns false. When greater than zero, the
   // loop exits cleanly after executing Body at most MaxIterations times.
   uint32 max_iterations = 5;
+  // FixedIterations instructs the worker that this loop executes exactly
+  // FixedIterations body iterations without per-step Cond evaluation when
+  // Lowering is WHILE_LOOP_LOWERING_SCAN or WHILE_LOOP_LOWERING_SUBGRAPHS.
+  // Required when Lowering is WHILE_LOOP_LOWERING_SCAN. Ignored when Lowering
+  // is WHILE_LOOP_LOWERING_UNSPECIFIED or WHILE_LOOP_LOWERING_NATIVE.
+  uint32 fixed_iterations = 6;
+  // Lowering instructs the worker how to compile this WhileLoopOp. When
+  // WHILE_LOOP_LOWERING_UNSPECIFIED, the worker uses the backend default.
+  WhileLoopLowering lowering = 7;
 }
 
 // FunctionOp describes one operator invocation or structured control-flow op
