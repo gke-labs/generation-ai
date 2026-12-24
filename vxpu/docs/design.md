@@ -1222,7 +1222,15 @@ functional updates of uniquely-owned loop-carried buffers into in-place updates
 so `TensorWorker` avoids per-step full-buffer copies and keeps those buffers
 static for CUDA graphs. The pass fails closed whenever it cannot prove unique
 ownership and non-aliasing. Non-CUDA targets, including XLA/TPU and CPU, leave
-functional updates untouched so OpenXLA handles buffer donation natively.
+functional updates untouched so OpenXLA handles buffer donation natively. On
+TPU sessions, `vxpu-router` runs a `WhileLoopOp` lowering pass after SSA
+rewrites for every loop whose `lowering` is `WHILE_LOOP_LOWERING_UNSPECIFIED`.
+When the router proves a positive constant trip count from a scalar integer
+counter or a trivially true condition with `max_iterations`, it sets
+`WHILE_LOOP_LOWERING_SCAN` and `fixed_iterations` so TorchTPU compiles the loop
+as one on-device program without host syncs. Otherwise, the router sets
+`WHILE_LOOP_LOWERING_SUBGRAPHS` so the TPU executor compiles the loop's
+subgraphs directly instead of failing on unsupported `higher_order.while_loop`.
 
 `TensorWorker` also loads compiled `.pt2` graph packages into the same session
 function table through `LoadCompiledFunction`. `vxpu-agent` passes its staged

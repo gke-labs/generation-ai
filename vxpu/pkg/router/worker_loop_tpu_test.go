@@ -1,0 +1,273 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package router
+
+import (
+	"testing"
+
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+)
+
+func dtypeKw(dt string) *pb.NamedOpArg { return &pb.NamedOpArg{Name: "dtype", Value: dtypeArg(dt)} }
+
+func scalarFactoryOp(name string, dt string, args ...*pb.OpArg) *pb.FunctionOp {
+	op := &pb.FunctionOp{Op: name, Args: args}
+	if dt != "" {
+		op.Kwargs = []*pb.NamedOpArg{dtypeKw(dt)}
+	}
+	return op
+}
+
+func ruleCount(rewrites []*pb.FunctionRewriteRuleInfo, name string) uint32 {
+	for _, r := range rewrites {
+		if r.GetRule() == name {
+			return r.GetAppliedCount()
+		}
+	}
+	return 0
+}
+
+// whileLoopGeneratorReq builds a WhileLoopOp matching WhileLoopGenerator with
+// step = ones((), int64) and cond = (step < maxNewTokens) [& (~done.all())].
+func whileLoopGeneratorReq(maxNewTokens int64, withEOS bool) *pb.DefineFunctionRequest {
+	condOps := []*pb.FunctionOp{{Op: "aten.lt.Scalar", Args: []*pb.OpArg{slotArg(0), intArg(maxNewTokens)}}}
+	condOut := uint32(5)
+	if withEOS {
+		condOps = append(condOps,
+			&pb.FunctionOp{Op: "aten.all.default", Args: []*pb.OpArg{slotArg(3)}},
+			&pb.FunctionOp{Op: "aten.logical_not.default", Args: []*pb.OpArg{slotArg(6)}},
+			&pb.FunctionOp{Op: "aten.logical_and.default", Args: []*pb.OpArg{slotArg(5), slotArg(7)}},
+		)
+		condOut = 8
+	}
+	return &pb.DefineFunctionRequest{
+		SessionId: "s1", Name: "while_loop_gen", NumInputs: 4, Compile: true,
+		Ops: []*pb.FunctionOp{
+			scalarFactoryOp("aten.ones.default", "int64", seqArg()),
+			{WhileLoop: &pb.WhileLoopOp{
+				CarriedSlots: []uint32{4, 0, 1, 2}, InvariantSlots: []uint32{3},
+				Cond: &pb.FunctionSubgraph{NumInputs: 5, Ops: condOps, OutputSlots: []uint32{condOut}},
+				Body: &pb.FunctionSubgraph{
+					NumInputs: 5,
+					Ops: []*pb.FunctionOp{
+						{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{slotArg(0), intArg(0)}},
+						{Op: "aten.index_copy_.default", Args: []*pb.OpArg{slotArg(4), intArg(2), slotArg(5), slotArg(1)}},
+						{Op: "aten.index_copy.default", Args: []*pb.OpArg{slotArg(2), intArg(1), slotArg(5), slotArg(1)}},
+						{Op: "aten.add.Scalar", Args: []*pb.OpArg{slotArg(0), intArg(1)}},
+					},
+					OutputSlots: []uint32{8, 1, 7, 3},
+				},
+			}},
+		},
+		OutputSlots: []uint32{7},
+	}
+}
+
+func simpleCounterLoopReq(initOp, condOp, incOp *pb.FunctionOp, maxIters uint32, invOps ...*pb.FunctionOp) *pb.DefineFunctionRequest {
+	ops := []*pb.FunctionOp{initOp}
+	invSlots := make([]uint32, 0, len(invOps))
+	for i, op := range invOps {
+		ops = append(ops, op)
+		invSlots = append(invSlots, uint32(2+i))
+	}
+	n := uint32(2 + len(invOps))
+	ops = append(ops, &pb.FunctionOp{WhileLoop: &pb.WhileLoopOp{
+		CarriedSlots: []uint32{1, 0}, InvariantSlots: invSlots, MaxIterations: maxIters,
+		Cond: &pb.FunctionSubgraph{NumInputs: n, Ops: []*pb.FunctionOp{condOp}, OutputSlots: []uint32{n}},
+		Body: &pb.FunctionSubgraph{NumInputs: n, Ops: []*pb.FunctionOp{incOp}, OutputSlots: []uint32{n, 1}},
+	}})
+	return &pb.DefineFunctionRequest{SessionId: "s1", Name: "counter_loop", NumInputs: 1, Compile: true, Ops: ops, OutputSlots: []uint32{uint32(len(ops) + 1)}}
+}
+
+func TestTPUWhileLoop_FixedScan(t *testing.T) {
+	t.Run("while_loop_generator_no_eos", func(t *testing.T) {
+		req := whileLoopGeneratorReq(8, false)
+		orig := proto.CloneOf(req)
+		for _, dev := range []string{"tpu", "tpu:0", "xla", "xla:0"} {
+			got, summary := rewriteDefineFunctionForDevice(req, dev)
+			wl := got.GetOps()[1].GetWhileLoop()
+			if !proto.Equal(req, orig) || wl.GetLowering() != pb.WhileLoopLowering_WHILE_LOOP_LOWERING_SCAN ||
+				wl.GetFixedIterations() != 7 || len(summary) != 1 || summary[0].GetRule() != whileLoopFixedScanRuleName || summary[0].GetAppliedCount() != 1 {
+				t.Fatalf("dev=%s got lowering=%v fixed=%d summary=%v, want SCAN 7 [{%s 1}]", dev, wl.GetLowering(), wl.GetFixedIterations(), summary, whileLoopFixedScanRuleName)
+			}
+		}
+	})
+
+	lt := func(n int64) *pb.FunctionOp {
+		return &pb.FunctionOp{Op: "aten.lt.Scalar", Args: []*pb.OpArg{slotArg(0), intArg(n)}}
+	}
+	add1 := func() *pb.FunctionOp {
+		return &pb.FunctionOp{Op: "aten.add.Scalar", Args: []*pb.OpArg{slotArg(0), intArg(1)}}
+	}
+	cases := []struct {
+		name      string
+		req       *pb.DefineFunctionRequest
+		wantIters uint32
+	}{
+		{"zeros_int64_lt_scalar", simpleCounterLoopReq(scalarFactoryOp("aten.zeros.default", "int64", seqArg()), lt(5), add1(), 0), 5},
+		{"full_default_int64_le_scalar", simpleCounterLoopReq(scalarFactoryOp("aten.full.default", "", seqArg(), intArg(2)), &pb.FunctionOp{Op: "aten.le.Scalar", Args: []*pb.OpArg{slotArg(0), intArg(6)}}, add1(), 0), 5},
+		{"scalar_tensor_invariants_lt_and_add_tensor", simpleCounterLoopReq(
+			scalarFactoryOp("aten.scalar_tensor.default", "int64", intArg(1)),
+			&pb.FunctionOp{Op: "aten.lt.Tensor", Args: []*pb.OpArg{slotArg(0), slotArg(2)}},
+			&pb.FunctionOp{Op: "aten.add.Tensor", Args: []*pb.OpArg{slotArg(0), slotArg(3)}}, 0,
+			scalarFactoryOp("aten.scalar_tensor.default", "int64", intArg(6)),
+			scalarFactoryOp("aten.ones.default", "int64", seqArg())), 5},
+		{"max_iterations_caps_and_overrides_stale_unspecified_fixed_iterations", func() *pb.DefineFunctionRequest {
+			req := simpleCounterLoopReq(scalarFactoryOp("aten.zeros.default", "int64", seqArg()), lt(10), add1(), 4)
+			req.Ops[1].WhileLoop.FixedIterations = 99
+			return req
+		}(), 4},
+		{"trivially_true_cond_with_max_iterations", simpleCounterLoopReq(scalarFactoryOp("aten.zeros.default", "int64", seqArg()), scalarFactoryOp("aten.full.default", "bool", seqArg(), boolArg(true)), add1(), 6), 6},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, summary := rewriteDefineFunctionForDevice(tc.req, "tpu:0")
+			wl := got.GetOps()[len(got.GetOps())-1].GetWhileLoop()
+			if wl.GetLowering() != pb.WhileLoopLowering_WHILE_LOOP_LOWERING_SCAN || wl.GetFixedIterations() != tc.wantIters || ruleCount(summary, whileLoopFixedScanRuleName) != 1 {
+				t.Fatalf("got lowering=%v fixed=%d summary=%v, want SCAN %d", wl.GetLowering(), wl.GetFixedIterations(), summary, tc.wantIters)
+			}
+		})
+	}
+}
+
+func TestTPUWhileLoop_EarlyExitAndRejectionsLowerToSubgraphs(t *testing.T) {
+	z64 := func() *pb.FunctionOp { return scalarFactoryOp("aten.zeros.default", "int64", seqArg()) }
+	lt := func(n int64) *pb.FunctionOp {
+		return &pb.FunctionOp{Op: "aten.lt.Scalar", Args: []*pb.OpArg{slotArg(0), intArg(n)}}
+	}
+	add := func(n int64) *pb.FunctionOp {
+		return &pb.FunctionOp{Op: "aten.add.Scalar", Args: []*pb.OpArg{slotArg(0), intArg(n)}}
+	}
+
+	cases := []struct {
+		name string
+		req  *pb.DefineFunctionRequest
+	}{
+		{"while_loop_generator_with_eos", whileLoopGeneratorReq(8, true)},
+		{"unspecified_stale_fixed_iterations_cleared_on_subgraphs", func() *pb.DefineFunctionRequest {
+			req := whileLoopGeneratorReq(8, true)
+			req.Ops[1].WhileLoop.FixedIterations = 10
+			return req
+		}()},
+		{"zero_trip_limit_eq_start", simpleCounterLoopReq(scalarFactoryOp("aten.full.default", "", seqArg(), intArg(4)), lt(4), add(1), 0)},
+		{"negative_limit", simpleCounterLoopReq(z64(), lt(-1), add(1), 0)},
+		{"negative_start", simpleCounterLoopReq(scalarFactoryOp("aten.full.default", "", seqArg(), intArg(-2)), lt(5), add(1), 0)},
+		{"float_default_zeros_counter", simpleCounterLoopReq(scalarFactoryOp("aten.zeros.default", "", seqArg()), lt(5), add(1), 0)},
+		{"int8_counter_overflow", simpleCounterLoopReq(scalarFactoryOp("aten.zeros.default", "int8", seqArg()), lt(128), add(1), 0)},
+		{"non_unit_increment", simpleCounterLoopReq(z64(), lt(5), add(2), 0)},
+		{"add_tensor_widening_dtype_mismatch", simpleCounterLoopReq(
+			scalarFactoryOp("aten.zeros.default", "int32", seqArg()), lt(5),
+			&pb.FunctionOp{Op: "aten.add.Tensor", Args: []*pb.OpArg{slotArg(0), slotArg(2)}}, 0,
+			scalarFactoryOp("aten.ones.default", "int64", seqArg()))},
+		{"pre_loop_cloned_alias_mutation", func() *pb.DefineFunctionRequest {
+			req := simpleCounterLoopReq(z64(), lt(5), add(1), 0)
+			req.Ops = []*pb.FunctionOp{
+				z64(), {Op: "aten.alias.default", Args: []*pb.OpArg{slotArg(1)}},
+				{Op: "aten.add_.Scalar", Args: []*pb.OpArg{slotArg(1), intArg(5)}},
+				{Op: "aten.clone.default", Args: []*pb.OpArg{slotArg(2)}}, req.Ops[1],
+			}
+			req.Ops[4].WhileLoop.CarriedSlots, req.OutputSlots = []uint32{4, 0}, []uint32{6}
+			return req
+		}()},
+		{"body_alias_post_mutation", func() *pb.DefineFunctionRequest {
+			req := simpleCounterLoopReq(z64(), lt(5), add(1), 0)
+			body := req.Ops[1].WhileLoop.Body
+			body.Ops = append(body.Ops, &pb.FunctionOp{Op: "aten.alias.default", Args: []*pb.OpArg{slotArg(2)}}, &pb.FunctionOp{Op: "aten.add_.Scalar", Args: []*pb.OpArg{slotArg(2), intArg(5)}})
+			body.OutputSlots = []uint32{3, 1}
+			return req
+		}()},
+		{"body_output_aliases_counter_into_other_carried_slot", func() *pb.DefineFunctionRequest {
+			req := simpleCounterLoopReq(z64(), lt(5), add(1), 0)
+			body := req.Ops[1].WhileLoop.Body
+			body.Ops = append(body.Ops, &pb.FunctionOp{Op: "aten.alias.default", Args: []*pb.OpArg{slotArg(2)}})
+			body.OutputSlots = []uint32{2, 3}
+			return req
+		}()},
+		{"body_output_aliases_invariant_bound_into_carried_slot", func() *pb.DefineFunctionRequest {
+			req := simpleCounterLoopReq(z64(), &pb.FunctionOp{Op: "aten.lt.Tensor", Args: []*pb.OpArg{slotArg(0), slotArg(2)}}, add(1), 0,
+				scalarFactoryOp("aten.scalar_tensor.default", "int64", intArg(5)))
+			body := req.Ops[2].WhileLoop.Body
+			body.Ops = append(body.Ops, &pb.FunctionOp{Op: "aten.alias.default", Args: []*pb.OpArg{slotArg(2)}})
+			body.OutputSlots = []uint32{3, 4}
+			return req
+		}()},
+		{"dynamic_input_counter", &pb.DefineFunctionRequest{
+			SessionId: "s1", Name: "dyn_counter", NumInputs: 1, Compile: true,
+			Ops: []*pb.FunctionOp{{WhileLoop: &pb.WhileLoopOp{
+				CarriedSlots: []uint32{0},
+				Cond:         &pb.FunctionSubgraph{NumInputs: 1, Ops: []*pb.FunctionOp{lt(5)}, OutputSlots: []uint32{1}},
+				Body:         &pb.FunctionSubgraph{NumInputs: 1, Ops: []*pb.FunctionOp{add(1)}, OutputSlots: []uint32{1}},
+			}}}, OutputSlots: []uint32{1},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, summary := rewriteDefineFunctionForDevice(tc.req, "tpu:0")
+			wl := got.GetOps()[len(got.GetOps())-1].GetWhileLoop()
+			if wl.GetLowering() != pb.WhileLoopLowering_WHILE_LOOP_LOWERING_SUBGRAPHS || wl.GetFixedIterations() != 0 ||
+				ruleCount(summary, whileLoopSubgraphsRuleName) != 1 || ruleCount(summary, whileLoopFixedScanRuleName) != 0 {
+				t.Fatalf("got lowering=%v fixed=%d summary=%v, want SUBGRAPHS 0", wl.GetLowering(), wl.GetFixedIterations(), summary)
+			}
+		})
+	}
+
+	t.Run("nested_subgraphs_demotes_fixed_outer_loop", func(t *testing.T) {
+		req := simpleCounterLoopReq(z64(), lt(5), add(1), 0)
+		inner := &pb.FunctionOp{WhileLoop: &pb.WhileLoopOp{
+			CarriedSlots: []uint32{1},
+			Cond:         &pb.FunctionSubgraph{NumInputs: 1, OutputSlots: []uint32{0}},
+			Body:         &pb.FunctionSubgraph{NumInputs: 1, OutputSlots: []uint32{0}},
+		}}
+		body := req.Ops[1].WhileLoop.Body
+		body.Ops, body.OutputSlots = []*pb.FunctionOp{inner, body.Ops[0]}, []uint32{3, 2}
+		got, summary := rewriteDefineFunctionForDevice(req, "tpu:0")
+		outerWL, innerWL := got.GetOps()[1].GetWhileLoop(), got.GetOps()[1].GetWhileLoop().GetBody().GetOps()[0].GetWhileLoop()
+		if outerWL.GetLowering() != pb.WhileLoopLowering_WHILE_LOOP_LOWERING_SUBGRAPHS || outerWL.GetFixedIterations() != 0 ||
+			innerWL.GetLowering() != pb.WhileLoopLowering_WHILE_LOOP_LOWERING_SUBGRAPHS || ruleCount(summary, whileLoopSubgraphsRuleName) != 2 {
+			t.Fatalf("got outer=(%v,%d) inner=%v summary=%v, want both SUBGRAPHS 0", outerWL.GetLowering(), outerWL.GetFixedIterations(), innerWL.GetLowering(), summary)
+		}
+	})
+}
+
+func TestTPUWhileLoop_ExplicitLoweringAndNonTPUDevices(t *testing.T) {
+	t.Run("preserves_explicit_native_and_leaves_nested_dynamic_unspecified", func(t *testing.T) {
+		req := whileLoopGeneratorReq(8, false)
+		req.Ops[1].WhileLoop.Lowering = pb.WhileLoopLowering_WHILE_LOOP_LOWERING_NATIVE
+		body := req.Ops[1].WhileLoop.Body
+		body.Ops = append(body.Ops, &pb.FunctionOp{WhileLoop: &pb.WhileLoopOp{
+			CarriedSlots: []uint32{3},
+			Cond:         &pb.FunctionSubgraph{NumInputs: 1, OutputSlots: []uint32{0}},
+			Body:         &pb.FunctionSubgraph{NumInputs: 1, OutputSlots: []uint32{0}},
+		}})
+		body.OutputSlots[3] = 9
+		if got, summary := rewriteDefineFunctionForDevice(req, "tpu:0"); got != req || len(summary) != 0 {
+			t.Fatalf("expected explicit NATIVE outer with dynamic inner untouched, got same=%v summary=%v", got == req, summary)
+		}
+	})
+
+	t.Run("noop_on_cuda_and_cpu", func(t *testing.T) {
+		req := whileLoopGeneratorReq(8, false)
+		for _, dev := range []string{"cuda", "cuda:0", "cpu", ""} {
+			got, summary := rewriteDefineFunctionForDevice(req, dev)
+			wl := got.GetOps()[1].GetWhileLoop()
+			if wl.GetLowering() != pb.WhileLoopLowering_WHILE_LOOP_LOWERING_UNSPECIFIED || wl.GetFixedIterations() != 0 ||
+				ruleCount(summary, whileLoopFixedScanRuleName) != 0 || ruleCount(summary, whileLoopSubgraphsRuleName) != 0 {
+				t.Fatalf("dev=%q unexpectedly modified lowering=%v fixed=%d summary=%v", dev, wl.GetLowering(), wl.GetFixedIterations(), summary)
+			}
+		}
+	})
+}
