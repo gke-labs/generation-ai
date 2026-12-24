@@ -57,6 +57,10 @@ func (b *hmmGraphBuilder) mm(x, w uint32, dtype string, m, n int64, prov uint32)
 	return b.emit("aten.mm.default", []*pb.OpArg{slotArg(x), slotArg(w)}, nil, testSlotMeta(dtype, m, n), prov)
 }
 
+func (b *hmmGraphBuilder) addmm(bias, x, w uint32, kwargs []*pb.NamedOpArg, dtype string, m, n int64, prov uint32) uint32 {
+	return b.emit("aten.addmm.default", []*pb.OpArg{slotArg(bias), slotArg(x), slotArg(w)}, kwargs, testSlotMeta(dtype, m, n), prov)
+}
+
 func (b *hmmGraphBuilder) mmRelu(x, w uint32, dtype string, m, n int64) uint32 {
 	return b.relu(b.mm(x, w, dtype, m, n, 0), dtype, m, n)
 }
@@ -123,7 +127,8 @@ func evalTestGraph(t *testing.T, req *pb.DefineFunctionRequest, inputs []testTen
 					totalR += p.shape[0]
 					data = append(data, p.data...)
 				}
-				slots = append(slots, testTensor{shape: []int64{totalR, parts[0].shape[1]}, data: data})
+				shape := append([]int64{totalR}, parts[0].shape[1:]...)
+				slots = append(slots, testTensor{shape: shape, data: data})
 			} else {
 				m, totalC := parts[0].shape[0], int64(0)
 				for _, p := range parts {
@@ -146,6 +151,20 @@ func evalTestGraph(t *testing.T, req *pb.DefineFunctionRequest, inputs []testTen
 			for i := range m {
 				for j := range n {
 					sum := 0.0
+					for p := range k {
+						sum += a.data[i*k+p] * b.data[p*n+j]
+					}
+					out[i*n+j] = sum
+				}
+			}
+			slots = append(slots, testTensor{shape: []int64{m, n}, data: out})
+		case "aten.addmm.default":
+			bias, a, b := slots[args[0].GetValueSlot()], slots[args[1].GetValueSlot()], slots[args[2].GetValueSlot()]
+			m, k, n := a.shape[0], a.shape[1], b.shape[1]
+			out := make([]float64, m*n)
+			for i := range m {
+				for j := range n {
+					sum := bias.data[j]
 					for p := range k {
 						sum += a.data[i*k+p] * b.data[p*n+j]
 					}
@@ -521,6 +540,123 @@ func TestRewriteHorizontalMM_SoundRejections(t *testing.T) {
 		}},
 	}
 	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := tc.build()
+			orig := proto.CloneOf(req)
+			got, n := rewriteDefineFunction(req, "cuda:0")
+			if n != 0 || got != req || !proto.Equal(got, orig) {
+				t.Fatalf("expected no rewrite, got n=%d ops=%v", n, opNamesOf(got))
+			}
+		})
+	}
+}
+
+func TestRewriteHorizontalMM_AddMM(t *testing.T) {
+	t.Run("qkv_m_gt_1_cuda_and_tpu", func(t *testing.T) {
+		b := &hmmGraphBuilder{}
+		x := b.dynInput("bfloat16", 2, 4, 6)
+		wq, wk, wv := b.boundInput(101, "bfloat16", 8, 6), b.boundInput(102, "bfloat16", 4, 6), b.boundInput(103, "bfloat16", 5, 6)
+		bq, bk, bv := b.boundInput(201, "bfloat16", 8), b.boundInput(202, "bfloat16", 4), b.boundInput(203, "bfloat16", 5)
+
+		xq := b.emit("aten.view.default", []*pb.OpArg{slotArg(x), intSeqArg(8, 6)}, nil, testSlotMeta("bfloat16", 8, 6), 0)
+		wqt := b.emit("aten.t.default", []*pb.OpArg{slotArg(wq)}, nil, testSlotMeta("bfloat16", 6, 8), 0)
+		q := b.addmm(bq, xq, wqt, nil, "bfloat16", 8, 8, 1)
+
+		xk := b.emit("aten.reshape.default", []*pb.OpArg{slotArg(x), intSeqArg(8, 6)}, nil, testSlotMeta("bfloat16", 8, 6), 0)
+		wkt := b.emit("aten.t.default", []*pb.OpArg{slotArg(wk)}, nil, testSlotMeta("bfloat16", 6, 4), 0)
+		k := b.addmm(bk, xk, wkt, []*pb.NamedOpArg{kwArg("beta", intArg(1)), kwArg("alpha", fltArg(1.0))}, "bfloat16", 8, 4, 2)
+
+		wvt := b.emit("aten.t.default", []*pb.OpArg{slotArg(wv)}, nil, testSlotMeta("bfloat16", 6, 5), 0)
+		v := b.addmm(bv, xq, wvt, nil, "bfloat16", 8, 5, 0)
+
+		req := b.build(q, k, v)
+		orig := proto.CloneOf(req)
+		wantOps := []string{
+			"aten.view.default", "aten.cat.default", "aten.t.default", "aten.cat.default", "aten.addmm.default",
+			"aten.split_with_sizes.default", "aten.contiguous.default", "aten.contiguous.default", "aten.contiguous.default",
+		}
+		inputs := []testTensor{
+			makeTestTensor(1, 2, 4, 6), makeTestTensor(2, 8, 6), makeTestTensor(3, 4, 6), makeTestTensor(4, 5, 6),
+			makeTestTensor(5, 8), makeTestTensor(6, 4), makeTestTensor(7, 5),
+		}
+		for _, dev := range []string{"cuda:0", "tpu:0"} {
+			got, summary := rewriteDefineFunctionForDevice(req, dev)
+			if len(summary) != 1 || summary[0].GetRule() != horizontalMMRuleName || summary[0].GetAppliedCount() != 1 ||
+				!slices.Equal(opNamesOf(got), wantOps) {
+				t.Fatalf("device %q summary=%v ops=%v, want %v", dev, summary, opNamesOf(got), wantOps)
+			}
+			assertGraphEquiv(t, orig, got, inputs)
+		}
+		if got, n := rewriteDefineFunction(req, "cpu"); n != 0 || got != req {
+			t.Fatalf("cpu rewrites = %d, want 0", n)
+		}
+	})
+
+	t.Run("m1_decode_omits_contiguous_and_non_transposed_cat_dim1", func(t *testing.T) {
+		b := &hmmGraphBuilder{}
+		x, vCache := b.dynInput("bfloat16", 1, 6), b.dynInput("bfloat16", 1, 5)
+		wq, wv := b.boundInput(101, "bfloat16", 6, 8), b.boundInput(102, "bfloat16", 6, 5)
+		bq, bv := b.boundInput(201, "bfloat16", 8), b.boundInput(202, "bfloat16", 5)
+		q := b.relu(b.addmm(bq, x, wq, nil, "bfloat16", 1, 8, 1), "bfloat16", 1, 8)
+		v := b.emit("aten.copy_.default", []*pb.OpArg{slotArg(vCache), slotArg(b.addmm(bv, x, wv, nil, "bfloat16", 1, 5, 2))}, nil, testSlotMeta("bfloat16", 1, 5), 0)
+
+		req := b.build(q, v)
+		got, n := rewriteDefineFunction(req, "cuda:0")
+		wantOps := []string{"aten.cat.default", "aten.cat.default", "aten.addmm.default", "aten.split_with_sizes.default", "aten.relu.default", "aten.copy_.default"}
+		if n != 1 || !slices.Equal(opNamesOf(got), wantOps) ||
+			got.GetOps()[0].GetArgs()[1].GetIntVal() != 1 || got.GetOps()[1].GetArgs()[1].GetIntVal() != 0 {
+			t.Fatalf("n=%d ops=%v, want %v", n, opNamesOf(got), wantOps)
+		}
+		assertGraphEquiv(t, req, got, []testTensor{
+			makeTestTensor(1, 1, 6), makeTestTensor(2, 1, 5),
+			makeTestTensor(3, 6, 8), makeTestTensor(4, 6, 5), makeTestTensor(5, 8), makeTestTensor(6, 5),
+		})
+	})
+
+	rejects := []struct {
+		name  string
+		build func() *pb.DefineFunctionRequest
+	}{
+		{"non-unit beta", func() *pb.DefineFunctionRequest {
+			b, x, w0, w1 := makeBoundPair("bfloat16", 4, 6, 8)
+			b0, b1 := b.boundInput(3, "bfloat16", 8), b.boundInput(4, "bfloat16", 8)
+			return b.build(b.addmm(b0, x, w0, []*pb.NamedOpArg{kwArg("beta", intArg(2))}, "bfloat16", 4, 8, 0), b.addmm(b1, x, w1, nil, "bfloat16", 4, 8, 0))
+		}},
+		{"non-unit alpha", func() *pb.DefineFunctionRequest {
+			b, x, w0, w1 := makeBoundPair("bfloat16", 4, 6, 8)
+			b0, b1 := b.boundInput(3, "bfloat16", 8), b.boundInput(4, "bfloat16", 8)
+			return b.build(b.addmm(b0, x, w0, []*pb.NamedOpArg{kwArg("alpha", fltArg(0.5))}, "bfloat16", 4, 8, 0), b.addmm(b1, x, w1, nil, "bfloat16", 4, 8, 0))
+		}},
+		{"non-1D 2D bias", func() *pb.DefineFunctionRequest {
+			b, x, w0, w1 := makeBoundPair("bfloat16", 4, 6, 8)
+			b0, b1 := b.boundInput(3, "bfloat16", 1, 8), b.boundInput(4, "bfloat16", 1, 8)
+			return b.build(b.addmm(b0, x, w0, nil, "bfloat16", 4, 8, 0), b.addmm(b1, x, w1, nil, "bfloat16", 4, 8, 0))
+		}},
+		{"broadcast scalar-1D bias width != N", func() *pb.DefineFunctionRequest {
+			b, x, w0, w1 := makeBoundPair("bfloat16", 4, 6, 8)
+			b0, b1 := b.boundInput(3, "bfloat16", 1), b.boundInput(4, "bfloat16", 8)
+			return b.build(b.addmm(b0, x, w0, nil, "bfloat16", 4, 8, 0), b.addmm(b1, x, w1, nil, "bfloat16", 4, 8, 0))
+		}},
+		{"non-bound dynamic bias", func() *pb.DefineFunctionRequest {
+			b := &hmmGraphBuilder{}
+			x, b0 := b.dynInput("bfloat16", 4, 6), b.dynInput("bfloat16", 8)
+			w0, w1, b1 := b.boundInput(1, "bfloat16", 6, 8), b.boundInput(2, "bfloat16", 6, 8), b.boundInput(4, "bfloat16", 8)
+			return b.build(b.addmm(b0, x, w0, nil, "bfloat16", 4, 8, 0), b.addmm(b1, x, w1, nil, "bfloat16", 4, 8, 0))
+		}},
+		{"mutated bound bias", func() *pb.DefineFunctionRequest {
+			b, x, w0, w1 := makeBoundPair("bfloat16", 4, 6, 8)
+			b0, b1 := b.boundInput(3, "bfloat16", 8), b.boundInput(4, "bfloat16", 8)
+			y0, y1 := b.addmm(b0, x, w0, nil, "bfloat16", 4, 8, 0), b.addmm(b1, x, w1, nil, "bfloat16", 4, 8, 0)
+			_ = b.emit("aten.zero_.default", []*pb.OpArg{slotArg(b0)}, nil, testSlotMeta("bfloat16", 8), 0)
+			return b.build(y0, y1)
+		}},
+		{"mixed addmm and mm do not fuse", func() *pb.DefineFunctionRequest {
+			b, x, w0, w1 := makeBoundPair("bfloat16", 4, 6, 8)
+			b0 := b.boundInput(3, "bfloat16", 8)
+			return b.build(b.addmm(b0, x, w0, nil, "bfloat16", 4, 8, 0), b.mm(x, w1, "bfloat16", 4, 8, 0))
+		}},
+	}
+	for _, tc := range rejects {
 		t.Run(tc.name, func(t *testing.T) {
 			req := tc.build()
 			orig := proto.CloneOf(req)

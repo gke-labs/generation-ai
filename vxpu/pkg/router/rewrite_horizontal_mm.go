@@ -27,12 +27,12 @@ const horizontalMMRuleName = "horizontal_mm"
 func init() {
 	registerRewriteRule(ssaRewriteRule{
 		name: horizontalMMRuleName, priority: 10, devices: []string{"cuda", "tpu"},
-		opNames: []string{"aten.mm.default"}, match: matchHorizontalMM,
+		opNames: []string{"aten.mm.default", "aten.addmm.default"}, match: matchHorizontalMM,
 	})
 }
 
 type horizontalMMMember struct {
-	// node is the pure aten.mm.default SSA node in the fused group.
+	// node is the pure aten.mm.default or aten.addmm.default SSA node in the fused group.
 	node *ssaNode
 	// baseSlot is the peeled activation source slot shared across the group.
 	baseSlot uint32
@@ -40,6 +40,10 @@ type horizontalMMMember struct {
 	x2dSlot uint32
 	// wSlot is the [K, N] RHS operand slot read by node.
 	wSlot uint32
+	// biasSlot is the 1D [N] bias operand slot when hasBias is true.
+	biasSlot uint32
+	// hasBias reports whether node is an aten.addmm.default projection.
+	hasBias bool
 	// rawWeight is the pre-transpose [N, K] weight slot when hasRawWeight is true.
 	rawWeight uint32
 	// hasRawWeight reports whether wSlot is a pure 2D transpose of rawWeight.
@@ -48,17 +52,17 @@ type horizontalMMMember struct {
 	n int64
 }
 
-// matchHorizontalMM fuses sibling aten.mm.default projections that share an
-// activation input. It stays in plain Go instead of a +ssa:rule struct because
-// its seed is a single aten.mm.default while the pass performs unbounded N-way
-// sibling grouping, arbitrary-depth bound-weight reachability, and joint
-// multi-member anchor scheduling.
+// matchHorizontalMM fuses sibling aten.mm.default or aten.addmm.default
+// projections that share an activation input. It stays in plain Go instead of a
+// +ssa:rule struct because its seed is a single projection while the pass
+// performs unbounded N-way sibling grouping, arbitrary-depth bound-weight
+// reachability, and joint multi-member anchor scheduling.
 func matchHorizontalMM(g *ssaGraph, seed *ssaNode) *ssaRewrite {
 	if len(g.req.GetBoundInputHandles()) == 0 || hasWhileLoop(g.req.GetOps()) {
 		return nil
 	}
 	first, mDim, kDim, dtype, ok := parseHorizontalMM(g, seed)
-	if !ok || !derivesFromBoundWeights(g, first.wSlot) || (mDim == 1 && !sharedSplitOutputSafe(g, first.node.outputs[0])) {
+	if !ok || !boundInputsValid(g, first) || (mDim == 1 && !sharedSplitOutputSafe(g, first.node.outputs[0])) {
 		return nil
 	}
 	cands := findSiblingMMs(g, first.baseSlot, seed)
@@ -67,7 +71,7 @@ func matchHorizontalMM(g *ssaGraph, seed *ssaNode) *ssaRewrite {
 	for _, u := range cands {
 		cand, cm, ck, cdt, ok := parseHorizontalMM(g, u)
 		if !ok || cand.baseSlot != first.baseSlot || cm != mDim || ck != kDim || cdt != dtype ||
-			cand.n > math.MaxInt64-sumN || !derivesFromBoundWeights(g, cand.wSlot) ||
+			cand.n > math.MaxInt64-sumN || !boundInputsValid(g, cand) ||
 			(cm == 1 && !sharedSplitOutputSafe(g, cand.node.outputs[0])) {
 			continue
 		}
@@ -86,8 +90,17 @@ func matchHorizontalMM(g *ssaGraph, seed *ssaNode) *ssaRewrite {
 	return emitHorizontalMM(g, anchor, x2d, mDim, kDim, sumN, dtype, group, useT)
 }
 
+func boundInputsValid(g *ssaGraph, mem horizontalMMMember) bool {
+	return derivesFromBoundWeights(g, mem.wSlot) && (!mem.hasBias || derivesFromBoundWeights(g, mem.biasSlot))
+}
+
 func emitHorizontalMM(g *ssaGraph, anchor *ssaNode, x2d uint32, mDim, kDim, sumN int64, dtype string, group []horizontalMMMember, useT bool) *ssaRewrite {
+	hasBias := group[0].hasBias
 	mmNodes, catArgs := make([]*ssaNode, len(group)), make([]*pb.OpArg, len(group))
+	var biasCatArgs []*pb.OpArg
+	if hasBias {
+		biasCatArgs = make([]*pb.OpArg, len(group))
+	}
 	splitSizes, outMetas := make([]*pb.OpArg, len(group)), make([]*pb.SlotMeta, len(group))
 	for i, mem := range group {
 		mmNodes[i], splitSizes[i], outMetas[i] = mem.node, intOpArg(mem.n), g.meta(mem.node.outputs[0])
@@ -95,6 +108,9 @@ func emitHorizontalMM(g *ssaGraph, anchor *ssaNode, x2d uint32, mDim, kDim, sumN
 			catArgs[i] = opSlotArg(mem.rawWeight)
 		} else {
 			catArgs[i] = opSlotArg(mem.wSlot)
+		}
+		if hasBias {
+			biasCatArgs[i] = opSlotArg(mem.biasSlot)
 		}
 	}
 	prov, rw := firstProvenance(mmNodes...), g.newRewrite(anchor, mmNodes...)
@@ -110,7 +126,13 @@ func emitHorizontalMM(g *ssaGraph, anchor *ssaNode, x2d uint32, mDim, kDim, sumN
 	} else {
 		wFused = rw.emit(&pb.FunctionOp{Op: "aten.cat.default", Args: []*pb.OpArg{seq(catArgs), intOpArg(1)}, ProvenanceId: prov}, &pb.SlotMeta{Shape: []int64{kDim, sumN}, Dtype: dtype})[0]
 	}
-	yFused := rw.emit(&pb.FunctionOp{Op: "aten.mm.default", Args: []*pb.OpArg{opSlotArg(x2d), opSlotArg(wFused)}, ProvenanceId: prov}, &pb.SlotMeta{Shape: []int64{mDim, sumN}, Dtype: dtype})[0]
+	var yFused uint32
+	if hasBias {
+		bFused := rw.emit(&pb.FunctionOp{Op: "aten.cat.default", Args: []*pb.OpArg{seq(biasCatArgs), intOpArg(0)}, ProvenanceId: prov}, &pb.SlotMeta{Shape: []int64{sumN}, Dtype: dtype})[0]
+		yFused = rw.emit(&pb.FunctionOp{Op: "aten.addmm.default", Args: []*pb.OpArg{opSlotArg(bFused), opSlotArg(x2d), opSlotArg(wFused)}, ProvenanceId: prov}, &pb.SlotMeta{Shape: []int64{mDim, sumN}, Dtype: dtype})[0]
+	} else {
+		yFused = rw.emit(&pb.FunctionOp{Op: "aten.mm.default", Args: []*pb.OpArg{opSlotArg(x2d), opSlotArg(wFused)}, ProvenanceId: prov}, &pb.SlotMeta{Shape: []int64{mDim, sumN}, Dtype: dtype})[0]
+	}
 	splits := rw.emit(&pb.FunctionOp{Op: "aten.split_with_sizes.default", UnpackOutputs: uint32(len(group)), Args: []*pb.OpArg{opSlotArg(yFused), seq(splitSizes), intOpArg(1)}, ProvenanceId: prov}, outMetas...)
 	for i, mem := range group {
 		out := splits[i]
@@ -126,7 +148,17 @@ func emitHorizontalMM(g *ssaGraph, anchor *ssaNode, x2d uint32, mDim, kDim, sumN
 }
 
 func parseHorizontalMM(g *ssaGraph, node *ssaNode) (horizontalMMMember, int64, int64, string, bool) {
-	lhs, rhs, ok := matchBinaryOp(node.op, "aten.mm.default")
+	var lhs, rhs, bias uint32
+	var hasBias, ok bool
+	switch node.op.GetOp() {
+	case "aten.mm.default":
+		lhs, rhs, ok = matchBinaryOp(node.op, "aten.mm.default")
+	case "aten.addmm.default":
+		bias, lhs, rhs, ok = matchUnitAddMM(node.op)
+		hasBias = ok
+	default:
+		return horizontalMMMember{}, 0, 0, "", false
+	}
 	if !ok {
 		return horizontalMMMember{}, 0, 0, "", false
 	}
@@ -139,9 +171,37 @@ func parseHorizontalMM(g *ssaGraph, node *ssaNode) (horizontalMMMember, int64, i
 		m <= 0 || k <= 0 || n <= 0 || wk != k || om.GetShape()[0] != m || om.GetShape()[1] != n {
 		return horizontalMMMember{}, 0, 0, "", false
 	}
+	if hasBias {
+		bm := g.meta(bias)
+		if !validMeta(bm, 1) || bm.GetDtype() != dtype || bm.GetShape()[0] != n {
+			return horizontalMMMember{}, 0, 0, "", false
+		}
+	}
 	baseSlot, x2dSlot := peelActivation2D(g, lhs, node, m, k, dtype)
 	rawWeight, hasRaw := matchTranspose2D(g, rhs, n, k, dtype)
-	return horizontalMMMember{node: node, baseSlot: baseSlot, x2dSlot: x2dSlot, wSlot: rhs, rawWeight: rawWeight, hasRawWeight: hasRaw, n: n}, m, k, dtype, true
+	return horizontalMMMember{
+		node: node, baseSlot: baseSlot, x2dSlot: x2dSlot, wSlot: rhs,
+		biasSlot: bias, hasBias: hasBias, rawWeight: rawWeight, hasRawWeight: hasRaw, n: n,
+	}, m, k, dtype, true
+}
+
+func matchUnitAddMM(op *pb.FunctionOp) (uint32, uint32, uint32, bool) {
+	a, ok := bindOp(op, "aten.addmm.default", 0, "self", "mat1", "mat2", "beta", "alpha")
+	if !ok {
+		return 0, 0, 0, false
+	}
+	b, okB := argSlot(a[0])
+	lhs, okL := argSlot(a[1])
+	rhs, okR := argSlot(a[2])
+	return b, lhs, rhs, okB && okL && okR && isDefaultUnitScale(a[3]) && isDefaultUnitScale(a[4])
+}
+
+func isDefaultUnitScale(a *pb.OpArg) bool {
+	if a == nil {
+		return true
+	}
+	fv, okF := a.GetKind().(*pb.OpArg_FloatVal)
+	return argIntEq(a, 1) || (okF && fv.FloatVal == 1)
 }
 
 func peelActivation2D(g *ssaGraph, lhs uint32, at *ssaNode, m, k int64, dtype string) (uint32, uint32) {
@@ -205,7 +265,7 @@ func findSiblingMMs(g *ssaGraph, baseSlot uint32, seed *ssaNode) []*ssaNode {
 			if !g.noBarrierBetween(u, seed) {
 				continue
 			}
-			if u.op.GetOp() == "aten.mm.default" && u.idx > seed.idx && !seenMM[u.idx] {
+			if u.op.GetOp() == seed.op.GetOp() && u.idx > seed.idx && !seenMM[u.idx] {
 				seenMM[u.idx], mms = true, append(mms, u)
 			} else if len(u.outputs) == 1 && isActivationPeelStep(g, u, cur, u.outputs[0]) && !seenSlot[u.outputs[0]] {
 				seenSlot[u.outputs[0]], queue = true, append(queue, u.outputs[0])
@@ -419,6 +479,9 @@ func pickHorizontalMMAnchor(g *ssaGraph, x2d uint32, group []horizontalMMMember,
 			wIn = mem.rawWeight
 		}
 		minAnchor = max(minAnchor, g.slots[wIn].producer+1)
+		if mem.hasBias {
+			minAnchor = max(minAnchor, g.slots[mem.biasSlot].producer+1)
+		}
 		for _, u := range g.uses(mem.node.outputs[0]) {
 			maxAnchor = min(maxAnchor, u.idx)
 		}
