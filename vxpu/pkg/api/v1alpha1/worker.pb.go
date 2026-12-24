@@ -102,6 +102,65 @@ func (WhileLoopLowering) EnumDescriptor() ([]byte, []int) {
 	return file_proto_worker_proto_rawDescGZIP(), []int{0}
 }
 
+// SpeculationDrafter instructs TensorWorker which drafting strategy to run for
+// a WhileLoopSpeculationPlan.
+type SpeculationDrafter int32
+
+const (
+	// SPECULATION_DRAFTER_UNSPECIFIED defaults to SPECULATION_DRAFTER_NGRAM so
+	// plans that omit drafter keep prompt and output n-gram suffix drafting.
+	SpeculationDrafter_SPECULATION_DRAFTER_UNSPECIFIED SpeculationDrafter = 0
+	// SPECULATION_DRAFTER_NGRAM proposes draft continuations by matching the
+	// longest recent suffix in the active prompt and output token history.
+	SpeculationDrafter_SPECULATION_DRAFTER_NGRAM SpeculationDrafter = 1
+	// SPECULATION_DRAFTER_MARKOV prefers an exact n-gram suffix match in the
+	// active history and falls back to a bounded online variable-order Markov
+	// transition table updated from accepted tokens across invocations of the
+	// function.
+	SpeculationDrafter_SPECULATION_DRAFTER_MARKOV SpeculationDrafter = 2
+)
+
+// Enum value maps for SpeculationDrafter.
+var (
+	SpeculationDrafter_name = map[int32]string{
+		0: "SPECULATION_DRAFTER_UNSPECIFIED",
+		1: "SPECULATION_DRAFTER_NGRAM",
+		2: "SPECULATION_DRAFTER_MARKOV",
+	}
+	SpeculationDrafter_value = map[string]int32{
+		"SPECULATION_DRAFTER_UNSPECIFIED": 0,
+		"SPECULATION_DRAFTER_NGRAM":       1,
+		"SPECULATION_DRAFTER_MARKOV":      2,
+	}
+)
+
+func (x SpeculationDrafter) Enum() *SpeculationDrafter {
+	p := new(SpeculationDrafter)
+	*p = x
+	return p
+}
+
+func (x SpeculationDrafter) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SpeculationDrafter) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_worker_proto_enumTypes[1].Descriptor()
+}
+
+func (SpeculationDrafter) Type() protoreflect.EnumType {
+	return &file_proto_worker_proto_enumTypes[1]
+}
+
+func (x SpeculationDrafter) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SpeculationDrafter.Descriptor instead.
+func (SpeculationDrafter) EnumDescriptor() ([]byte, []int) {
+	return file_proto_worker_proto_rawDescGZIP(), []int{1}
+}
+
 // FunctionCompileStatus reports the compilation outcome observed for a session
 // function.
 type FunctionCompileStatus int32
@@ -154,11 +213,11 @@ func (x FunctionCompileStatus) String() string {
 }
 
 func (FunctionCompileStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_worker_proto_enumTypes[1].Descriptor()
+	return file_proto_worker_proto_enumTypes[2].Descriptor()
 }
 
 func (FunctionCompileStatus) Type() protoreflect.EnumType {
-	return &file_proto_worker_proto_enumTypes[1]
+	return &file_proto_worker_proto_enumTypes[2]
 }
 
 func (x FunctionCompileStatus) Number() protoreflect.EnumNumber {
@@ -167,7 +226,7 @@ func (x FunctionCompileStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use FunctionCompileStatus.Descriptor instead.
 func (FunctionCompileStatus) EnumDescriptor() ([]byte, []int) {
-	return file_proto_worker_proto_rawDescGZIP(), []int{1}
+	return file_proto_worker_proto_rawDescGZIP(), []int{2}
 }
 
 // MemoryTier identifies a storage tier managed by TensorWorker.
@@ -224,11 +283,11 @@ func (x MemoryTier) String() string {
 }
 
 func (MemoryTier) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_worker_proto_enumTypes[2].Descriptor()
+	return file_proto_worker_proto_enumTypes[3].Descriptor()
 }
 
 func (MemoryTier) Type() protoreflect.EnumType {
-	return &file_proto_worker_proto_enumTypes[2]
+	return &file_proto_worker_proto_enumTypes[3]
 }
 
 func (x MemoryTier) Number() protoreflect.EnumNumber {
@@ -237,7 +296,7 @@ func (x MemoryTier) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MemoryTier.Descriptor instead.
 func (MemoryTier) EnumDescriptor() ([]byte, []int) {
-	return file_proto_worker_proto_rawDescGZIP(), []int{2}
+	return file_proto_worker_proto_rawDescGZIP(), []int{3}
 }
 
 // MeshSpec configures an XLA SPMD device mesh for a multi-chip TPU session.
@@ -2568,10 +2627,11 @@ func (x *FunctionSubgraph) GetSlotMeta() []*SlotMeta {
 
 // WhileLoopSpeculationPlan carries a planner-verified multi-token verification
 // subgraph and slot bindings so TensorWorker can accelerate a single-token
-// autoregressive WhileLoopOp with lossless n-gram speculative decoding. The Go
-// router verifies all structural soundness checks and selects draft depths; the
-// worker executes this plan verbatim when the active draft depth is positive
-// and falls back to the original WhileLoopOp body otherwise.
+// autoregressive WhileLoopOp with lossless speculative decoding. The Go router
+// verifies all structural soundness checks and selects draft depths and the
+// drafter strategy; the worker executes this plan verbatim when the active
+// draft depth is positive and falls back to the original WhileLoopOp body
+// otherwise.
 type WhileLoopSpeculationPlan struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// VerifyBody is the planner-synthesized multi-token target verification
@@ -2647,8 +2707,12 @@ type WhileLoopSpeculationPlan struct {
 	// OutputTokensInplace reports whether the original loop body updates the
 	// output token buffer in place rather than functionally.
 	OutputTokensInplace bool `protobuf:"varint,21,opt,name=output_tokens_inplace,json=outputTokensInplace,proto3" json:"output_tokens_inplace,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Drafter selects the drafting strategy executed by TensorWorker. When
+	// SPECULATION_DRAFTER_UNSPECIFIED, TensorWorker uses
+	// SPECULATION_DRAFTER_NGRAM.
+	Drafter       SpeculationDrafter `protobuf:"varint,22,opt,name=drafter,proto3,enum=vxpu.SpeculationDrafter" json:"drafter,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *WhileLoopSpeculationPlan) Reset() {
@@ -2826,6 +2890,13 @@ func (x *WhileLoopSpeculationPlan) GetOutputTokensInplace() bool {
 		return x.OutputTokensInplace
 	}
 	return false
+}
+
+func (x *WhileLoopSpeculationPlan) GetDrafter() SpeculationDrafter {
+	if x != nil {
+		return x.Drafter
+	}
+	return SpeculationDrafter_SPECULATION_DRAFTER_UNSPECIFIED
 }
 
 // WhileLoopOp describes a structured while loop inside a DefineFunction op
@@ -7007,7 +7078,7 @@ const file_proto_worker_proto_rawDesc = "" +
 	"num_inputs\x18\x01 \x01(\rR\tnumInputs\x12\"\n" +
 	"\x03ops\x18\x02 \x03(\v2\x10.vxpu.FunctionOpR\x03ops\x12!\n" +
 	"\foutput_slots\x18\x03 \x03(\rR\voutputSlots\x12+\n" +
-	"\tslot_meta\x18\x04 \x03(\v2\x0e.vxpu.SlotMetaR\bslotMeta\"\xd0\a\n" +
+	"\tslot_meta\x18\x04 \x03(\v2\x0e.vxpu.SlotMetaR\bslotMeta\"\x84\b\n" +
 	"\x18WhileLoopSpeculationPlan\x127\n" +
 	"\vverify_body\x18\x01 \x01(\v2\x16.vxpu.FunctionSubgraphR\n" +
 	"verifyBody\x12&\n" +
@@ -7032,7 +7103,8 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\fsample_guard\x18\x12 \x01(\v2\x16.vxpu.FunctionSubgraphR\vsampleGuard\x124\n" +
 	"\x16verify_carried_indices\x18\x13 \x03(\rR\x14verifyCarriedIndices\x128\n" +
 	"\x18verify_invariant_indices\x18\x14 \x03(\rR\x16verifyInvariantIndices\x122\n" +
-	"\x15output_tokens_inplace\x18\x15 \x01(\bR\x13outputTokensInplace\"\xfc\x02\n" +
+	"\x15output_tokens_inplace\x18\x15 \x01(\bR\x13outputTokensInplace\x122\n" +
+	"\adrafter\x18\x16 \x01(\x0e2\x18.vxpu.SpeculationDrafterR\adrafter\"\xfc\x02\n" +
 	"\vWhileLoopOp\x12*\n" +
 	"\x04cond\x18\x01 \x01(\v2\x16.vxpu.FunctionSubgraphR\x04cond\x12*\n" +
 	"\x04body\x18\x02 \x01(\v2\x16.vxpu.FunctionSubgraphR\x04body\x12#\n" +
@@ -7340,7 +7412,11 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\x1fWHILE_LOOP_LOWERING_UNSPECIFIED\x10\x00\x12!\n" +
 	"\x1dWHILE_LOOP_LOWERING_SUBGRAPHS\x10\x01\x12\x1c\n" +
 	"\x18WHILE_LOOP_LOWERING_SCAN\x10\x02\x12\x1e\n" +
-	"\x1aWHILE_LOOP_LOWERING_NATIVE\x10\x03*\xe0\x01\n" +
+	"\x1aWHILE_LOOP_LOWERING_NATIVE\x10\x03*x\n" +
+	"\x12SpeculationDrafter\x12#\n" +
+	"\x1fSPECULATION_DRAFTER_UNSPECIFIED\x10\x00\x12\x1d\n" +
+	"\x19SPECULATION_DRAFTER_NGRAM\x10\x01\x12\x1e\n" +
+	"\x1aSPECULATION_DRAFTER_MARKOV\x10\x02*\xe0\x01\n" +
 	"\x15FunctionCompileStatus\x12'\n" +
 	"#FUNCTION_COMPILE_STATUS_UNSPECIFIED\x10\x00\x12$\n" +
 	" FUNCTION_COMPILE_STATUS_DISABLED\x10\x01\x12&\n" +
@@ -7387,211 +7463,213 @@ func file_proto_worker_proto_rawDescGZIP() []byte {
 	return file_proto_worker_proto_rawDescData
 }
 
-var file_proto_worker_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
+var file_proto_worker_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
 var file_proto_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 79)
 var file_proto_worker_proto_goTypes = []any{
 	(WhileLoopLowering)(0),               // 0: vxpu.WhileLoopLowering
-	(FunctionCompileStatus)(0),           // 1: vxpu.FunctionCompileStatus
-	(MemoryTier)(0),                      // 2: vxpu.MemoryTier
-	(*MeshSpec)(nil),                     // 3: vxpu.MeshSpec
-	(*TensorMeta)(nil),                   // 4: vxpu.TensorMeta
-	(*CreateSessionRequest)(nil),         // 5: vxpu.CreateSessionRequest
-	(*DeviceProperties)(nil),             // 6: vxpu.DeviceProperties
-	(*CreateSessionResponse)(nil),        // 7: vxpu.CreateSessionResponse
-	(*CloseSessionRequest)(nil),          // 8: vxpu.CloseSessionRequest
-	(*CloseSessionResponse)(nil),         // 9: vxpu.CloseSessionResponse
-	(*PutTensorRequest)(nil),             // 10: vxpu.PutTensorRequest
-	(*PutTensorResponse)(nil),            // 11: vxpu.PutTensorResponse
-	(*GetTensorRequest)(nil),             // 12: vxpu.GetTensorRequest
-	(*GetTensorResponse)(nil),            // 13: vxpu.GetTensorResponse
-	(*OpArg)(nil),                        // 14: vxpu.OpArg
-	(*OpArgList)(nil),                    // 15: vxpu.OpArgList
-	(*NamedOpArg)(nil),                   // 16: vxpu.NamedOpArg
-	(*RunOpRequest)(nil),                 // 17: vxpu.RunOpRequest
-	(*OpResult)(nil),                     // 18: vxpu.OpResult
-	(*OpResultList)(nil),                 // 19: vxpu.OpResultList
-	(*RunOpResponse)(nil),                // 20: vxpu.RunOpResponse
-	(*BatchOp)(nil),                      // 21: vxpu.BatchOp
-	(*RunOpsRequest)(nil),                // 22: vxpu.RunOpsRequest
-	(*RunOpsResponse)(nil),               // 23: vxpu.RunOpsResponse
-	(*FreeTensorsRequest)(nil),           // 24: vxpu.FreeTensorsRequest
-	(*FreeTensorsResponse)(nil),          // 25: vxpu.FreeTensorsResponse
-	(*SyncRequest)(nil),                  // 26: vxpu.SyncRequest
-	(*SyncResponse)(nil),                 // 27: vxpu.SyncResponse
-	(*SlotMeta)(nil),                     // 28: vxpu.SlotMeta
-	(*ModuleScope)(nil),                  // 29: vxpu.ModuleScope
-	(*OpProvenance)(nil),                 // 30: vxpu.OpProvenance
-	(*FunctionProvenance)(nil),           // 31: vxpu.FunctionProvenance
-	(*FunctionSubgraph)(nil),             // 32: vxpu.FunctionSubgraph
-	(*WhileLoopSpeculationPlan)(nil),     // 33: vxpu.WhileLoopSpeculationPlan
-	(*WhileLoopOp)(nil),                  // 34: vxpu.WhileLoopOp
-	(*FunctionOp)(nil),                   // 35: vxpu.FunctionOp
-	(*DefineFunctionRequest)(nil),        // 36: vxpu.DefineFunctionRequest
-	(*DefineFunctionResponse)(nil),       // 37: vxpu.DefineFunctionResponse
-	(*SpeculationRunStats)(nil),          // 38: vxpu.SpeculationRunStats
-	(*CallFunctionRequest)(nil),          // 39: vxpu.CallFunctionRequest
-	(*CallFunctionResponse)(nil),         // 40: vxpu.CallFunctionResponse
-	(*LoadCompiledFunctionRequest)(nil),  // 41: vxpu.LoadCompiledFunctionRequest
-	(*LoadCompiledFunctionResponse)(nil), // 42: vxpu.LoadCompiledFunctionResponse
-	(*FreeFunctionsRequest)(nil),         // 43: vxpu.FreeFunctionsRequest
-	(*FreeFunctionsResponse)(nil),        // 44: vxpu.FreeFunctionsResponse
-	(*WeightBlob)(nil),                   // 45: vxpu.WeightBlob
-	(*NamedTensorMeta)(nil),              // 46: vxpu.NamedTensorMeta
-	(*FunctionInfo)(nil),                 // 47: vxpu.FunctionInfo
-	(*LoadModelWeightsRequest)(nil),      // 48: vxpu.LoadModelWeightsRequest
-	(*LoadModelWeightsResponse)(nil),     // 49: vxpu.LoadModelWeightsResponse
-	(*GetSessionStatsRequest)(nil),       // 50: vxpu.GetSessionStatsRequest
-	(*FunctionStatsInfo)(nil),            // 51: vxpu.FunctionStatsInfo
-	(*TierOccupancyInfo)(nil),            // 52: vxpu.TierOccupancyInfo
-	(*GetSessionStatsResponse)(nil),      // 53: vxpu.GetSessionStatsResponse
-	(*MemoryTierInfo)(nil),               // 54: vxpu.MemoryTierInfo
-	(*GetWorkerStatusRequest)(nil),       // 55: vxpu.GetWorkerStatusRequest
-	(*GetWorkerStatusResponse)(nil),      // 56: vxpu.GetWorkerStatusResponse
-	(*NamedTensorHandle)(nil),            // 57: vxpu.NamedTensorHandle
-	(*ArtifactFile)(nil),                 // 58: vxpu.ArtifactFile
-	(*ArtifactAnnotation)(nil),           // 59: vxpu.ArtifactAnnotation
-	(*SaveModelWeightsRequest)(nil),      // 60: vxpu.SaveModelWeightsRequest
-	(*SaveModelWeightsResponse)(nil),     // 61: vxpu.SaveModelWeightsResponse
-	(*ShardTensorRequest)(nil),           // 62: vxpu.ShardTensorRequest
-	(*ShardTensorResponse)(nil),          // 63: vxpu.ShardTensorResponse
-	(*StreamOpen)(nil),                   // 64: vxpu.StreamOpen
-	(*StreamInternOp)(nil),               // 65: vxpu.StreamInternOp
-	(*StreamPutTensor)(nil),              // 66: vxpu.StreamPutTensor
-	(*StreamRunOp)(nil),                  // 67: vxpu.StreamRunOp
-	(*StreamRunOpsBatch)(nil),            // 68: vxpu.StreamRunOpsBatch
-	(*StreamFreeHandles)(nil),            // 69: vxpu.StreamFreeHandles
-	(*StreamCallFunction)(nil),           // 70: vxpu.StreamCallFunction
-	(*StreamGetTensor)(nil),              // 71: vxpu.StreamGetTensor
-	(*StreamSync)(nil),                   // 72: vxpu.StreamSync
-	(*StreamRequest)(nil),                // 73: vxpu.StreamRequest
-	(*StreamOpened)(nil),                 // 74: vxpu.StreamOpened
-	(*FunctionSpeculationUpdate)(nil),    // 75: vxpu.FunctionSpeculationUpdate
-	(*StreamGetTensorReply)(nil),         // 76: vxpu.StreamGetTensorReply
-	(*StreamSyncReply)(nil),              // 77: vxpu.StreamSyncReply
-	(*StreamErrorReply)(nil),             // 78: vxpu.StreamErrorReply
-	(*StreamResponse)(nil),               // 79: vxpu.StreamResponse
-	(*FunctionRewriteRuleInfo)(nil),      // 80: vxpu.FunctionRewriteRuleInfo
-	(*FunctionTraceArtifact)(nil),        // 81: vxpu.FunctionTraceArtifact
+	(SpeculationDrafter)(0),              // 1: vxpu.SpeculationDrafter
+	(FunctionCompileStatus)(0),           // 2: vxpu.FunctionCompileStatus
+	(MemoryTier)(0),                      // 3: vxpu.MemoryTier
+	(*MeshSpec)(nil),                     // 4: vxpu.MeshSpec
+	(*TensorMeta)(nil),                   // 5: vxpu.TensorMeta
+	(*CreateSessionRequest)(nil),         // 6: vxpu.CreateSessionRequest
+	(*DeviceProperties)(nil),             // 7: vxpu.DeviceProperties
+	(*CreateSessionResponse)(nil),        // 8: vxpu.CreateSessionResponse
+	(*CloseSessionRequest)(nil),          // 9: vxpu.CloseSessionRequest
+	(*CloseSessionResponse)(nil),         // 10: vxpu.CloseSessionResponse
+	(*PutTensorRequest)(nil),             // 11: vxpu.PutTensorRequest
+	(*PutTensorResponse)(nil),            // 12: vxpu.PutTensorResponse
+	(*GetTensorRequest)(nil),             // 13: vxpu.GetTensorRequest
+	(*GetTensorResponse)(nil),            // 14: vxpu.GetTensorResponse
+	(*OpArg)(nil),                        // 15: vxpu.OpArg
+	(*OpArgList)(nil),                    // 16: vxpu.OpArgList
+	(*NamedOpArg)(nil),                   // 17: vxpu.NamedOpArg
+	(*RunOpRequest)(nil),                 // 18: vxpu.RunOpRequest
+	(*OpResult)(nil),                     // 19: vxpu.OpResult
+	(*OpResultList)(nil),                 // 20: vxpu.OpResultList
+	(*RunOpResponse)(nil),                // 21: vxpu.RunOpResponse
+	(*BatchOp)(nil),                      // 22: vxpu.BatchOp
+	(*RunOpsRequest)(nil),                // 23: vxpu.RunOpsRequest
+	(*RunOpsResponse)(nil),               // 24: vxpu.RunOpsResponse
+	(*FreeTensorsRequest)(nil),           // 25: vxpu.FreeTensorsRequest
+	(*FreeTensorsResponse)(nil),          // 26: vxpu.FreeTensorsResponse
+	(*SyncRequest)(nil),                  // 27: vxpu.SyncRequest
+	(*SyncResponse)(nil),                 // 28: vxpu.SyncResponse
+	(*SlotMeta)(nil),                     // 29: vxpu.SlotMeta
+	(*ModuleScope)(nil),                  // 30: vxpu.ModuleScope
+	(*OpProvenance)(nil),                 // 31: vxpu.OpProvenance
+	(*FunctionProvenance)(nil),           // 32: vxpu.FunctionProvenance
+	(*FunctionSubgraph)(nil),             // 33: vxpu.FunctionSubgraph
+	(*WhileLoopSpeculationPlan)(nil),     // 34: vxpu.WhileLoopSpeculationPlan
+	(*WhileLoopOp)(nil),                  // 35: vxpu.WhileLoopOp
+	(*FunctionOp)(nil),                   // 36: vxpu.FunctionOp
+	(*DefineFunctionRequest)(nil),        // 37: vxpu.DefineFunctionRequest
+	(*DefineFunctionResponse)(nil),       // 38: vxpu.DefineFunctionResponse
+	(*SpeculationRunStats)(nil),          // 39: vxpu.SpeculationRunStats
+	(*CallFunctionRequest)(nil),          // 40: vxpu.CallFunctionRequest
+	(*CallFunctionResponse)(nil),         // 41: vxpu.CallFunctionResponse
+	(*LoadCompiledFunctionRequest)(nil),  // 42: vxpu.LoadCompiledFunctionRequest
+	(*LoadCompiledFunctionResponse)(nil), // 43: vxpu.LoadCompiledFunctionResponse
+	(*FreeFunctionsRequest)(nil),         // 44: vxpu.FreeFunctionsRequest
+	(*FreeFunctionsResponse)(nil),        // 45: vxpu.FreeFunctionsResponse
+	(*WeightBlob)(nil),                   // 46: vxpu.WeightBlob
+	(*NamedTensorMeta)(nil),              // 47: vxpu.NamedTensorMeta
+	(*FunctionInfo)(nil),                 // 48: vxpu.FunctionInfo
+	(*LoadModelWeightsRequest)(nil),      // 49: vxpu.LoadModelWeightsRequest
+	(*LoadModelWeightsResponse)(nil),     // 50: vxpu.LoadModelWeightsResponse
+	(*GetSessionStatsRequest)(nil),       // 51: vxpu.GetSessionStatsRequest
+	(*FunctionStatsInfo)(nil),            // 52: vxpu.FunctionStatsInfo
+	(*TierOccupancyInfo)(nil),            // 53: vxpu.TierOccupancyInfo
+	(*GetSessionStatsResponse)(nil),      // 54: vxpu.GetSessionStatsResponse
+	(*MemoryTierInfo)(nil),               // 55: vxpu.MemoryTierInfo
+	(*GetWorkerStatusRequest)(nil),       // 56: vxpu.GetWorkerStatusRequest
+	(*GetWorkerStatusResponse)(nil),      // 57: vxpu.GetWorkerStatusResponse
+	(*NamedTensorHandle)(nil),            // 58: vxpu.NamedTensorHandle
+	(*ArtifactFile)(nil),                 // 59: vxpu.ArtifactFile
+	(*ArtifactAnnotation)(nil),           // 60: vxpu.ArtifactAnnotation
+	(*SaveModelWeightsRequest)(nil),      // 61: vxpu.SaveModelWeightsRequest
+	(*SaveModelWeightsResponse)(nil),     // 62: vxpu.SaveModelWeightsResponse
+	(*ShardTensorRequest)(nil),           // 63: vxpu.ShardTensorRequest
+	(*ShardTensorResponse)(nil),          // 64: vxpu.ShardTensorResponse
+	(*StreamOpen)(nil),                   // 65: vxpu.StreamOpen
+	(*StreamInternOp)(nil),               // 66: vxpu.StreamInternOp
+	(*StreamPutTensor)(nil),              // 67: vxpu.StreamPutTensor
+	(*StreamRunOp)(nil),                  // 68: vxpu.StreamRunOp
+	(*StreamRunOpsBatch)(nil),            // 69: vxpu.StreamRunOpsBatch
+	(*StreamFreeHandles)(nil),            // 70: vxpu.StreamFreeHandles
+	(*StreamCallFunction)(nil),           // 71: vxpu.StreamCallFunction
+	(*StreamGetTensor)(nil),              // 72: vxpu.StreamGetTensor
+	(*StreamSync)(nil),                   // 73: vxpu.StreamSync
+	(*StreamRequest)(nil),                // 74: vxpu.StreamRequest
+	(*StreamOpened)(nil),                 // 75: vxpu.StreamOpened
+	(*FunctionSpeculationUpdate)(nil),    // 76: vxpu.FunctionSpeculationUpdate
+	(*StreamGetTensorReply)(nil),         // 77: vxpu.StreamGetTensorReply
+	(*StreamSyncReply)(nil),              // 78: vxpu.StreamSyncReply
+	(*StreamErrorReply)(nil),             // 79: vxpu.StreamErrorReply
+	(*StreamResponse)(nil),               // 80: vxpu.StreamResponse
+	(*FunctionRewriteRuleInfo)(nil),      // 81: vxpu.FunctionRewriteRuleInfo
+	(*FunctionTraceArtifact)(nil),        // 82: vxpu.FunctionTraceArtifact
 }
 var file_proto_worker_proto_depIdxs = []int32{
-	3,  // 0: vxpu.CreateSessionRequest.mesh:type_name -> vxpu.MeshSpec
-	3,  // 1: vxpu.CreateSessionResponse.mesh:type_name -> vxpu.MeshSpec
-	6,  // 2: vxpu.CreateSessionResponse.device_properties:type_name -> vxpu.DeviceProperties
-	4,  // 3: vxpu.PutTensorResponse.tensor:type_name -> vxpu.TensorMeta
-	21, // 4: vxpu.GetTensorRequest.prefix_ops:type_name -> vxpu.BatchOp
-	4,  // 5: vxpu.GetTensorResponse.tensor:type_name -> vxpu.TensorMeta
-	15, // 6: vxpu.OpArg.sequence_val:type_name -> vxpu.OpArgList
-	14, // 7: vxpu.OpArgList.items:type_name -> vxpu.OpArg
-	14, // 8: vxpu.NamedOpArg.value:type_name -> vxpu.OpArg
-	14, // 9: vxpu.RunOpRequest.args:type_name -> vxpu.OpArg
-	16, // 10: vxpu.RunOpRequest.kwargs:type_name -> vxpu.NamedOpArg
-	4,  // 11: vxpu.OpResult.tensor:type_name -> vxpu.TensorMeta
-	19, // 12: vxpu.OpResult.sequence_val:type_name -> vxpu.OpResultList
-	18, // 13: vxpu.OpResultList.items:type_name -> vxpu.OpResult
-	18, // 14: vxpu.RunOpResponse.result:type_name -> vxpu.OpResult
-	14, // 15: vxpu.BatchOp.args:type_name -> vxpu.OpArg
-	16, // 16: vxpu.BatchOp.kwargs:type_name -> vxpu.NamedOpArg
-	21, // 17: vxpu.RunOpsRequest.ops:type_name -> vxpu.BatchOp
-	18, // 18: vxpu.RunOpsResponse.results:type_name -> vxpu.OpResult
-	29, // 19: vxpu.FunctionProvenance.modules:type_name -> vxpu.ModuleScope
-	30, // 20: vxpu.FunctionProvenance.entries:type_name -> vxpu.OpProvenance
-	35, // 21: vxpu.FunctionSubgraph.ops:type_name -> vxpu.FunctionOp
-	28, // 22: vxpu.FunctionSubgraph.slot_meta:type_name -> vxpu.SlotMeta
-	32, // 23: vxpu.WhileLoopSpeculationPlan.verify_body:type_name -> vxpu.FunctionSubgraph
-	32, // 24: vxpu.WhileLoopSpeculationPlan.sample_guard:type_name -> vxpu.FunctionSubgraph
-	32, // 25: vxpu.WhileLoopOp.cond:type_name -> vxpu.FunctionSubgraph
-	32, // 26: vxpu.WhileLoopOp.body:type_name -> vxpu.FunctionSubgraph
-	0,  // 27: vxpu.WhileLoopOp.lowering:type_name -> vxpu.WhileLoopLowering
-	33, // 28: vxpu.WhileLoopOp.speculation:type_name -> vxpu.WhileLoopSpeculationPlan
-	14, // 29: vxpu.FunctionOp.args:type_name -> vxpu.OpArg
-	16, // 30: vxpu.FunctionOp.kwargs:type_name -> vxpu.NamedOpArg
-	34, // 31: vxpu.FunctionOp.while_loop:type_name -> vxpu.WhileLoopOp
-	35, // 32: vxpu.DefineFunctionRequest.ops:type_name -> vxpu.FunctionOp
-	28, // 33: vxpu.DefineFunctionRequest.slot_meta:type_name -> vxpu.SlotMeta
-	31, // 34: vxpu.DefineFunctionRequest.provenance:type_name -> vxpu.FunctionProvenance
-	21, // 35: vxpu.CallFunctionRequest.prefix_ops:type_name -> vxpu.BatchOp
-	4,  // 36: vxpu.CallFunctionResponse.outputs:type_name -> vxpu.TensorMeta
-	38, // 37: vxpu.CallFunctionResponse.speculation:type_name -> vxpu.SpeculationRunStats
-	4,  // 38: vxpu.NamedTensorMeta.tensor:type_name -> vxpu.TensorMeta
-	45, // 39: vxpu.LoadModelWeightsRequest.blobs:type_name -> vxpu.WeightBlob
-	46, // 40: vxpu.LoadModelWeightsResponse.weights:type_name -> vxpu.NamedTensorMeta
-	1,  // 41: vxpu.FunctionStatsInfo.compile_status:type_name -> vxpu.FunctionCompileStatus
-	38, // 42: vxpu.FunctionStatsInfo.speculation:type_name -> vxpu.SpeculationRunStats
-	52, // 43: vxpu.GetSessionStatsResponse.tiers:type_name -> vxpu.TierOccupancyInfo
-	51, // 44: vxpu.GetSessionStatsResponse.functions:type_name -> vxpu.FunctionStatsInfo
-	2,  // 45: vxpu.MemoryTierInfo.tier:type_name -> vxpu.MemoryTier
-	54, // 46: vxpu.GetWorkerStatusResponse.tiers:type_name -> vxpu.MemoryTierInfo
-	57, // 47: vxpu.SaveModelWeightsRequest.tensors:type_name -> vxpu.NamedTensorHandle
-	58, // 48: vxpu.SaveModelWeightsRequest.files:type_name -> vxpu.ArtifactFile
-	59, // 49: vxpu.SaveModelWeightsRequest.safetensors_metadata:type_name -> vxpu.ArtifactAnnotation
-	59, // 50: vxpu.SaveModelWeightsRequest.annotations:type_name -> vxpu.ArtifactAnnotation
-	4,  // 51: vxpu.ShardTensorResponse.tensor:type_name -> vxpu.TensorMeta
-	14, // 52: vxpu.StreamRunOp.args:type_name -> vxpu.OpArg
-	16, // 53: vxpu.StreamRunOp.kwargs:type_name -> vxpu.NamedOpArg
-	67, // 54: vxpu.StreamRunOpsBatch.ops:type_name -> vxpu.StreamRunOp
-	64, // 55: vxpu.StreamRequest.open_stream:type_name -> vxpu.StreamOpen
-	65, // 56: vxpu.StreamRequest.intern_op:type_name -> vxpu.StreamInternOp
-	66, // 57: vxpu.StreamRequest.put_tensor:type_name -> vxpu.StreamPutTensor
-	67, // 58: vxpu.StreamRequest.run_op:type_name -> vxpu.StreamRunOp
-	68, // 59: vxpu.StreamRequest.run_ops_batch:type_name -> vxpu.StreamRunOpsBatch
-	69, // 60: vxpu.StreamRequest.free_handles:type_name -> vxpu.StreamFreeHandles
-	70, // 61: vxpu.StreamRequest.call_function:type_name -> vxpu.StreamCallFunction
-	71, // 62: vxpu.StreamRequest.get_tensor:type_name -> vxpu.StreamGetTensor
-	72, // 63: vxpu.StreamRequest.sync:type_name -> vxpu.StreamSync
-	38, // 64: vxpu.FunctionSpeculationUpdate.stats:type_name -> vxpu.SpeculationRunStats
-	4,  // 65: vxpu.StreamGetTensorReply.tensor:type_name -> vxpu.TensorMeta
-	75, // 66: vxpu.StreamGetTensorReply.speculation_updates:type_name -> vxpu.FunctionSpeculationUpdate
-	75, // 67: vxpu.StreamSyncReply.speculation_updates:type_name -> vxpu.FunctionSpeculationUpdate
-	74, // 68: vxpu.StreamResponse.stream_opened:type_name -> vxpu.StreamOpened
-	76, // 69: vxpu.StreamResponse.get_tensor_reply:type_name -> vxpu.StreamGetTensorReply
-	77, // 70: vxpu.StreamResponse.sync_reply:type_name -> vxpu.StreamSyncReply
-	78, // 71: vxpu.StreamResponse.error_reply:type_name -> vxpu.StreamErrorReply
-	6,  // 72: vxpu.FunctionTraceArtifact.device_properties:type_name -> vxpu.DeviceProperties
-	36, // 73: vxpu.FunctionTraceArtifact.pre_rewrite:type_name -> vxpu.DefineFunctionRequest
-	36, // 74: vxpu.FunctionTraceArtifact.post_rewrite:type_name -> vxpu.DefineFunctionRequest
-	80, // 75: vxpu.FunctionTraceArtifact.rewrites:type_name -> vxpu.FunctionRewriteRuleInfo
-	51, // 76: vxpu.FunctionTraceArtifact.stats:type_name -> vxpu.FunctionStatsInfo
-	5,  // 77: vxpu.TensorWorker.CreateSession:input_type -> vxpu.CreateSessionRequest
-	8,  // 78: vxpu.TensorWorker.CloseSession:input_type -> vxpu.CloseSessionRequest
-	10, // 79: vxpu.TensorWorker.PutTensor:input_type -> vxpu.PutTensorRequest
-	12, // 80: vxpu.TensorWorker.GetTensor:input_type -> vxpu.GetTensorRequest
-	17, // 81: vxpu.TensorWorker.RunOp:input_type -> vxpu.RunOpRequest
-	22, // 82: vxpu.TensorWorker.RunOps:input_type -> vxpu.RunOpsRequest
-	24, // 83: vxpu.TensorWorker.FreeTensors:input_type -> vxpu.FreeTensorsRequest
-	26, // 84: vxpu.TensorWorker.Sync:input_type -> vxpu.SyncRequest
-	36, // 85: vxpu.TensorWorker.DefineFunction:input_type -> vxpu.DefineFunctionRequest
-	41, // 86: vxpu.TensorWorker.LoadCompiledFunction:input_type -> vxpu.LoadCompiledFunctionRequest
-	39, // 87: vxpu.TensorWorker.CallFunction:input_type -> vxpu.CallFunctionRequest
-	43, // 88: vxpu.TensorWorker.FreeFunctions:input_type -> vxpu.FreeFunctionsRequest
-	48, // 89: vxpu.TensorWorker.LoadModelWeights:input_type -> vxpu.LoadModelWeightsRequest
-	50, // 90: vxpu.TensorWorker.GetSessionStats:input_type -> vxpu.GetSessionStatsRequest
-	55, // 91: vxpu.TensorWorker.GetWorkerStatus:input_type -> vxpu.GetWorkerStatusRequest
-	60, // 92: vxpu.TensorWorker.SaveModelWeights:input_type -> vxpu.SaveModelWeightsRequest
-	62, // 93: vxpu.TensorWorker.ShardTensor:input_type -> vxpu.ShardTensorRequest
-	73, // 94: vxpu.TensorWorker.TensorStream:input_type -> vxpu.StreamRequest
-	7,  // 95: vxpu.TensorWorker.CreateSession:output_type -> vxpu.CreateSessionResponse
-	9,  // 96: vxpu.TensorWorker.CloseSession:output_type -> vxpu.CloseSessionResponse
-	11, // 97: vxpu.TensorWorker.PutTensor:output_type -> vxpu.PutTensorResponse
-	13, // 98: vxpu.TensorWorker.GetTensor:output_type -> vxpu.GetTensorResponse
-	20, // 99: vxpu.TensorWorker.RunOp:output_type -> vxpu.RunOpResponse
-	23, // 100: vxpu.TensorWorker.RunOps:output_type -> vxpu.RunOpsResponse
-	25, // 101: vxpu.TensorWorker.FreeTensors:output_type -> vxpu.FreeTensorsResponse
-	27, // 102: vxpu.TensorWorker.Sync:output_type -> vxpu.SyncResponse
-	37, // 103: vxpu.TensorWorker.DefineFunction:output_type -> vxpu.DefineFunctionResponse
-	42, // 104: vxpu.TensorWorker.LoadCompiledFunction:output_type -> vxpu.LoadCompiledFunctionResponse
-	40, // 105: vxpu.TensorWorker.CallFunction:output_type -> vxpu.CallFunctionResponse
-	44, // 106: vxpu.TensorWorker.FreeFunctions:output_type -> vxpu.FreeFunctionsResponse
-	49, // 107: vxpu.TensorWorker.LoadModelWeights:output_type -> vxpu.LoadModelWeightsResponse
-	53, // 108: vxpu.TensorWorker.GetSessionStats:output_type -> vxpu.GetSessionStatsResponse
-	56, // 109: vxpu.TensorWorker.GetWorkerStatus:output_type -> vxpu.GetWorkerStatusResponse
-	61, // 110: vxpu.TensorWorker.SaveModelWeights:output_type -> vxpu.SaveModelWeightsResponse
-	63, // 111: vxpu.TensorWorker.ShardTensor:output_type -> vxpu.ShardTensorResponse
-	79, // 112: vxpu.TensorWorker.TensorStream:output_type -> vxpu.StreamResponse
-	95, // [95:113] is the sub-list for method output_type
-	77, // [77:95] is the sub-list for method input_type
-	77, // [77:77] is the sub-list for extension type_name
-	77, // [77:77] is the sub-list for extension extendee
-	0,  // [0:77] is the sub-list for field type_name
+	4,  // 0: vxpu.CreateSessionRequest.mesh:type_name -> vxpu.MeshSpec
+	4,  // 1: vxpu.CreateSessionResponse.mesh:type_name -> vxpu.MeshSpec
+	7,  // 2: vxpu.CreateSessionResponse.device_properties:type_name -> vxpu.DeviceProperties
+	5,  // 3: vxpu.PutTensorResponse.tensor:type_name -> vxpu.TensorMeta
+	22, // 4: vxpu.GetTensorRequest.prefix_ops:type_name -> vxpu.BatchOp
+	5,  // 5: vxpu.GetTensorResponse.tensor:type_name -> vxpu.TensorMeta
+	16, // 6: vxpu.OpArg.sequence_val:type_name -> vxpu.OpArgList
+	15, // 7: vxpu.OpArgList.items:type_name -> vxpu.OpArg
+	15, // 8: vxpu.NamedOpArg.value:type_name -> vxpu.OpArg
+	15, // 9: vxpu.RunOpRequest.args:type_name -> vxpu.OpArg
+	17, // 10: vxpu.RunOpRequest.kwargs:type_name -> vxpu.NamedOpArg
+	5,  // 11: vxpu.OpResult.tensor:type_name -> vxpu.TensorMeta
+	20, // 12: vxpu.OpResult.sequence_val:type_name -> vxpu.OpResultList
+	19, // 13: vxpu.OpResultList.items:type_name -> vxpu.OpResult
+	19, // 14: vxpu.RunOpResponse.result:type_name -> vxpu.OpResult
+	15, // 15: vxpu.BatchOp.args:type_name -> vxpu.OpArg
+	17, // 16: vxpu.BatchOp.kwargs:type_name -> vxpu.NamedOpArg
+	22, // 17: vxpu.RunOpsRequest.ops:type_name -> vxpu.BatchOp
+	19, // 18: vxpu.RunOpsResponse.results:type_name -> vxpu.OpResult
+	30, // 19: vxpu.FunctionProvenance.modules:type_name -> vxpu.ModuleScope
+	31, // 20: vxpu.FunctionProvenance.entries:type_name -> vxpu.OpProvenance
+	36, // 21: vxpu.FunctionSubgraph.ops:type_name -> vxpu.FunctionOp
+	29, // 22: vxpu.FunctionSubgraph.slot_meta:type_name -> vxpu.SlotMeta
+	33, // 23: vxpu.WhileLoopSpeculationPlan.verify_body:type_name -> vxpu.FunctionSubgraph
+	33, // 24: vxpu.WhileLoopSpeculationPlan.sample_guard:type_name -> vxpu.FunctionSubgraph
+	1,  // 25: vxpu.WhileLoopSpeculationPlan.drafter:type_name -> vxpu.SpeculationDrafter
+	33, // 26: vxpu.WhileLoopOp.cond:type_name -> vxpu.FunctionSubgraph
+	33, // 27: vxpu.WhileLoopOp.body:type_name -> vxpu.FunctionSubgraph
+	0,  // 28: vxpu.WhileLoopOp.lowering:type_name -> vxpu.WhileLoopLowering
+	34, // 29: vxpu.WhileLoopOp.speculation:type_name -> vxpu.WhileLoopSpeculationPlan
+	15, // 30: vxpu.FunctionOp.args:type_name -> vxpu.OpArg
+	17, // 31: vxpu.FunctionOp.kwargs:type_name -> vxpu.NamedOpArg
+	35, // 32: vxpu.FunctionOp.while_loop:type_name -> vxpu.WhileLoopOp
+	36, // 33: vxpu.DefineFunctionRequest.ops:type_name -> vxpu.FunctionOp
+	29, // 34: vxpu.DefineFunctionRequest.slot_meta:type_name -> vxpu.SlotMeta
+	32, // 35: vxpu.DefineFunctionRequest.provenance:type_name -> vxpu.FunctionProvenance
+	22, // 36: vxpu.CallFunctionRequest.prefix_ops:type_name -> vxpu.BatchOp
+	5,  // 37: vxpu.CallFunctionResponse.outputs:type_name -> vxpu.TensorMeta
+	39, // 38: vxpu.CallFunctionResponse.speculation:type_name -> vxpu.SpeculationRunStats
+	5,  // 39: vxpu.NamedTensorMeta.tensor:type_name -> vxpu.TensorMeta
+	46, // 40: vxpu.LoadModelWeightsRequest.blobs:type_name -> vxpu.WeightBlob
+	47, // 41: vxpu.LoadModelWeightsResponse.weights:type_name -> vxpu.NamedTensorMeta
+	2,  // 42: vxpu.FunctionStatsInfo.compile_status:type_name -> vxpu.FunctionCompileStatus
+	39, // 43: vxpu.FunctionStatsInfo.speculation:type_name -> vxpu.SpeculationRunStats
+	53, // 44: vxpu.GetSessionStatsResponse.tiers:type_name -> vxpu.TierOccupancyInfo
+	52, // 45: vxpu.GetSessionStatsResponse.functions:type_name -> vxpu.FunctionStatsInfo
+	3,  // 46: vxpu.MemoryTierInfo.tier:type_name -> vxpu.MemoryTier
+	55, // 47: vxpu.GetWorkerStatusResponse.tiers:type_name -> vxpu.MemoryTierInfo
+	58, // 48: vxpu.SaveModelWeightsRequest.tensors:type_name -> vxpu.NamedTensorHandle
+	59, // 49: vxpu.SaveModelWeightsRequest.files:type_name -> vxpu.ArtifactFile
+	60, // 50: vxpu.SaveModelWeightsRequest.safetensors_metadata:type_name -> vxpu.ArtifactAnnotation
+	60, // 51: vxpu.SaveModelWeightsRequest.annotations:type_name -> vxpu.ArtifactAnnotation
+	5,  // 52: vxpu.ShardTensorResponse.tensor:type_name -> vxpu.TensorMeta
+	15, // 53: vxpu.StreamRunOp.args:type_name -> vxpu.OpArg
+	17, // 54: vxpu.StreamRunOp.kwargs:type_name -> vxpu.NamedOpArg
+	68, // 55: vxpu.StreamRunOpsBatch.ops:type_name -> vxpu.StreamRunOp
+	65, // 56: vxpu.StreamRequest.open_stream:type_name -> vxpu.StreamOpen
+	66, // 57: vxpu.StreamRequest.intern_op:type_name -> vxpu.StreamInternOp
+	67, // 58: vxpu.StreamRequest.put_tensor:type_name -> vxpu.StreamPutTensor
+	68, // 59: vxpu.StreamRequest.run_op:type_name -> vxpu.StreamRunOp
+	69, // 60: vxpu.StreamRequest.run_ops_batch:type_name -> vxpu.StreamRunOpsBatch
+	70, // 61: vxpu.StreamRequest.free_handles:type_name -> vxpu.StreamFreeHandles
+	71, // 62: vxpu.StreamRequest.call_function:type_name -> vxpu.StreamCallFunction
+	72, // 63: vxpu.StreamRequest.get_tensor:type_name -> vxpu.StreamGetTensor
+	73, // 64: vxpu.StreamRequest.sync:type_name -> vxpu.StreamSync
+	39, // 65: vxpu.FunctionSpeculationUpdate.stats:type_name -> vxpu.SpeculationRunStats
+	5,  // 66: vxpu.StreamGetTensorReply.tensor:type_name -> vxpu.TensorMeta
+	76, // 67: vxpu.StreamGetTensorReply.speculation_updates:type_name -> vxpu.FunctionSpeculationUpdate
+	76, // 68: vxpu.StreamSyncReply.speculation_updates:type_name -> vxpu.FunctionSpeculationUpdate
+	75, // 69: vxpu.StreamResponse.stream_opened:type_name -> vxpu.StreamOpened
+	77, // 70: vxpu.StreamResponse.get_tensor_reply:type_name -> vxpu.StreamGetTensorReply
+	78, // 71: vxpu.StreamResponse.sync_reply:type_name -> vxpu.StreamSyncReply
+	79, // 72: vxpu.StreamResponse.error_reply:type_name -> vxpu.StreamErrorReply
+	7,  // 73: vxpu.FunctionTraceArtifact.device_properties:type_name -> vxpu.DeviceProperties
+	37, // 74: vxpu.FunctionTraceArtifact.pre_rewrite:type_name -> vxpu.DefineFunctionRequest
+	37, // 75: vxpu.FunctionTraceArtifact.post_rewrite:type_name -> vxpu.DefineFunctionRequest
+	81, // 76: vxpu.FunctionTraceArtifact.rewrites:type_name -> vxpu.FunctionRewriteRuleInfo
+	52, // 77: vxpu.FunctionTraceArtifact.stats:type_name -> vxpu.FunctionStatsInfo
+	6,  // 78: vxpu.TensorWorker.CreateSession:input_type -> vxpu.CreateSessionRequest
+	9,  // 79: vxpu.TensorWorker.CloseSession:input_type -> vxpu.CloseSessionRequest
+	11, // 80: vxpu.TensorWorker.PutTensor:input_type -> vxpu.PutTensorRequest
+	13, // 81: vxpu.TensorWorker.GetTensor:input_type -> vxpu.GetTensorRequest
+	18, // 82: vxpu.TensorWorker.RunOp:input_type -> vxpu.RunOpRequest
+	23, // 83: vxpu.TensorWorker.RunOps:input_type -> vxpu.RunOpsRequest
+	25, // 84: vxpu.TensorWorker.FreeTensors:input_type -> vxpu.FreeTensorsRequest
+	27, // 85: vxpu.TensorWorker.Sync:input_type -> vxpu.SyncRequest
+	37, // 86: vxpu.TensorWorker.DefineFunction:input_type -> vxpu.DefineFunctionRequest
+	42, // 87: vxpu.TensorWorker.LoadCompiledFunction:input_type -> vxpu.LoadCompiledFunctionRequest
+	40, // 88: vxpu.TensorWorker.CallFunction:input_type -> vxpu.CallFunctionRequest
+	44, // 89: vxpu.TensorWorker.FreeFunctions:input_type -> vxpu.FreeFunctionsRequest
+	49, // 90: vxpu.TensorWorker.LoadModelWeights:input_type -> vxpu.LoadModelWeightsRequest
+	51, // 91: vxpu.TensorWorker.GetSessionStats:input_type -> vxpu.GetSessionStatsRequest
+	56, // 92: vxpu.TensorWorker.GetWorkerStatus:input_type -> vxpu.GetWorkerStatusRequest
+	61, // 93: vxpu.TensorWorker.SaveModelWeights:input_type -> vxpu.SaveModelWeightsRequest
+	63, // 94: vxpu.TensorWorker.ShardTensor:input_type -> vxpu.ShardTensorRequest
+	74, // 95: vxpu.TensorWorker.TensorStream:input_type -> vxpu.StreamRequest
+	8,  // 96: vxpu.TensorWorker.CreateSession:output_type -> vxpu.CreateSessionResponse
+	10, // 97: vxpu.TensorWorker.CloseSession:output_type -> vxpu.CloseSessionResponse
+	12, // 98: vxpu.TensorWorker.PutTensor:output_type -> vxpu.PutTensorResponse
+	14, // 99: vxpu.TensorWorker.GetTensor:output_type -> vxpu.GetTensorResponse
+	21, // 100: vxpu.TensorWorker.RunOp:output_type -> vxpu.RunOpResponse
+	24, // 101: vxpu.TensorWorker.RunOps:output_type -> vxpu.RunOpsResponse
+	26, // 102: vxpu.TensorWorker.FreeTensors:output_type -> vxpu.FreeTensorsResponse
+	28, // 103: vxpu.TensorWorker.Sync:output_type -> vxpu.SyncResponse
+	38, // 104: vxpu.TensorWorker.DefineFunction:output_type -> vxpu.DefineFunctionResponse
+	43, // 105: vxpu.TensorWorker.LoadCompiledFunction:output_type -> vxpu.LoadCompiledFunctionResponse
+	41, // 106: vxpu.TensorWorker.CallFunction:output_type -> vxpu.CallFunctionResponse
+	45, // 107: vxpu.TensorWorker.FreeFunctions:output_type -> vxpu.FreeFunctionsResponse
+	50, // 108: vxpu.TensorWorker.LoadModelWeights:output_type -> vxpu.LoadModelWeightsResponse
+	54, // 109: vxpu.TensorWorker.GetSessionStats:output_type -> vxpu.GetSessionStatsResponse
+	57, // 110: vxpu.TensorWorker.GetWorkerStatus:output_type -> vxpu.GetWorkerStatusResponse
+	62, // 111: vxpu.TensorWorker.SaveModelWeights:output_type -> vxpu.SaveModelWeightsResponse
+	64, // 112: vxpu.TensorWorker.ShardTensor:output_type -> vxpu.ShardTensorResponse
+	80, // 113: vxpu.TensorWorker.TensorStream:output_type -> vxpu.StreamResponse
+	96, // [96:114] is the sub-list for method output_type
+	78, // [78:96] is the sub-list for method input_type
+	78, // [78:78] is the sub-list for extension type_name
+	78, // [78:78] is the sub-list for extension extendee
+	0,  // [0:78] is the sub-list for field type_name
 }
 
 func init() { file_proto_worker_proto_init() }
@@ -7653,7 +7731,7 @@ func file_proto_worker_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_worker_proto_rawDesc), len(file_proto_worker_proto_rawDesc)),
-			NumEnums:      3,
+			NumEnums:      4,
 			NumMessages:   79,
 			NumExtensions: 0,
 			NumServices:   1,

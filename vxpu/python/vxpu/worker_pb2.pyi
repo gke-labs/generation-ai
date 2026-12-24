@@ -28,6 +28,12 @@ class WhileLoopLowering(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     WHILE_LOOP_LOWERING_SCAN: _ClassVar[WhileLoopLowering]
     WHILE_LOOP_LOWERING_NATIVE: _ClassVar[WhileLoopLowering]
 
+class SpeculationDrafter(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    SPECULATION_DRAFTER_UNSPECIFIED: _ClassVar[SpeculationDrafter]
+    SPECULATION_DRAFTER_NGRAM: _ClassVar[SpeculationDrafter]
+    SPECULATION_DRAFTER_MARKOV: _ClassVar[SpeculationDrafter]
+
 class FunctionCompileStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     FUNCTION_COMPILE_STATUS_UNSPECIFIED: _ClassVar[FunctionCompileStatus]
@@ -48,6 +54,9 @@ WHILE_LOOP_LOWERING_UNSPECIFIED: WhileLoopLowering
 WHILE_LOOP_LOWERING_SUBGRAPHS: WhileLoopLowering
 WHILE_LOOP_LOWERING_SCAN: WhileLoopLowering
 WHILE_LOOP_LOWERING_NATIVE: WhileLoopLowering
+SPECULATION_DRAFTER_UNSPECIFIED: SpeculationDrafter
+SPECULATION_DRAFTER_NGRAM: SpeculationDrafter
+SPECULATION_DRAFTER_MARKOV: SpeculationDrafter
 FUNCTION_COMPILE_STATUS_UNSPECIFIED: FunctionCompileStatus
 FUNCTION_COMPILE_STATUS_DISABLED: FunctionCompileStatus
 FUNCTION_COMPILE_STATUS_UNCOMPILED: FunctionCompileStatus
@@ -385,7 +394,7 @@ class FunctionSubgraph(_message.Message):
     def __init__(self, num_inputs: _Optional[int] = ..., ops: _Optional[_Iterable[_Union[FunctionOp, _Mapping[_Any, _Any]]]] = ..., output_slots: _Optional[_Iterable[int]] = ..., slot_meta: _Optional[_Iterable[_Union[SlotMeta, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class WhileLoopSpeculationPlan(_message.Message):
-    __slots__ = ("verify_body", "max_draft_depth", "initial_draft_depth", "max_ngram_order", "step_carried_index", "token_carried_index", "output_tokens_carried_index", "has_done_carried", "done_carried_index", "position_offset", "max_steps", "max_cache_len", "pad_token_id", "has_eos", "eos_invariant_index", "has_prompt_slot", "prompt_outer_slot", "sample_guard", "verify_carried_indices", "verify_invariant_indices", "output_tokens_inplace")
+    __slots__ = ("verify_body", "max_draft_depth", "initial_draft_depth", "max_ngram_order", "step_carried_index", "token_carried_index", "output_tokens_carried_index", "has_done_carried", "done_carried_index", "position_offset", "max_steps", "max_cache_len", "pad_token_id", "has_eos", "eos_invariant_index", "has_prompt_slot", "prompt_outer_slot", "sample_guard", "verify_carried_indices", "verify_invariant_indices", "output_tokens_inplace", "drafter")
     VERIFY_BODY_FIELD_NUMBER: _ClassVar[int]
     MAX_DRAFT_DEPTH_FIELD_NUMBER: _ClassVar[int]
     INITIAL_DRAFT_DEPTH_FIELD_NUMBER: _ClassVar[int]
@@ -407,6 +416,7 @@ class WhileLoopSpeculationPlan(_message.Message):
     VERIFY_CARRIED_INDICES_FIELD_NUMBER: _ClassVar[int]
     VERIFY_INVARIANT_INDICES_FIELD_NUMBER: _ClassVar[int]
     OUTPUT_TOKENS_INPLACE_FIELD_NUMBER: _ClassVar[int]
+    DRAFTER_FIELD_NUMBER: _ClassVar[int]
     verify_body: FunctionSubgraph
     max_draft_depth: int
     initial_draft_depth: int
@@ -428,7 +438,8 @@ class WhileLoopSpeculationPlan(_message.Message):
     verify_carried_indices: _containers.RepeatedScalarFieldContainer[int]
     verify_invariant_indices: _containers.RepeatedScalarFieldContainer[int]
     output_tokens_inplace: bool
-    def __init__(self, verify_body: _Optional[_Union[FunctionSubgraph, _Mapping[_Any, _Any]]] = ..., max_draft_depth: _Optional[int] = ..., initial_draft_depth: _Optional[int] = ..., max_ngram_order: _Optional[int] = ..., step_carried_index: _Optional[int] = ..., token_carried_index: _Optional[int] = ..., output_tokens_carried_index: _Optional[int] = ..., has_done_carried: _Optional[bool] = ..., done_carried_index: _Optional[int] = ..., position_offset: _Optional[int] = ..., max_steps: _Optional[int] = ..., max_cache_len: _Optional[int] = ..., pad_token_id: _Optional[int] = ..., has_eos: _Optional[bool] = ..., eos_invariant_index: _Optional[int] = ..., has_prompt_slot: _Optional[bool] = ..., prompt_outer_slot: _Optional[int] = ..., sample_guard: _Optional[_Union[FunctionSubgraph, _Mapping[_Any, _Any]]] = ..., verify_carried_indices: _Optional[_Iterable[int]] = ..., verify_invariant_indices: _Optional[_Iterable[int]] = ..., output_tokens_inplace: _Optional[bool] = ...) -> None: ...
+    drafter: SpeculationDrafter
+    def __init__(self, verify_body: _Optional[_Union[FunctionSubgraph, _Mapping[_Any, _Any]]] = ..., max_draft_depth: _Optional[int] = ..., initial_draft_depth: _Optional[int] = ..., max_ngram_order: _Optional[int] = ..., step_carried_index: _Optional[int] = ..., token_carried_index: _Optional[int] = ..., output_tokens_carried_index: _Optional[int] = ..., has_done_carried: _Optional[bool] = ..., done_carried_index: _Optional[int] = ..., position_offset: _Optional[int] = ..., max_steps: _Optional[int] = ..., max_cache_len: _Optional[int] = ..., pad_token_id: _Optional[int] = ..., has_eos: _Optional[bool] = ..., eos_invariant_index: _Optional[int] = ..., has_prompt_slot: _Optional[bool] = ..., prompt_outer_slot: _Optional[int] = ..., sample_guard: _Optional[_Union[FunctionSubgraph, _Mapping[_Any, _Any]]] = ..., verify_carried_indices: _Optional[_Iterable[int]] = ..., verify_invariant_indices: _Optional[_Iterable[int]] = ..., output_tokens_inplace: _Optional[bool] = ..., drafter: _Optional[_Union[SpeculationDrafter, str]] = ...) -> None: ...
 
 class WhileLoopOp(_message.Message):
     __slots__ = ("cond", "body", "carried_slots", "invariant_slots", "max_iterations", "fixed_iterations", "lowering", "speculation")
