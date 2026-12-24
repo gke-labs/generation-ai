@@ -91,6 +91,37 @@ func makeTestTensor(seed float64, shape ...int64) testTensor {
 	return testTensor{shape: slices.Clone(shape), data: data}
 }
 
+func evalFloatArg(a *pb.OpArg) float64 {
+	if _, ok := a.GetKind().(*pb.OpArg_IntVal); ok {
+		return float64(a.GetIntVal())
+	}
+	return a.GetFloatVal()
+}
+
+func evalKwFloat(op *pb.FunctionOp, name string) float64 {
+	for _, kw := range op.GetKwargs() {
+		if kw.GetName() == name {
+			return evalFloatArg(kw.GetValue())
+		}
+	}
+	return 1
+}
+
+func evalRMSNorm(x, w testTensor, eps float64) testTensor {
+	cols, out := w.shape[0], make([]float64, len(x.data))
+	for r := range int64(len(x.data)) / cols {
+		base, sq := r*cols, 0.0
+		for c := range cols {
+			sq += x.data[base+c] * x.data[base+c]
+		}
+		inv := 1.0 / math.Sqrt(sq/float64(cols)+eps)
+		for c := range cols {
+			out[base+c] = x.data[base+c] * inv * w.data[c]
+		}
+	}
+	return testTensor{shape: slices.Clone(x.shape), data: out}
+}
+
 func evalTestGraph(t *testing.T, req *pb.DefineFunctionRequest, inputs []testTensor) []testTensor {
 	t.Helper()
 	slots := make([]testTensor, len(inputs))
@@ -119,6 +150,9 @@ func evalTestGraph(t *testing.T, req *pb.DefineFunctionRequest, inputs []testTen
 			parts := make([]testTensor, len(items))
 			for i, it := range items {
 				parts[i] = slots[it.GetValueSlot()]
+			}
+			if dim < 0 {
+				dim += int64(len(parts[0].shape))
 			}
 			if dim == 0 {
 				var data []float64
@@ -160,21 +194,25 @@ func evalTestGraph(t *testing.T, req *pb.DefineFunctionRequest, inputs []testTen
 			slots = append(slots, testTensor{shape: []int64{m, n}, data: out})
 		case "aten.addmm.default":
 			bias, a, b := slots[args[0].GetValueSlot()], slots[args[1].GetValueSlot()], slots[args[2].GetValueSlot()]
+			alpha, beta := evalKwFloat(op, "alpha"), evalKwFloat(op, "beta")
 			m, k, n := a.shape[0], a.shape[1], b.shape[1]
 			out := make([]float64, m*n)
 			for i := range m {
 				for j := range n {
-					sum := bias.data[j]
+					sum := beta * bias.data[j]
 					for p := range k {
-						sum += a.data[i*k+p] * b.data[p*n+j]
+						sum += alpha * a.data[i*k+p] * b.data[p*n+j]
 					}
 					out[i*n+j] = sum
 				}
 			}
 			slots = append(slots, testTensor{shape: []int64{m, n}, data: out})
 		case "aten.split_with_sizes.default":
-			src, sizes := slots[args[0].GetValueSlot()], args[1].GetSequenceVal().GetItems()
-			if args[2].GetIntVal() != 1 || int(op.GetUnpackOutputs()) != len(sizes) {
+			src, sizes, dim := slots[args[0].GetValueSlot()], args[1].GetSequenceVal().GetItems(), args[2].GetIntVal()
+			if dim < 0 {
+				dim += int64(len(src.shape))
+			}
+			if dim != 1 || int(op.GetUnpackOutputs()) != len(sizes) {
 				t.Fatalf("op[%d] unexpected split_with_sizes", opIdx)
 			}
 			m, totalC, col := src.shape[0], src.shape[1], int64(0)
@@ -211,13 +249,30 @@ func evalTestGraph(t *testing.T, req *pb.DefineFunctionRequest, inputs []testTen
 				}
 			}
 			slots = append(slots, testTensor{shape: slices.Clone(src.shape), data: out})
-		case "aten.mul.Tensor":
+		case "aten.add.Tensor", "aten.mul.Tensor":
 			a, b := slots[args[0].GetValueSlot()], slots[args[1].GetValueSlot()]
-			out := make([]float64, len(a.data))
+			alpha, out := evalKwFloat(op, "alpha"), make([]float64, len(a.data))
 			for i := range out {
-				out[i] = a.data[i] * b.data[i]
+				if op.GetOp() == "aten.add.Tensor" {
+					out[i] = a.data[i] + alpha*b.data[i%len(b.data)]
+				} else {
+					out[i] = a.data[i] * b.data[i%len(b.data)]
+				}
 			}
 			slots = append(slots, testTensor{shape: slices.Clone(a.shape), data: out})
+		case "aten.rms_norm.default":
+			inSlot, _, wSlot, eps, ok := parseRMSNorm(op)
+			if !ok {
+				t.Fatalf("op[%d] invalid aten.rms_norm.default", opIdx)
+			}
+			slots = append(slots, evalRMSNorm(slots[inSlot], slots[wSlot], eps))
+		case fusedAddRMSNormWorkerOp:
+			x, res, w := slots[args[0].GetValueSlot()], slots[args[1].GetValueSlot()], slots[args[2].GetValueSlot()]
+			ht := testTensor{shape: slices.Clone(x.shape), data: make([]float64, len(x.data))}
+			for i := range ht.data {
+				ht.data[i] = x.data[i] + res.data[i]
+			}
+			slots = append(slots, evalRMSNorm(ht, w, evalFloatArg(args[3])), ht)
 		default:
 			t.Fatalf("op[%d] unsupported test op %q", opIdx, op.GetOp())
 		}
@@ -231,6 +286,11 @@ func evalTestGraph(t *testing.T, req *pb.DefineFunctionRequest, inputs []testTen
 
 func assertGraphEquiv(t *testing.T, orig, rewritten *pb.DefineFunctionRequest, inputs []testTensor) {
 	t.Helper()
+	assertGraphEquivTol(t, orig, rewritten, inputs, 1e-11)
+}
+
+func assertGraphEquivTol(t *testing.T, orig, rewritten *pb.DefineFunctionRequest, inputs []testTensor, tol float64) {
+	t.Helper()
 	want, got := evalTestGraph(t, orig, inputs), evalTestGraph(t, rewritten, inputs)
 	if len(got) != len(want) {
 		t.Fatalf("output count = %d, want %d", len(got), len(want))
@@ -240,8 +300,8 @@ func assertGraphEquiv(t *testing.T, orig, rewritten *pb.DefineFunctionRequest, i
 			t.Fatalf("output[%d] shape = %v, want %v", i, got[i].shape, want[i].shape)
 		}
 		for j := range want[i].data {
-			if diff := math.Abs(got[i].data[j] - want[i].data[j]); diff > 1e-11 {
-				t.Fatalf("output[%d][%d] = %g, want %g (diff %g)", i, j, got[i].data[j], want[i].data[j], diff)
+			if diff := math.Abs(got[i].data[j] - want[i].data[j]); math.IsNaN(diff) || diff > tol {
+				t.Fatalf("output[%d][%d] = %g, want %g (diff %g > %g)", i, j, got[i].data[j], want[i].data[j], diff, tol)
 			}
 		}
 	}
