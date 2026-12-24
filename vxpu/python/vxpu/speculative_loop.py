@@ -13,10 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Host-driven lossless n-gram speculative execution for DefineFunction WhileLoopOp."""
+"""Host-driven lossless speculative execution for DefineFunction WhileLoopOp."""
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import time
@@ -27,6 +28,18 @@ import torch
 from vxpu import worker_memory, worker_pb2
 
 _TSnapshots_contra = TypeVar("_TSnapshots_contra", contravariant=True)
+
+DEFAULT_MARKOV_MAX_ORDER = 3
+DEFAULT_MARKOV_MAX_ENTRIES = 4096
+DEFAULT_MARKOV_MAX_NEXT_TOKENS = 8
+
+VALID_SPECULATION_DRAFTERS: frozenset[int] = frozenset(
+    {
+        worker_pb2.SPECULATION_DRAFTER_UNSPECIFIED,
+        worker_pb2.SPECULATION_DRAFTER_NGRAM,
+        worker_pb2.SPECULATION_DRAFTER_MARKOV,
+    }
+)
 
 
 class CompiledSubgraphRunner(Protocol[_TSnapshots_contra]):
@@ -41,6 +54,89 @@ class CompiledSubgraphRunner(Protocol[_TSnapshots_contra]):
     ) -> tuple[list[worker_memory.ResidentTensor], bool]: ...
 
     def close(self) -> None: ...
+
+
+class OnlineMarkovDrafter:
+    """Bounded online variable-order Markov transition table for draft token lookup."""
+
+    def __init__(
+        self,
+        *,
+        max_order: int = DEFAULT_MARKOV_MAX_ORDER,
+        max_entries: int = DEFAULT_MARKOV_MAX_ENTRIES,
+        max_next_tokens: int = DEFAULT_MARKOV_MAX_NEXT_TOKENS,
+    ) -> None:
+        self._max_order = max(0, max_order)
+        self._max_entries = max(0, max_entries)
+        self._max_next_tokens = max(0, max_next_tokens)
+        self._table: OrderedDict[tuple[int, ...], dict[int, int]] = OrderedDict()
+
+    def __len__(self) -> int:
+        return len(self._table)
+
+    def clear(self) -> None:
+        """Removes all learned token transitions."""
+        self._table.clear()
+
+    def observe_transition(self, history: Sequence[int], next_token: int) -> None:
+        """Records transitions from trailing history suffixes to next_token."""
+        hist_len = len(history)
+        if (
+            hist_len == 0
+            or self._max_order == 0
+            or self._max_entries == 0
+            or self._max_next_tokens == 0
+        ):
+            return
+        upper = min(self._max_order, hist_len)
+        for order in range(1, upper + 1):
+            ctx = tuple(history[hist_len - order :])
+            counts = self._table.get(ctx)
+            if counts is None:
+                if len(self._table) >= self._max_entries:
+                    self._table.popitem(last=False)
+                self._table[ctx] = {next_token: 1}
+            else:
+                self._table.move_to_end(ctx)
+                cnt = counts.pop(next_token, 0) + 1
+                if len(counts) >= self._max_next_tokens:
+                    victim = min(counts, key=counts.__getitem__)
+                    del counts[victim]
+                counts[next_token] = cnt
+
+    def _predict_next(self, window: Sequence[int]) -> int | None:
+        win_len = len(window)
+        for order in range(min(self._max_order, win_len), 0, -1):
+            ctx = tuple(window[win_len - order :])
+            counts = self._table.get(ctx)
+            if not counts:
+                continue
+            self._table.move_to_end(ctx)
+            best_tok = -1
+            best_count = 0
+            for tok, cnt in counts.items():
+                if cnt >= best_count:
+                    best_tok = tok
+                    best_count = cnt
+            if best_count > 0:
+                return best_tok
+        return None
+
+    def propose(self, history: Sequence[int], max_drafts: int) -> list[int]:
+        """Proposes up to max_drafts tokens by rolling out highest-order matches."""
+        if max_drafts <= 0 or not history or not self._table or self._max_order == 0:
+            return []
+        window = list(history[-self._max_order :])
+        drafts: list[int] = []
+        for _ in range(max_drafts):
+            nxt = self._predict_next(window)
+            if nxt is None:
+                break
+            drafts.append(nxt)
+            window.append(nxt)
+            if len(window) > self._max_order:
+                del window[0]
+        return drafts
 
 
 @dataclass(frozen=True)
@@ -68,6 +164,8 @@ class CompiledWhileLoopSpeculation(Generic[_TSnapshots_contra]):
     verify_invariant_indices: tuple[int, ...]
     output_tokens_inplace: bool
     pos_dtype: torch.dtype
+    drafter: int = worker_pb2.SPECULATION_DRAFTER_NGRAM
+    markov: OnlineMarkovDrafter | None = None
 
 
 @dataclass
@@ -215,6 +313,28 @@ def _should_skip_speculation(
     return False
 
 
+def _active_markov(
+    spec: CompiledWhileLoopSpeculation[_TSnapshots_contra],
+) -> OnlineMarkovDrafter | None:
+    if spec.drafter == worker_pb2.SPECULATION_DRAFTER_MARKOV:
+        return spec.markov
+    return None
+
+
+def _propose_row_drafts(
+    spec: CompiledWhileLoopSpeculation[_TSnapshots_contra],
+    history: Sequence[int],
+    cap_depth: int,
+) -> list[int]:
+    drafts = propose_ngram_drafts(history, cap_depth, spec.max_ngram_order)
+    if drafts:
+        return drafts
+    markov = _active_markov(spec)
+    if markov is None:
+        return []
+    return markov.propose(history, cap_depth)
+
+
 def _propose_batch_drafts(
     spec: CompiledWhileLoopSpeculation[_TSnapshots_contra],
     state: _SpecLoopState,
@@ -233,9 +353,7 @@ def _propose_batch_drafts(
         if spec.has_eos and state.done_flags[b]:
             draft_rows.append([spec.pad_token_id] * cap_depth)
         else:
-            draft_rows.append(
-                propose_ngram_drafts(state.histories[b], cap_depth, spec.max_ngram_order)
-            )
+            draft_rows.append(_propose_row_drafts(spec, state.histories[b], cap_depth))
     active_lens = [
         len(draft_rows[b])
         for b in range(batch_size)
@@ -279,9 +397,13 @@ def _run_base_step(
         state.base_step_count += 1
     state.decode_steps += 1
     state.emitted_iters += 1
+    markov = _active_markov(spec)
     for b in range(batch_size):
         if not (spec.has_eos and prev_done[b]):
-            state.histories[b].append(state.cur_tokens[b])
+            tok = state.cur_tokens[b]
+            if markov is not None:
+                markov.observe_transition(state.histories[b], tok)
+            state.histories[b].append(tok)
 
 
 def _match_and_commit_verified_tokens(
@@ -348,10 +470,14 @@ def _match_and_commit_verified_tokens(
         state.carried[spec.out_tokens_idx] = worker_memory.ResidentTensor(
             tensor=out_buf, read_only=False
         )
+    markov = _active_markov(spec)
     for j in range(num_emitted):
         for b in range(batch_size):
             if not (spec.has_eos and was_done_cols[j][b]):
-                state.histories[b].append(emitted_cols[j][b])
+                tok = emitted_cols[j][b]
+                if markov is not None:
+                    markov.observe_transition(state.histories[b], tok)
+                state.histories[b].append(tok)
 
     state.step_val += num_emitted
     state.emitted_iters += num_emitted

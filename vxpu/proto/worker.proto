@@ -585,12 +585,29 @@ enum WhileLoopLowering {
   WHILE_LOOP_LOWERING_NATIVE = 3;
 }
 
+// SpeculationDrafter instructs TensorWorker which drafting strategy to run for
+// a WhileLoopSpeculationPlan.
+enum SpeculationDrafter {
+  // SPECULATION_DRAFTER_UNSPECIFIED defaults to SPECULATION_DRAFTER_NGRAM so
+  // plans that omit drafter keep prompt and output n-gram suffix drafting.
+  SPECULATION_DRAFTER_UNSPECIFIED = 0;
+  // SPECULATION_DRAFTER_NGRAM proposes draft continuations by matching the
+  // longest recent suffix in the active prompt and output token history.
+  SPECULATION_DRAFTER_NGRAM = 1;
+  // SPECULATION_DRAFTER_MARKOV prefers an exact n-gram suffix match in the
+  // active history and falls back to a bounded online variable-order Markov
+  // transition table updated from accepted tokens across invocations of the
+  // function.
+  SPECULATION_DRAFTER_MARKOV = 2;
+}
+
 // WhileLoopSpeculationPlan carries a planner-verified multi-token verification
 // subgraph and slot bindings so TensorWorker can accelerate a single-token
-// autoregressive WhileLoopOp with lossless n-gram speculative decoding. The Go
-// router verifies all structural soundness checks and selects draft depths; the
-// worker executes this plan verbatim when the active draft depth is positive
-// and falls back to the original WhileLoopOp body otherwise.
+// autoregressive WhileLoopOp with lossless speculative decoding. The Go router
+// verifies all structural soundness checks and selects draft depths and the
+// drafter strategy; the worker executes this plan verbatim when the active
+// draft depth is positive and falls back to the original WhileLoopOp body
+// otherwise.
 message WhileLoopSpeculationPlan {
   // VerifyBody is the planner-synthesized multi-token target verification
   // subgraph. Slot 0 holds verify_tokens with shape [batch_size, verify_width],
@@ -665,6 +682,10 @@ message WhileLoopSpeculationPlan {
   // OutputTokensInplace reports whether the original loop body updates the
   // output token buffer in place rather than functionally.
   bool output_tokens_inplace = 21;
+  // Drafter selects the drafting strategy executed by TensorWorker. When
+  // SPECULATION_DRAFTER_UNSPECIFIED, TensorWorker uses
+  // SPECULATION_DRAFTER_NGRAM.
+  SpeculationDrafter drafter = 22;
 }
 
 // WhileLoopOp describes a structured while loop inside a DefineFunction op

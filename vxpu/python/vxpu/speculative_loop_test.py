@@ -543,6 +543,238 @@ class SpeculativeLoopTest(unittest.TestCase):
         self.assertEqual(parent.compile_outcome.status, worker_stats.CompileStatus.EAGER_FALLBACK)
         self.assertIn("verify boom", parent.compile_outcome.error)
 
+    def test_online_markov_drafter_variable_order_and_bounded_eviction(self) -> None:
+        drafter = speculative_loop.OnlineMarkovDrafter(max_order=3, max_entries=64, max_next_tokens=4)
+        self.assertEqual(drafter.propose([1, 2], 3), [])
+        # Higher-order context [3, 2] -> 7 takes priority over order-1 [2] -> 9.
+        drafter.observe_transition([1, 2], 9)
+        drafter.observe_transition([1, 2], 9)
+        drafter.observe_transition([3, 2], 7)
+        self.assertEqual(drafter.propose([3, 2], 1), [7])
+        self.assertEqual(drafter.propose([99, 2], 1), [9])
+
+        # Multi-token autoregressive rollout across orders 1..3.
+        seq = [10, 11, 12, 13]
+        for i in range(1, len(seq)):
+            drafter.observe_transition(seq[:i], seq[i])
+        self.assertEqual(drafter.propose([500, 10], 3), [11, 12, 13])
+
+        # Bounded entry eviction keeps table size <= max_entries and retains recent contexts.
+        bounded = speculative_loop.OnlineMarkovDrafter(max_order=1, max_entries=3, max_next_tokens=2)
+        for tok in range(10):
+            bounded.observe_transition([tok], tok + 100)
+            self.assertLessEqual(len(bounded), 3)
+        self.assertEqual(bounded.propose([0], 1), [])
+        self.assertEqual(bounded.propose([9], 1), [109])
+
+        # Per-context next-token cap retains the highest-count transition.
+        fanout = speculative_loop.OnlineMarkovDrafter(max_order=1, max_entries=4, max_next_tokens=2)
+        for _ in range(3):
+            fanout.observe_transition([5], 50)
+        fanout.observe_transition([5], 51)
+        fanout.observe_transition([5], 52)
+        fanout.observe_transition([5], 53)
+        self.assertEqual(fanout.propose([5], 1), [50])
+
+    def test_markov_learns_across_calls_with_exact_parity_and_ngram_priority(self) -> None:
+        # Target sequence at positions 3..7: [11, 12, 13, 14, 2] (EOS=2).
+        targets: dict[int, int] = {3: 11, 4: 12, 5: 13, 6: 14, 7: 2}
+
+        def run_body(
+            inputs: Sequence[worker_memory.ResidentTensor],
+        ) -> list[worker_memory.ResidentTensor]:
+            step, cur_tok, out_tokens, done, eos_t = (x.tensor for x in inputs)
+            pos = int(step.item()) + 2
+            nxt = torch.tensor([targets.get(pos, 2)], dtype=torch.int64)
+            nxt = torch.where(done, torch.full_like(cur_tok, 2), nxt)
+            next_done = done | (nxt.unsqueeze(-1) == eos_t).any(dim=-1)
+            out_next = out_tokens.index_copy(1, step.unsqueeze(0), nxt.unsqueeze(1))
+            return [_rt(step + 1), _rt(nxt), _rt(out_next), _rt(next_done)]
+
+        def run_verify(
+            inputs: Sequence[worker_memory.ResidentTensor],
+        ) -> list[worker_memory.ResidentTensor]:
+            v_pos = inputs[1].tensor
+            width = int(v_pos.shape[0])
+            out = torch.zeros((1, width), dtype=torch.int64)
+            for j in range(width):
+                out[0, j] = targets.get(int(v_pos[j].item()), 2)
+            return [_rt(out)]
+
+        def make_spec(
+            drafter: int,
+        ) -> tuple[
+            speculative_loop.CompiledWhileLoopSpeculation[object],
+            _FakeSubgraph,
+            _FakeSubgraph,
+        ]:
+            body_sub = _FakeSubgraph(run_body)
+            verify_sub = _FakeSubgraph(run_verify)
+            markov = (
+                speculative_loop.OnlineMarkovDrafter(max_order=3, max_entries=64)
+                if drafter == worker_pb2.SPECULATION_DRAFTER_MARKOV
+                else None
+            )
+            spec: speculative_loop.CompiledWhileLoopSpeculation[object] = (
+                speculative_loop.CompiledWhileLoopSpeculation(
+                    verify_body=verify_sub,
+                    sample_guard=None,
+                    max_draft_depth=3,
+                    initial_draft_depth=3,
+                    max_ngram_order=4,
+                    step_idx=0,
+                    tok_idx=1,
+                    out_tokens_idx=2,
+                    has_done=True,
+                    done_idx=3,
+                    position_offset=2,
+                    max_steps=8,
+                    max_cache_len=16,
+                    pad_token_id=2,
+                    has_eos=True,
+                    eos_inv_idx=0,
+                    prompt_outer_slot=0,
+                    verify_carried_indices=(),
+                    verify_invariant_indices=(),
+                    output_tokens_inplace=False,
+                    pos_dtype=torch.int64,
+                    drafter=drafter,
+                    markov=markov,
+                )
+            )
+            return spec, body_sub, verify_sub
+
+        invariants = [_rt(torch.tensor([2], dtype=torch.int64))]
+
+        def init_carried() -> list[worker_memory.ResidentTensor]:
+            out0 = torch.full((1, 8), 2, dtype=torch.int64)
+            out0[0, 0] = 10
+            return [
+                _rt(torch.tensor(1, dtype=torch.int64)),
+                _rt(torch.tensor([10], dtype=torch.int64)),
+                _rt(out0),
+                _rt(torch.tensor([False], dtype=torch.bool)),
+            ]
+
+        def run_unspec() -> list[worker_memory.ResidentTensor]:
+            cur = init_carried()
+            while int(cur[0].tensor.item()) < 8 and not bool(cur[3].tensor.all().item()):
+                cur = run_body([*cur, *invariants])
+            return cur
+
+        ngram_spec, ngram_body, ngram_verify = make_spec(worker_pb2.SPECULATION_DRAFTER_NGRAM)
+        markov_spec, markov_body, markov_verify = make_spec(worker_pb2.SPECULATION_DRAFTER_MARKOV)
+
+        # Call 1: prompt lacks suffix; both run base steps, and Markov learns online.
+        prompt1 = torch.tensor([[90, 91, 92]], dtype=torch.int64)
+        ref1 = run_unspec()
+        got_n1, _ = speculative_loop.execute_speculative_while_loop(
+            ngram_spec, ngram_body, init_carried(), invariants, prompt1, 0, None, None, None, run_unspec
+        )
+        got_m1, _ = speculative_loop.execute_speculative_while_loop(
+            markov_spec, markov_body, init_carried(), invariants, prompt1, 0, None, None, None, run_unspec
+        )
+        self.assertEqual(ngram_verify.calls, 0)
+        self.assertEqual(markov_verify.calls, 0)
+        for i in range(4):
+            self.assertTrue(torch.equal(got_n1[i].tensor, ref1[i].tensor))
+            self.assertTrue(torch.equal(got_m1[i].tensor, ref1[i].tensor))
+
+        # Call 2: disjoint prompt without suffix; NGRAM still misses, Markov drafts and accepts.
+        prompt2 = torch.tensor([[80, 81, 82]], dtype=torch.int64)
+        got_n2, st_n2 = speculative_loop.execute_speculative_while_loop(
+            ngram_spec, ngram_body, init_carried(), invariants, prompt2, 0, None, None, None, run_unspec
+        )
+        got_m2, st_m2 = speculative_loop.execute_speculative_while_loop(
+            markov_spec, markov_body, init_carried(), invariants, prompt2, 0, None, None, None, run_unspec
+        )
+        self.assertEqual(ngram_verify.calls, 0)
+        self.assertEqual(st_n2.verify_step_count, 0)
+        self.assertEqual(markov_verify.calls, 2)
+        self.assertEqual(st_m2.base_step_count, 0)
+        self.assertEqual(list(st_m2.accepted_by_position), [1, 1, 1])
+        for i in range(4):
+            self.assertTrue(torch.equal(got_n2[i].tensor, ref1[i].tensor))
+            self.assertTrue(torch.equal(got_m2[i].tensor, ref1[i].tensor))
+
+        # Call 3: exact prompt suffix [10] -> [40, 41, 42] overrides Markov [11, 12, 13]
+        # and maintains exact parity even when draft[2]=42 is rejected (target=99).
+        targets = {3: 40, 4: 41, 5: 99, 6: 2}
+        prompt3 = torch.tensor([[10, 40, 41, 42]], dtype=torch.int64)
+        ref3 = run_unspec()
+        got_m3, st_m3 = speculative_loop.execute_speculative_while_loop(
+            markov_spec, markov_body, init_carried(), invariants, prompt3, 0, None, None, None, run_unspec
+        )
+        self.assertGreaterEqual(st_m3.accepted_by_position[0], 1)
+        self.assertGreaterEqual(st_m3.accepted_by_position[1], 1)
+        for i in range(4):
+            self.assertTrue(torch.equal(got_m3[i].tensor, ref3[i].tensor))
+
+    def test_compile_function_speculation_drafter_selection(self) -> None:
+        def make_req(
+            drafter: worker_pb2.SpeculationDrafter,
+        ) -> worker_pb2.DefineFunctionRequest:
+            cond = worker_pb2.FunctionSubgraph(num_inputs=3, ops=[], output_slots=[0])
+            body = worker_pb2.FunctionSubgraph(num_inputs=3, ops=[], output_slots=[0, 1, 2])
+            verify = worker_pb2.FunctionSubgraph(num_inputs=2, ops=[], output_slots=[0])
+            return worker_pb2.DefineFunctionRequest(
+                name="drafter_select",
+                num_inputs=3,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        unpack_outputs=3,
+                        while_loop=worker_pb2.WhileLoopOp(
+                            cond=cond,
+                            body=body,
+                            carried_slots=[0, 1, 2],
+                            speculation=worker_pb2.WhileLoopSpeculationPlan(
+                                verify_body=verify,
+                                max_draft_depth=2,
+                                initial_draft_depth=2,
+                                max_ngram_order=4,
+                                step_carried_index=0,
+                                token_carried_index=1,
+                                output_tokens_carried_index=2,
+                                max_steps=4,
+                                max_cache_len=8,
+                                drafter=drafter,
+                            ),
+                        ),
+                    )
+                ],
+                output_slots=[3],
+            )
+
+        fn_default = worker_server.compile_function(
+            make_req(worker_pb2.SPECULATION_DRAFTER_UNSPECIFIED), torch.device("cpu")
+        )
+        wl_default = fn_default.ops[0].while_loop
+        assert wl_default is not None and wl_default.speculation is not None
+        self.assertEqual(wl_default.speculation.drafter, worker_pb2.SPECULATION_DRAFTER_NGRAM)
+        self.assertIsNone(wl_default.speculation.markov)
+
+        fn_ngram = worker_server.compile_function(
+            make_req(worker_pb2.SPECULATION_DRAFTER_NGRAM), torch.device("cpu")
+        )
+        wl_ngram = fn_ngram.ops[0].while_loop
+        assert wl_ngram is not None and wl_ngram.speculation is not None
+        self.assertEqual(wl_ngram.speculation.drafter, worker_pb2.SPECULATION_DRAFTER_NGRAM)
+        self.assertIsNone(wl_ngram.speculation.markov)
+
+        fn_markov = worker_server.compile_function(
+            make_req(worker_pb2.SPECULATION_DRAFTER_MARKOV), torch.device("cpu")
+        )
+        wl_markov = fn_markov.ops[0].while_loop
+        assert wl_markov is not None and wl_markov.speculation is not None
+        self.assertEqual(wl_markov.speculation.drafter, worker_pb2.SPECULATION_DRAFTER_MARKOV)
+        self.assertIsInstance(wl_markov.speculation.markov, speculative_loop.OnlineMarkovDrafter)
+
+        # Unknown proto3 open-enum value (field 22 varint 99) must fail DefineFunction validation.
+        req_unknown = make_req(worker_pb2.SPECULATION_DRAFTER_UNSPECIFIED)
+        req_unknown.ops[0].while_loop.speculation.MergeFromString(b"\xb0\x01\x63")
+        with self.assertRaises(ValueError):
+            worker_server.compile_function(req_unknown, torch.device("cpu"))
+
 
 if __name__ == "__main__":
     unittest.main()

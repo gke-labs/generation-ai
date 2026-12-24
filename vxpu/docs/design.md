@@ -1244,14 +1244,19 @@ including an optional `sample_guard` subgraph when the loop body branches on
 runtime sampling flags and the outer `prompt_ids` slot when prefill shares the
 embedding weight. Whenever loop structure, non-KV recurrent state, causal
 masking, or sampling behavior cannot be verified losslessly, the router fails
-closed and leaves the `WhileLoopOp` unchanged. At runtime, `TensorWorker`
-executes the explicit plan with a zero-weight prompt and output history n-gram
-drafter, verifies `K + 1` tokens in one forward pass, commits the longest exact
-greedy match while stopping cleanly on early EOS, and falls back to the
-original single-token body when `sample_guard` reports active sampling, when
-the drafter finds no match, or when `speculation_depth` is `0`. The worker
-reports only raw per-position draft counts, acceptance counts, and step timings
-in `CallFunctionResponse`, `GetSessionStats`, and `TensorStream` reply frames.
+closed and leaves the `WhileLoopOp` unchanged. At runtime, `TensorWorker` runs
+the drafting strategy selected by `WhileLoopSpeculationPlan.drafter`. By
+default, the worker uses the zero-weight prompt and output history n-gram
+drafter. When the planner selects `SPECULATION_DRAFTER_MARKOV`, the worker
+checks exact n-gram suffixes first and falls back to a bounded online
+variable-order Markov table updated from accepted tokens across invocations of
+the function. The worker verifies `K + 1` tokens in one forward pass, commits
+the longest exact greedy match while stopping cleanly on early EOS, and falls
+back to the original single-token body when `sample_guard` reports active
+sampling, when the drafter finds no match, or when `speculation_depth` is `0`.
+The worker reports only raw per-position draft counts, acceptance counts, and
+step timings in `CallFunctionResponse`, `GetSessionStats`, and `TensorStream`
+reply frames.
 `vxpu-router` feeds those raw counts into `kernelplan.ChooseSpeculationDepth`
 in Go and injects the updated `speculation_depth` on subsequent calls so
 workloads with low acceptance automatically back off to depth `0` while
