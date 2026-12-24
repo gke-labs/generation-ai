@@ -775,34 +775,55 @@ func TestRewriteHorizontalMM_WhileLoopSubgraphs(t *testing.T) {
 		for _, m := range []int64{1, 4} {
 			req := makeWhileLoopHMMReq(m, false)
 			orig := proto.CloneOf(req)
-			wantBodyOps := []string{"aten.cat.default", "aten.t.default", "aten.mm.default", "aten.split_with_sizes.default", "aten.silu.default", "aten.copy_.default"}
+			wantOuterOps := []string{"aten.cat.default", "aten.t.default", ""}
+			wantBodyOps := []string{"aten.mm.default", "aten.split_with_sizes.default", "aten.silu.default", "aten.copy_.default"}
 			if m > 1 {
-				wantBodyOps = []string{"aten.cat.default", "aten.t.default", "aten.mm.default", "aten.split_with_sizes.default", "aten.contiguous.default", "aten.contiguous.default", "aten.silu.default", "aten.copy_.default"}
+				wantBodyOps = []string{"aten.mm.default", "aten.split_with_sizes.default", "aten.contiguous.default", "aten.contiguous.default", "aten.silu.default", "aten.copy_.default"}
 			}
 			for _, dev := range []string{"cuda:0", "tpu:0"} {
 				got, summary := rewriteDefineFunctionForDevice(req, dev)
 				if !proto.Equal(req, orig) {
 					t.Fatalf("m=%d dev=%s mutated caller request", m, dev)
 				}
-				if ruleCount(summary, horizontalMMRuleName) != 1 || (dev == "cuda:0" && len(summary) != 1) {
-					t.Fatalf("m=%d dev=%s summary=%v, want %s=1", m, dev, summary, horizontalMMRuleName)
+				if ruleCount(summary, horizontalMMRuleName) != 1 || ruleCount(summary, whileLoopLICMRuleName) != 2 || (dev == "cuda:0" && len(summary) != 2) {
+					t.Fatalf("m=%d dev=%s summary=%v, want %s=1 %s=2", m, dev, summary, horizontalMMRuleName, whileLoopLICMRuleName)
 				}
-				wl := got.GetOps()[0].GetWhileLoop()
+				if gotOuter := opNamesOf(got); !slices.Equal(gotOuter, wantOuterOps) || got.GetOps()[0].GetProvenanceId() != 1 {
+					t.Fatalf("m=%d dev=%s outer ops=%v (prov=%d), want %v (prov=1)", m, dev, gotOuter, got.GetOps()[0].GetProvenanceId(), wantOuterOps)
+				}
+				wl := got.GetOps()[2].GetWhileLoop()
+				if wl == nil || !slices.Equal(wl.GetInvariantSlots(), []uint32{2, 6}) {
+					t.Fatalf("m=%d dev=%s invariant_slots=%v, want [2 6]", m, dev, wl.GetInvariantSlots())
+				}
 				gotBody := wl.GetBody()
 				gotOps := opNamesOf(&pb.DefineFunctionRequest{Ops: gotBody.GetOps()})
-				if !slices.Equal(gotOps, wantBodyOps) || gotBody.GetOps()[0].GetProvenanceId() != 1 {
-					t.Fatalf("m=%d dev=%s body ops=%v (prov=%d), want %v (prov=1)", m, dev, gotOps, gotBody.GetOps()[0].GetProvenanceId(), wantBodyOps)
+				if !slices.Equal(gotOps, wantBodyOps) {
+					t.Fatalf("m=%d dev=%s body ops=%v, want %v", m, dev, gotOps, wantBodyOps)
 				}
+				if _, ok := newSSAGraph(got); !ok {
+					t.Fatalf("m=%d dev=%s rewritten outer graph failed SSA validation", m, dev)
+				}
+				// Evaluate hoisted outer ops and pass result into gotBody to verify numerical equivalence.
 				origBody := orig.GetOps()[0].GetWhileLoop().GetBody()
 				asReq := func(s *pb.FunctionSubgraph) *pb.DefineFunctionRequest {
 					return &pb.DefineFunctionRequest{NumInputs: s.GetNumInputs(), Ops: s.GetOps(), OutputSlots: s.GetOutputSlots(), SlotMeta: s.GetSlotMeta()}
 				}
-				assertGraphEquiv(t, asReq(origBody), asReq(gotBody), []testTensor{
-					makeTestTensor(1, m, 6), makeTestTensor(2, m, 5), makeTestTensor(3, 8, 6), makeTestTensor(4), makeTestTensor(5, 5, 6),
-				})
+				xIn, vIn, wqIn, flagIn, wvIn := makeTestTensor(1, m, 6), makeTestTensor(2, m, 5), makeTestTensor(3, 8, 6), makeTestTensor(4), makeTestTensor(5, 5, 6)
+				hoisted := evalTestGraph(t, &pb.DefineFunctionRequest{
+					NumInputs: got.GetNumInputs(), BoundInputHandles: got.GetBoundInputHandles(),
+					Ops: got.GetOps()[:2], OutputSlots: []uint32{6}, SlotMeta: got.GetSlotMeta()[:7],
+				}, []testTensor{xIn, vIn, flagIn, wqIn, wvIn})
+				origOut := evalTestGraph(t, asReq(origBody), []testTensor{xIn, vIn, wqIn, flagIn, wvIn})
+				gotOut := evalTestGraph(t, asReq(gotBody), []testTensor{xIn, vIn, flagIn, hoisted[0]})
+				for i := range origOut {
+					if !slices.Equal(origOut[i].shape, gotOut[i].shape) || !slices.Equal(origOut[i].data, gotOut[i].data) {
+						t.Fatalf("m=%d dev=%s output[%d] mismatch: got %v, want %v", m, dev, i, gotOut[i], origOut[i])
+					}
+				}
 			}
-			if got, n := rewriteDefineFunction(req, "cpu"); n != 0 || got != req {
-				t.Fatalf("m=%d cpu rewrites=%d, want 0", m, n)
+			_, cpuSummary := rewriteDefineFunctionForDevice(req, "cpu")
+			if ruleCount(cpuSummary, horizontalMMRuleName) != 0 || ruleCount(cpuSummary, whileLoopLICMRuleName) != 2 {
+				t.Fatalf("m=%d cpu summary=%v, want %s=0 %s=2", m, cpuSummary, horizontalMMRuleName, whileLoopLICMRuleName)
 			}
 		}
 	})
@@ -825,9 +846,18 @@ func TestRewriteHorizontalMM_WhileLoopSubgraphs(t *testing.T) {
 		nested.Ops[0].WhileLoop.Body = midBody
 		for _, dev := range []string{"cuda:0", "tpu:0"} {
 			got, summary := rewriteDefineFunctionForDevice(nested, dev)
-			innerBody := got.GetOps()[0].GetWhileLoop().GetBody().GetOps()[0].GetWhileLoop().GetBody()
-			if ruleCount(summary, horizontalMMRuleName) != 1 || slices.Index(opNamesOf(&pb.DefineFunctionRequest{Ops: innerBody.GetOps()}), "aten.split_with_sizes.default") < 0 {
-				t.Fatalf("dev=%s nested summary=%v inner ops=%v", dev, summary, innerBody.GetOps())
+			if gotOuter := opNamesOf(got); !slices.Equal(gotOuter, []string{"aten.cat.default", "aten.t.default", ""}) {
+				t.Fatalf("dev=%s nested outer ops=%v, want hoisted cat+t before outer WhileLoopOp", dev, gotOuter)
+			}
+			outerWL := got.GetOps()[2].GetWhileLoop()
+			if outerWL == nil || len(outerWL.GetBody().GetOps()) != 1 {
+				t.Fatalf("dev=%s outer body ops=%v, want single nested WhileLoopOp", dev, outerWL.GetBody().GetOps())
+			}
+			innerBody := outerWL.GetBody().GetOps()[0].GetWhileLoop().GetBody()
+			innerOps := opNamesOf(&pb.DefineFunctionRequest{Ops: innerBody.GetOps()})
+			if ruleCount(summary, horizontalMMRuleName) != 1 || slices.Index(innerOps, "aten.split_with_sizes.default") < 0 ||
+				slices.Index(innerOps, "aten.cat.default") >= 0 || slices.Index(innerOps, "aten.t.default") >= 0 {
+				t.Fatalf("dev=%s nested summary=%v inner ops=%v", dev, summary, innerOps)
 			}
 		}
 	})
@@ -917,10 +947,9 @@ func TestRewriteHorizontalMM_WhileLoopSubgraphs(t *testing.T) {
 				if _, ok := newSSAGraph(req); !ok {
 					t.Fatalf("test fixture %q is not a valid SSA graph", tc.name)
 				}
-				orig := proto.CloneOf(req)
 				for _, dev := range []string{"cuda:0", "tpu:0"} {
-					got, summary := rewriteDefineFunctionForDevice(req, dev)
-					if ruleCount(summary, horizontalMMRuleName) != 0 || (dev == "cuda:0" && (len(summary) != 0 || got != req || !proto.Equal(got, orig))) {
+					_, summary := rewriteDefineFunctionForDevice(req, dev)
+					if ruleCount(summary, horizontalMMRuleName) != 0 {
 						t.Fatalf("dev=%s expected no %s rewrite, got summary=%v", dev, horizontalMMRuleName, summary)
 					}
 				}

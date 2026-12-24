@@ -10438,6 +10438,128 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 )
                 self.assertEqual(fn_cg.compile_outcome.status, worker_stats.CompileStatus.COMPILED)
 
+    def test_constant_fold_outer_bound_cat_feeding_while_loop_invariants(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        w1 = torch.tensor([[1.0, -0.5, 0.25, 0.75], [-0.25, 0.5, 1.0, -0.5], [0.5, 0.25, -0.75, 1.0]])
+        w2 = torch.tensor([[0.25, -1.0, 0.5, 0.25], [-0.5, 0.75, 0.25, -0.25]])
+        h_w1, h_w2 = self._put_tensor(sid, w1).handle, self._put_tensor(sid, w2).handle
+
+        def slot(s: int) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(value_slot=s)
+
+        def iv(v: int) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(int_val=v)
+
+        def op(name: str, *args: worker_pb2.OpArg, unpack: int = 0) -> worker_pb2.FunctionOp:
+            return worker_pb2.FunctionOp(op=name, args=list(args), unpack_outputs=unpack)
+
+        def seq_arg(*items: worker_pb2.OpArg) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(sequence_val=worker_pb2.OpArgList(items=list(items)))
+
+        # Outer: 0=step, 1=acc (1x4), 2=limit, 3=w1, 4=w2 -> cat+t -> slot 6 -> WhileLoop invariant_slots.
+        cond_g = worker_pb2.FunctionSubgraph(num_inputs=4, ops=[op("aten.lt.Tensor", slot(0), slot(2))], output_slots=[4])
+        body_g = worker_pb2.FunctionSubgraph(
+            num_inputs=4,
+            ops=[
+                op("aten.add.Scalar", slot(0), iv(1)),
+                op("aten.mm.default", slot(1), slot(3)),
+                op("aten.sum.default", slot(5)),
+                op("aten.add.Tensor", slot(1), slot(6)),
+            ],
+            output_slots=[4, 7],
+        )
+        fn_h = self.stub.DefineFunction(worker_pb2.DefineFunctionRequest(
+            session_id=sid, name="while_loop_folded_cat", num_inputs=3, bound_input_handles=[h_w1, h_w2],
+            ops=[
+                op("aten.cat.default", seq_arg(slot(3), slot(4)), iv(0)),
+                op("aten.t.default", slot(5)),
+                worker_pb2.FunctionOp(
+                    while_loop=worker_pb2.WhileLoopOp(cond=cond_g, body=body_g, carried_slots=[0, 1], invariant_slots=[2, 6]),
+                    unpack_outputs=2,
+                ),
+            ],
+            output_slots=[7, 8], compile=True,
+        )).handle
+        fn = self.servicer._sessions[sid].functions[fn_h]  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        plan = fn.fold_plan
+        assert plan is not None
+        self.assertEqual([o.op_name for o in plan.fold_fn.ops], ["aten.cat.default", "aten.t.default"])
+        self.assertTrue(plan.residual_fn.has_while_loop and len(plan.residual_fn.ops) == 1 and plan.kept_bound_slots == ())
+
+        def expected(acc0: torch.Tensor, steps: int, wa: torch.Tensor, wb: torch.Tensor) -> torch.Tensor:
+            packed_t, acc = torch.cat([wa, wb], dim=0).t(), acc0.clone()
+            for _ in range(steps):
+                acc = acc + torch.mm(acc, packed_t).sum()
+            return acc
+
+        def call_loop(acc: torch.Tensor, steps: int) -> tuple[torch.Tensor, torch.Tensor]:
+            resp = self.stub.CallFunction(worker_pb2.CallFunctionRequest(
+                session_id=sid, handle=fn_h, input_handles=[
+                    self._put_tensor(sid, torch.tensor(0, dtype=torch.int64)).handle,
+                    self._put_tensor(sid, acc).handle,
+                    self._put_tensor(sid, torch.tensor(steps, dtype=torch.int64)).handle,
+                ],
+            ))
+            return self._get_tensor(sid, resp.outputs[0].handle), self._get_tensor(sid, resp.outputs[1].handle)
+
+        fold_calls, orig_exec = 0, worker_server.execute_function
+
+        def counting_exec(
+            target: worker_server._CompiledFunction,  # pyright: ignore[reportPrivateUsage]
+            inputs: Sequence[worker_memory.ResidentTensor],
+        ) -> list[worker_memory.ResidentTensor]:
+            nonlocal fold_calls
+            if target is plan.fold_fn:
+                fold_calls += 1
+            return orig_exec(target, inputs)
+
+        with mock.patch.object(worker_server, "execute_function", side_effect=counting_exec):
+            acc1, acc2 = torch.tensor([[0.5, -0.25, 1.0, 0.25]]), torch.tensor([[-0.5, 0.75, 0.25, -1.0]])
+            s1, o1 = call_loop(acc1, 3)
+            assert plan.cached_folded is not None
+            folded_t1 = plan.cached_folded[0].tensor
+            s2, o2 = call_loop(acc2, 2)
+            s0, o0 = call_loop(acc2, 0)
+            self.assertEqual(fold_calls, 1)
+            self.assertIs(plan.cached_folded[0].tensor, folded_t1)
+            torch.testing.assert_close(s1, torch.tensor(3, dtype=torch.int64))
+            torch.testing.assert_close(o1, expected(acc1, 3, w1, w2))
+            torch.testing.assert_close(s2, torch.tensor(2, dtype=torch.int64))
+            torch.testing.assert_close(o2, expected(acc2, 2, w1, w2))
+            torch.testing.assert_close(s0, torch.tensor(0, dtype=torch.int64))
+            torch.testing.assert_close(o0, acc2)
+
+            # Out-of-band bound weight mutation invalidates cache and re-folds once.
+            delta = torch.full_like(w1, 0.5)
+            self.stub.RunOp(worker_pb2.RunOpRequest(
+                session_id=sid, op="aten.add_.Tensor",
+                args=[worker_pb2.OpArg(tensor_handle=h_w1), worker_pb2.OpArg(tensor_handle=self._put_tensor(sid, delta).handle)],
+            ))
+            self.assertIsNone(plan.cached_folded)
+            _, o3 = call_loop(acc1, 2)
+            self.assertEqual(fold_calls, 2)
+            torch.testing.assert_close(o3, expected(acc1, 2, w1 + delta, w2))
+
+        # Soundness: outer bound-weight pack mutated inside WhileLoopOp.body must not fold.
+        mut_h = self.stub.DefineFunction(worker_pb2.DefineFunctionRequest(
+            session_id=sid, name="while_loop_mutates_packed_inv", num_inputs=2, bound_input_handles=[h_w1],
+            ops=[
+                op("aten.clone.default", slot(2)),
+                worker_pb2.FunctionOp(while_loop=worker_pb2.WhileLoopOp(
+                    cond=worker_pb2.FunctionSubgraph(num_inputs=3, ops=[op("aten.lt.Tensor", slot(0), slot(1))], output_slots=[3]),
+                    body=worker_pb2.FunctionSubgraph(
+                        num_inputs=3, ops=[op("aten.add.Scalar", slot(0), iv(1)), op("aten.zero_.default", slot(2))], output_slots=[3],
+                    ),
+                    carried_slots=[0], invariant_slots=[1, 3],
+                )),
+            ],
+            output_slots=[4], compile=True,
+        )).handle
+        mut_fn = self.servicer._sessions[sid].functions[mut_h]  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(mut_fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        self.assertIsNone(mut_fn.fold_plan)
+
 
 @unittest.skipUnless(_has_torch, "requires torch")
 class TestWorkerServicerXLA(unittest.TestCase):

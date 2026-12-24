@@ -2220,6 +2220,15 @@ class _CompiledFunction:
                 mutated_entries=mutated_entries,
             )
             if folded is None:
+                if self.has_while_loop:
+                    return _execute_function_with_compile_info(
+                        self,
+                        inputs,
+                        update_cudagraph_snapshot=update_cudagraph_snapshot,
+                        deferred_snapshots=deferred_snapshots,
+                        speculation_depth=speculation_depth,
+                        speculation_stats=speculation_stats,
+                    )
                 return execute_function(self, inputs), False
             residual_inputs = [*inputs[: self.num_inputs], *(inputs[s] for s in fold_plan.kept_bound_slots), *folded]
             return fold_plan.residual_fn.execute_with_compile_info(
@@ -2644,6 +2653,9 @@ class _CompiledFunction:
         lookahead: int,
         input_skeys: set[worker_memory.StorageKey] | None,
         bound_entries: Sequence[worker_memory.ResidentTensor],
+        *,
+        speculation_depth: int | None = None,
+        speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
         has_bound = bool(bound_entries)
         if has_bound:
@@ -2667,6 +2679,13 @@ class _CompiledFunction:
         )
         if folded is None:
             def run_eager(xs: Sequence[worker_memory.ResidentTensor]) -> tuple[list[worker_memory.ResidentTensor], bool]:
+                if self.has_while_loop:
+                    return _execute_function_with_compile_info(
+                        self,
+                        xs,
+                        speculation_depth=speculation_depth,
+                        speculation_stats=speculation_stats,
+                    )
                 return execute_function(self, xs), False
             if has_bound:
                 return _execute_with_bound_entries(run_eager, input_handles[: self.num_inputs], bound_entries, prefetcher, input_skeys)
@@ -2675,7 +2694,15 @@ class _CompiledFunction:
             input_skeys.update(k for e in source_entries if (k := worker_memory.storage_key(e.tensor)) is not None)
         res_bound = (*(bound_entries[s - self.num_inputs] for s in fold_plan.kept_bound_slots), *folded) if has_bound else folded
         res_handles = [*input_handles[: self.num_inputs], *(input_handles[s] for s in fold_plan.kept_bound_slots), *([0] * fold_plan.fold_fn.num_outputs)]
-        return fold_plan.residual_fn.execute_with_prefetch(res_handles, prefetcher, lookahead, input_skeys, res_bound)
+        return fold_plan.residual_fn.execute_with_prefetch(
+            res_handles,
+            prefetcher,
+            lookahead,
+            input_skeys,
+            res_bound,
+            speculation_depth=speculation_depth,
+            speculation_stats=speculation_stats,
+        )
 
     def execute_with_prefetch(
         self,
@@ -2690,7 +2717,14 @@ class _CompiledFunction:
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
         if (fold_plan := self.fold_plan) is not None:
             return self._execute_folded_with_prefetch(
-                fold_plan, input_handles, prefetcher, lookahead, input_skeys, bound_entries
+                fold_plan,
+                input_handles,
+                prefetcher,
+                lookahead,
+                input_skeys,
+                bound_entries,
+                speculation_depth=speculation_depth,
+                speculation_stats=speculation_stats,
             )
         has_bound_cache = bool(bound_entries)
         bound_start = self.total_inputs - len(bound_entries) if has_bound_cache else self.total_inputs
@@ -5683,12 +5717,24 @@ def _build_remapped_subgraph(
             if slot_meta:
                 slot_meta.append(src.slot_meta[op.output_start + offset])
         next_slot += produced
+        while_loop: _CompiledWhileLoop | None = None
+        if op.while_loop is not None:
+            spec = op.while_loop.speculation
+            if spec is not None and spec.prompt_outer_slot is not None:
+                spec = replace(spec, prompt_outer_slot=slot_map[spec.prompt_outer_slot])
+            while_loop = replace(
+                op.while_loop,
+                carried_slots=tuple(slot_map[s] for s in op.while_loop.carried_slots),
+                invariant_slots=tuple(slot_map[s] for s in op.while_loop.invariant_slots),
+                speculation=spec,
+            )
         new_ops.append(_CompiledOp(
             op_name=op.op_name, fn=op.fn,
             args=tuple(_remap_compiled_arg(a, slot_map) for a in op.args),
             kwargs=tuple((k, _remap_compiled_arg(v, slot_map)) for k, v in op.kwargs),
             output_start=out_start, unpack_outputs=op.unpack_outputs,
             input_slots=tuple(sorted(s for s in used if s < total_inputs)), provenance_id=op.provenance_id,
+            while_loop=while_loop,
         ))
     out_slots = tuple(slot_map[s] for s in orig_output_slots)
     compiled_ops = _attach_release_slots(new_ops, out_slots, defined_at, last_use)
@@ -5706,7 +5752,8 @@ def _build_remapped_subgraph(
         output_input_aliases=out_aliases,
         passthrough_input_slots=tuple(dict.fromkeys(s for s in out_slots if s < total_inputs)),
         safe_reshape_ops=frozenset(old_to_new[i] for i in src.safe_reshape_ops if i in old_to_new),
-        device=src.device, compile_mode=src.compile_mode, dynamic_input_slots=src.dynamic_input_slots,
+        device=src.device, compile_mode=src.compile_mode, has_while_loop=src.has_while_loop,
+        dynamic_input_slots=src.dynamic_input_slots,
         static_input_slots=frozenset(slot_map[s] for s in src.static_input_slots if s in slot_map),
     )
 
@@ -5805,7 +5852,7 @@ def _build_constant_fold_plan(
     all_written_slots: set[int],
 ) -> _ConstantFoldPlan | None:
     """Identifies pure bound-weight packing ops and splits them from the per-step graph."""
-    if fn.has_while_loop or not fn.bound_input_handles or not fn.ops:
+    if not fn.bound_input_handles or not fn.ops:
         return None
     part = _select_foldable_ops(fn, op_used_slots, op_has_writes, defined_at, alias_children, all_written_slots)
     if part is None:
@@ -5887,9 +5934,14 @@ def _compile_subgraph(
             )
             if not loop_det:
                 all_ops_deterministic = False
+            wl = op.while_loop
+            assert wl is not None
             ops.append(op)
-            op_used_slots.append(())
-            op_has_writes.append(False)
+            wl_used = (*wl.carried_slots, *wl.invariant_slots)
+            if wl.speculation is not None and wl.speculation.prompt_outer_slot is not None:
+                wl_used = (*wl_used, wl.speculation.prompt_outer_slot)
+            op_used_slots.append(wl_used)
+            op_has_writes.append(bool(wl.body.mutates_input_slots))
             continue
 
         used_slots: list[int] = []
