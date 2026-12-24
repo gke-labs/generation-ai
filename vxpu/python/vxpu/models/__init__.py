@@ -36,6 +36,15 @@ from .layers import (
     dequantize_fp8,
     fp8_linear,
 )
+from .muse_glimmer import (
+    MuseGlimmerAttention,
+    MuseGlimmerCache,
+    MuseGlimmerConfig,
+    MuseGlimmerDecoderLayer,
+    MuseGlimmerForCausalLM,
+    MuseGlimmerModel,
+    load_muse_glimmer_from_hf,
+)
 from .qwen2_5 import (
     Qwen2_5Attention,
     Qwen2_5Cache,
@@ -72,6 +81,12 @@ __all__ = [
     "IndexerSelector",
     "Linear",
     "MappingTensorSource",
+    "MuseGlimmerAttention",
+    "MuseGlimmerCache",
+    "MuseGlimmerConfig",
+    "MuseGlimmerDecoderLayer",
+    "MuseGlimmerForCausalLM",
+    "MuseGlimmerModel",
     "NGramEmbedding",
     "PLELayer",
     "QSAIndexer",
@@ -96,6 +111,7 @@ __all__ = [
     "dequantize_fp8",
     "fp8_linear",
     "load_direct_tensors",
+    "load_muse_glimmer_from_hf",
     "load_qwen2_5_from_hf",
     "load_qwen4_from_hf",
     "open_tensor_source",
