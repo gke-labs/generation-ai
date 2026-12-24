@@ -227,6 +227,34 @@ class MuseGlimmerTest(unittest.TestCase):
             muse_glimmer.MuseGlimmerConfig.from_dict({"model_type": "muse_glimmer_text", "hidden_activation": "gelu"})
         with self.assertRaises(ValueError):
             muse_glimmer.MuseGlimmerConfig.from_dict(
+                {"model_type": "muse_glimmer_text", "hidden_activation": None, "hidden_act": "gelu"}
+            )
+
+        # Explicit JSON null values in text_config fall back to secondary keys and defaults.
+        cfg_nulls = muse_glimmer.MuseGlimmerConfig.from_dict({
+            "model_type": "muse_glimmer",
+            "tie_word_embeddings": True,
+            "pad_token_id": 0,
+            "text_config": {
+                "model_type": "muse_glimmer_text",
+                "hidden_activation": None,
+                "hidden_act": "silu",
+                "rope_parameters": {"rope_theta": None, "rope_type": "default"},
+                "rope_theta": 10000.0,
+                "tie_word_embeddings": None,
+                "pad_token_id": None,
+                "num_hidden_layers": 2,
+                "layer_types": ["full_attention", "sliding_attention"],
+            },
+        })
+        self.assertEqual(cfg_nulls.rope_theta, 10000.0)
+        self.assertTrue(cfg_nulls.tie_word_embeddings)
+        self.assertEqual(cfg_nulls.pad_token_id, 0)
+        # Default layer_rope_theta follows explicit layer_types (0.0 for full_attention, rope_theta for sliding).
+        self.assertEqual(cfg_nulls.layer_rope_theta, (0.0, 10000.0))
+
+        with self.assertRaises(ValueError):
+            muse_glimmer.MuseGlimmerConfig.from_dict(
                 {"model_type": "muse_glimmer_text", "rope_parameters": {"rope_type": "yarn"}}
             )
         with self.assertRaises(ValueError):

@@ -59,6 +59,13 @@ def _rms_norm_no_scale(x: torch.Tensor, eps: float) -> torch.Tensor:
     return (h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + eps)).to(x.dtype)
 
 
+def _first_non_null(*values: Any) -> Any:
+    for value in values:
+        if value is not None:
+            return value
+    return None
+
+
 @dataclass(frozen=True)
 class MuseGlimmerConfig:
     """Architecture settings parsed from a Hugging Face Muse Glimmer config.json."""
@@ -115,8 +122,8 @@ class MuseGlimmerConfig:
                     raise ValueError(f"MuseGlimmerModel does not support layer_type {layer_type!r}")
         if not self.layer_rope_theta:
             default_thetas = tuple(
-                0.0 if (self.num_hidden_layers - 1 - i) % 4 == 0 else self.rope_theta
-                for i in range(self.num_hidden_layers)
+                0.0 if layer_type == "full_attention" else self.rope_theta
+                for layer_type in self.layer_types
             )
             object.__setattr__(self, "layer_rope_theta", default_thetas)
         elif len(self.layer_rope_theta) != self.num_hidden_layers:
@@ -137,7 +144,7 @@ class MuseGlimmerConfig:
             if mt is not None and str(mt) not in _SUPPORTED_MODEL_TYPES:
                 raise ValueError(f"MuseGlimmerModel does not support model_type {mt!r}")
 
-        act = text.get("hidden_activation", text.get("hidden_act"))
+        act = _first_non_null(text.get("hidden_activation"), text.get("hidden_act"))
         if act is not None and str(act) != "silu":
             raise ValueError(f"MuseGlimmerModel does not support hidden_activation {act!r}")
 
@@ -167,7 +174,7 @@ class MuseGlimmerConfig:
             if len(seq) == 2:
                 fp8_block_size = (int(seq[0]), int(seq[1]))
 
-        num_heads = int(text.get("num_attention_heads", cls.num_attention_heads))
+        num_heads = int(_first_non_null(text.get("num_attention_heads"), cls.num_attention_heads))
         raw_layer_types = text.get("layer_types")
         layer_types = (
             tuple(str(t) for t in cast(list[Any] | tuple[Any, ...], raw_layer_types))
@@ -185,31 +192,33 @@ class MuseGlimmerConfig:
         softcap = float(raw_softcap) if raw_softcap is not None else None
         raw_sw = text.get("sliding_window", cls.sliding_window)
         sliding_window = int(raw_sw) if raw_sw is not None else None
-        raw_pad = text.get("pad_token_id", raw.get("pad_token_id"))
+        raw_pad = _first_non_null(text.get("pad_token_id"), raw.get("pad_token_id"))
         pad_token_id = int(raw_pad) if raw_pad is not None else None
         dtype_name = str(
             text.get("dtype") or text.get("torch_dtype") or raw.get("dtype") or raw.get("torch_dtype") or "bfloat16"
         )
 
         return cls(
-            vocab_size=int(text.get("vocab_size", cls.vocab_size)),
-            hidden_size=int(text.get("hidden_size", cls.hidden_size)),
-            intermediate_size=int(text.get("intermediate_size", cls.intermediate_size)),
-            num_hidden_layers=int(text.get("num_hidden_layers", cls.num_hidden_layers)),
+            vocab_size=int(_first_non_null(text.get("vocab_size"), cls.vocab_size)),
+            hidden_size=int(_first_non_null(text.get("hidden_size"), cls.hidden_size)),
+            intermediate_size=int(_first_non_null(text.get("intermediate_size"), cls.intermediate_size)),
+            num_hidden_layers=int(_first_non_null(text.get("num_hidden_layers"), cls.num_hidden_layers)),
             num_attention_heads=num_heads,
-            num_key_value_heads=int(text.get("num_key_value_heads", cls.num_key_value_heads)),
-            head_dim=int(text["head_dim"]) if text.get("head_dim") is not None else cls.head_dim,
-            rms_norm_eps=float(text.get("rms_norm_eps", cls.rms_norm_eps)),
-            post_norm_eps=float(text.get("post_norm_eps", cls.post_norm_eps)),
-            qk_scale_factor=float(text.get("qk_scale_factor", cls.qk_scale_factor)),
-            output_multiplier=float(text.get("output_multiplier", cls.output_multiplier)),
+            num_key_value_heads=int(_first_non_null(text.get("num_key_value_heads"), cls.num_key_value_heads)),
+            head_dim=int(_first_non_null(text.get("head_dim"), cls.head_dim)),
+            rms_norm_eps=float(_first_non_null(text.get("rms_norm_eps"), cls.rms_norm_eps)),
+            post_norm_eps=float(_first_non_null(text.get("post_norm_eps"), cls.post_norm_eps)),
+            qk_scale_factor=float(_first_non_null(text.get("qk_scale_factor"), cls.qk_scale_factor)),
+            output_multiplier=float(_first_non_null(text.get("output_multiplier"), cls.output_multiplier)),
             final_logit_softcapping=softcap,
-            rope_theta=float(rope.get("rope_theta", text.get("rope_theta", cls.rope_theta))),
+            rope_theta=float(_first_non_null(rope.get("rope_theta"), text.get("rope_theta"), cls.rope_theta)),
             sliding_window=sliding_window,
             layer_types=layer_types,
             layer_rope_theta=layer_rope_theta,
-            attention_bias=bool(text.get("attention_bias", cls.attention_bias)),
-            tie_word_embeddings=bool(text.get("tie_word_embeddings", raw.get("tie_word_embeddings", cls.tie_word_embeddings))),
+            attention_bias=bool(_first_non_null(text.get("attention_bias"), cls.attention_bias)),
+            tie_word_embeddings=bool(
+                _first_non_null(text.get("tie_word_embeddings"), raw.get("tie_word_embeddings"), cls.tie_word_embeddings)
+            ),
             pad_token_id=pad_token_id,
             fp8_block_size=fp8_block_size,
             dtype=HF_DTYPES.get(dtype_name, torch.bfloat16),
