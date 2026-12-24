@@ -24,15 +24,19 @@ compiles the same way, under its own repository names.
 """
 
 from collections import OrderedDict, deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import hashlib
 import json
 import logging
 import os
 import re
+import stat
+import tempfile
 import threading
 import time
 from urllib.parse import quote
+import zipfile
+import zlib
 
 import requests
 
@@ -54,10 +58,33 @@ ANNOTATION_SOURCE_COMMIT = "vnd.gke-labs.vxpu.source.commit"
 DEFAULT_PULL_TIMEOUT_S: float = 10.0
 DEFAULT_PUSH_TIMEOUT_S: float = 60.0
 DEFAULT_MAX_PENDING_UPLOADS: int = 32
+DEFAULT_MAX_CACHE_ENTRY_BYTES: int = 256 * 1024 * 1024
 _MAX_RECORDED_UPLOADS: int = 4096
 
 TAG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")  # with fullmatch: modelstore's tag grammar, whole string
 _ETAG_SHA256_RE = re.compile(r'"([0-9a-fA-F]{64})"')
+
+
+def _safe_unlink(path: str) -> None:
+    """Removes path if present, ignoring OSError."""
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _resolve_bundle_path(root_real: str, name: str) -> tuple[str, str]:
+    """Validates a relative archive member path and resolves it inside root_real."""
+    rel = name.replace("\\", "/") if os.sep == "\\" else name
+    if not rel or rel.startswith("/") or "\\" in rel or "\x00" in rel:
+        raise ValueError(f"invalid archive member path {name!r}")
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"invalid archive member path {name!r}")
+    dest_real = os.path.realpath(os.path.join(root_real, *parts))
+    if dest_real == root_real or os.path.commonpath([root_real, dest_real]) != root_real:
+        raise ValueError(f"archive member escapes root: {name!r}")
+    return rel, dest_real
 
 
 def _validate_artifact_ref(name: str, tag: str, remote_path: str) -> tuple[str, str]:
@@ -218,6 +245,7 @@ def pull_file(
     dest_path: str,
     *,
     timeout: float = DEFAULT_PULL_TIMEOUT_S,
+    max_bytes: int = 0,
 ) -> bool:
     """Downloads /<name>/resolve/<tag>/<remote_path> and atomically stages it at dest_path.
 
@@ -236,6 +264,10 @@ def pull_file(
             err_body = next(resp.iter_content(200), b"").decode("utf-8", "replace")
             raise RuntimeError(f"fetching {repo}:{tag}/{rel}: HTTP {resp.status_code} {err_body}")
         expected_len = resp.headers.get("Content-Length")
+        if max_bytes > 0 and expected_len is not None and expected_len.isdigit() and int(expected_len) > max_bytes:
+            raise ValueError(
+                f"artifact {repo}:{tag}/{rel} exceeds size cap ({int(expected_len)} > {max_bytes} bytes)"
+            )
         etag_match = _ETAG_SHA256_RE.fullmatch(resp.headers.get("ETag", "").strip())
         expected_sha = etag_match.group(1).lower() if etag_match is not None else ""
         os.makedirs(os.path.dirname(dest_abs), exist_ok=True)
@@ -245,8 +277,12 @@ def pull_file(
             with open(staging_path, "wb") as f:
                 for chunk in resp.iter_content(chunk_size=1 << 20):
                     if chunk:
-                        f.write(chunk)
                         written += len(chunk)
+                        if max_bytes > 0 and written > max_bytes:
+                            raise ValueError(
+                                f"artifact {repo}:{tag}/{rel} exceeds size cap ({written} > {max_bytes} bytes)"
+                            )
+                        f.write(chunk)
                         if hasher is not None:
                             hasher.update(chunk)
             if expected_len is not None and expected_len.isdigit() and written != int(expected_len):
@@ -259,11 +295,7 @@ def pull_file(
                 )
             os.replace(staging_path, dest_abs)
         finally:
-            if os.path.exists(staging_path):
-                try:
-                    os.unlink(staging_path)
-                except OSError:
-                    pass
+            _safe_unlink(staging_path)
     return True
 
 
@@ -287,6 +319,7 @@ class ArtifactCache:
         pull_timeout: float = DEFAULT_PULL_TIMEOUT_S,
         push_timeout: float = DEFAULT_PUSH_TIMEOUT_S,
         max_pending_uploads: int = DEFAULT_MAX_PENDING_UPLOADS,
+        max_entry_bytes: int = DEFAULT_MAX_CACHE_ENTRY_BYTES,
     ) -> None:
         self._base_url: str = base_url.strip().rstrip("/")
         self._repository: str = repository.strip("/")
@@ -294,12 +327,30 @@ class ArtifactCache:
         self._pull_timeout: float = pull_timeout
         self._push_timeout: float = push_timeout
         self._max_pending_uploads: int = max(1, max_pending_uploads)
+        self._max_entry_bytes: int = max(0, max_entry_bytes)
         self._cond = threading.Condition()
-        self._queue: deque[tuple[str, str, str, dict[str, str]]] = deque()
+        self._queue: deque[tuple[str, str, str, dict[str, str], bool]] = deque()
         self._queued_or_active: set[str] = set()
         self._uploaded: OrderedDict[str, None] = OrderedDict()
+        self._synced_bundles: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._closed: bool = False
         self._worker: threading.Thread | None = None
+
+    def _can_enqueue_locked(self, tag: str) -> bool:
+        if self._closed or tag in self._queued_or_active or tag in self._uploaded:
+            return False
+        if len(self._queue) >= self._max_pending_uploads:
+            _LOG.warning("modelstore artifact upload queue full; dropping upload repo=%s tag=%s", self._repository, tag)
+            return False
+        return True
+
+    def _record_synced_bundle(self, tag: str, dir_real: str) -> None:
+        key = (tag, dir_real)
+        with self._cond:
+            self._synced_bundles[key] = None
+            self._synced_bundles.move_to_end(key)
+            if len(self._synced_bundles) > _MAX_RECORDED_UPLOADS:
+                self._synced_bundles.popitem(last=False)
 
     def pull(self, tag: str, remote_path: str, dest_path: str) -> bool:
         """Fetches remote_path for tag from modelstore and stages it atomically at dest_path.
@@ -308,7 +359,13 @@ class ArtifactCache:
         """
         try:
             hit = pull_file(
-                self._base_url, self._repository, tag, remote_path, dest_path, timeout=self._pull_timeout
+                self._base_url,
+                self._repository,
+                tag,
+                remote_path,
+                dest_path,
+                timeout=self._pull_timeout,
+                max_bytes=self._max_entry_bytes,
             )
         except (requests.RequestException, RuntimeError, OSError, ValueError) as exc:
             _LOG.warning(
@@ -320,6 +377,78 @@ class ArtifactCache:
             _LOG.debug("modelstore artifact miss repo=%s tag=%s path=%s", self._repository, tag, remote_path)
         return hit
 
+    def pull_bundle(self, tag: str, target_dir: str, *, remote_path: str = "") -> bool:
+        """Pulls a zipped cache bundle for tag and extracts missing regular files atomically."""
+        rel = remote_path.lstrip("/") or f"{tag}.zip"
+        bundle_tmp = ""
+        staged: list[tuple[str, str]] = []
+        try:
+            target_real = os.path.realpath(target_dir)
+            with self._cond:
+                if (tag, target_real) in self._synced_bundles:
+                    self._synced_bundles.move_to_end((tag, target_real))
+                    return True
+            os.makedirs(target_real, exist_ok=True)
+            fd, bundle_tmp = tempfile.mkstemp(prefix=".vxpu-bundle-pull-", suffix=".tmp", dir=target_real)
+            os.close(fd)
+            if not self.pull(tag, rel, bundle_tmp):
+                return False
+            with zipfile.ZipFile(bundle_tmp, "r") as zf:
+                members: list[tuple[zipfile.ZipInfo, str, str]] = []
+                seen: set[str] = set()
+                declared = 0
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    member_rel, dest_real = _resolve_bundle_path(target_real, info.filename)
+                    if member_rel in seen or stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG):
+                        raise ValueError(f"invalid archive entry {member_rel!r}")
+                    seen.add(member_rel)
+                    declared += info.file_size
+                    if self._max_entry_bytes > 0 and declared > self._max_entry_bytes:
+                        raise ValueError(f"bundle {self._repository}:{tag} exceeds size cap ({declared} > {self._max_entry_bytes})")
+                    members.append((info, member_rel, dest_real))
+                if not members:
+                    return False
+                extracted = 0
+                stamp = f"{time.time_ns()}.{threading.get_ident()}.{os.getpid()}.tmp"
+                for info, member_rel, dest_real in members:
+                    parent = os.path.dirname(dest_real)
+                    os.makedirs(parent, exist_ok=True)
+                    if os.path.commonpath([target_real, os.path.realpath(parent)]) != target_real:
+                        raise ValueError(f"archive member parent escapes root: {member_rel!r}")
+                    try:
+                        st = os.lstat(dest_real)
+                    except FileNotFoundError:
+                        st = None
+                    if st is not None:
+                        if stat.S_ISREG(st.st_mode):
+                            continue
+                        raise ValueError(f"refusing to overwrite non-regular path {member_rel!r}")
+                    file_tmp = f"{dest_real}.{stamp}"
+                    staged.append((file_tmp, dest_real))
+                    with zf.open(info, "r") as src, open(file_tmp, "wb") as dst:
+                        while chunk := src.read(65536):
+                            extracted += len(chunk)
+                            if self._max_entry_bytes > 0 and extracted > self._max_entry_bytes:
+                                raise ValueError(f"bundle {self._repository}:{tag} exceeds size cap ({extracted} > {self._max_entry_bytes})")
+                            dst.write(chunk)
+                    if perm := (info.external_attr >> 16) & 0o777:
+                        os.chmod(file_tmp, 0o755 if (perm & 0o111) else 0o644)
+            for file_tmp, dest_real in staged:
+                os.replace(file_tmp, dest_real)
+            staged.clear()
+            self._record_synced_bundle(tag, target_real)
+            return True
+        except (zipfile.BadZipFile, zlib.error, EOFError, OSError, ValueError, RuntimeError, NotImplementedError) as exc:
+            _LOG.warning("modelstore bundle pull failed; continuing cold repo=%s tag=%s error=%s", self._repository, tag, exc)
+            return False
+        finally:
+            for file_tmp, _ in staged:
+                _safe_unlink(file_tmp)
+            if bundle_tmp:
+                _safe_unlink(bundle_tmp)
+
     def enqueue_push(
         self,
         tag: str,
@@ -327,24 +456,100 @@ class ArtifactCache:
         *,
         remote_path: str = "",
         annotations: Mapping[str, str] | None = None,
+        unlink_after: bool = False,
     ) -> bool:
         """Queues a local artifact file for deduplicated background upload to modelstore."""
         rel = remote_path.lstrip("/") or os.path.basename(path)
+        queued = False
+        try:
+            if self._max_entry_bytes > 0:
+                try:
+                    size = os.path.getsize(path)
+                except OSError as exc:
+                    _LOG.warning("modelstore artifact unreadable; skipping upload repo=%s tag=%s error=%s", self._repository, tag, exc)
+                    return False
+                if size > self._max_entry_bytes:
+                    _LOG.warning("modelstore artifact exceeds size cap; skipping upload repo=%s tag=%s size=%d max=%d", self._repository, tag, size, self._max_entry_bytes)
+                    return False
+            with self._cond:
+                if not self._can_enqueue_locked(tag):
+                    return False
+                self._queued_or_active.add(tag)
+                self._queue.append((tag, path, rel, dict(annotations or {}), unlink_after))
+                if self._worker is None:
+                    self._worker = threading.Thread(
+                        target=self._run_uploads, name=f"vxpu-modelstore-push:{self._repository}", daemon=True
+                    )
+                    self._worker.start()
+                self._cond.notify()
+                queued = True
+                return True
+        finally:
+            if unlink_after and not queued:
+                _safe_unlink(path)
+
+    def enqueue_push_files(
+        self,
+        tag: str,
+        root_dir: str,
+        rel_paths: Sequence[str],
+        *,
+        remote_path: str = "",
+        annotations: Mapping[str, str] | None = None,
+    ) -> bool:
+        """Packs regular files under root_dir into a temporary zip bundle and queues async upload."""
+        if not rel_paths:
+            return False
         with self._cond:
-            if self._closed or tag in self._queued_or_active or tag in self._uploaded:
+            if not self._can_enqueue_locked(tag):
                 return False
-            if len(self._queue) >= self._max_pending_uploads:
-                _LOG.warning("modelstore artifact upload queue full; dropping upload repo=%s tag=%s", self._repository, tag)
+        root_real = os.path.realpath(root_dir)
+        entries: list[tuple[str, str, int]] = []
+        total_bytes = 0
+        for raw_rel in sorted(set(rel_paths)):
+            try:
+                rel, full = _resolve_bundle_path(root_real, raw_rel.replace(os.sep, "/"))
+            except ValueError as exc:
+                _LOG.warning("modelstore cache bundle rejected invalid path repo=%s tag=%s error=%s", self._repository, tag, exc)
                 return False
-            self._queued_or_active.add(tag)
-            self._queue.append((tag, path, rel, dict(annotations or {})))
-            if self._worker is None:
-                self._worker = threading.Thread(
-                    target=self._run_uploads, name=f"vxpu-modelstore-push:{self._repository}", daemon=True
-                )
-                self._worker.start()
-            self._cond.notify()
-            return True
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            total_bytes += st.st_size
+            if self._max_entry_bytes > 0 and total_bytes > self._max_entry_bytes:
+                _LOG.warning("modelstore cache bundle exceeds size cap; skipping upload repo=%s tag=%s size=%d max=%d", self._repository, tag, total_bytes, self._max_entry_bytes)
+                return False
+            entries.append((rel, full, st.st_mode))
+        if not entries:
+            return False
+        zip_tmp = ""
+        try:
+            fd, zip_tmp = tempfile.mkstemp(prefix=".vxpu-bundle-push-", suffix=".tmp", dir=root_real)
+            os.close(fd)
+            streamed = 0
+            with zipfile.ZipFile(zip_tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for rel, full, st_mode in entries:
+                    info = zipfile.ZipInfo(filename=rel, date_time=(2026, 1, 1, 0, 0, 0))
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    info.external_attr = (st_mode & 0o777) << 16
+                    with open(full, "rb") as src, zf.open(info, "w") as dst:
+                        while chunk := src.read(65536):
+                            streamed += len(chunk)
+                            if self._max_entry_bytes > 0 and streamed > self._max_entry_bytes:
+                                raise ValueError(f"bundle exceeds size cap ({streamed} > {self._max_entry_bytes})")
+                            dst.write(chunk)
+        except Exception as exc:
+            if zip_tmp:
+                _safe_unlink(zip_tmp)
+            _LOG.warning("modelstore cache bundle packing failed repo=%s tag=%s error=%s", self._repository, tag, exc)
+            return False
+        queued = self.enqueue_push(tag, zip_tmp, remote_path=remote_path or f"{tag}.zip", annotations=annotations, unlink_after=True)
+        if queued:
+            self._record_synced_bundle(tag, root_real)
+        return queued
 
     def _run_uploads(self) -> None:
         while True:
@@ -353,7 +558,7 @@ class ArtifactCache:
                     self._cond.wait()
                 if not self._queue and self._closed:
                     return
-                tag, path, rel, annotations = self._queue.popleft()
+                tag, path, rel, annotations, unlink_after = self._queue.popleft()
             succeeded = False
             try:
                 push_file(
@@ -365,6 +570,8 @@ class ArtifactCache:
             except Exception as exc:
                 _LOG.warning("modelstore artifact upload failed repo=%s tag=%s error=%s", self._repository, tag, exc)
             finally:
+                if unlink_after:
+                    _safe_unlink(path)
                 with self._cond:
                     self._queued_or_active.discard(tag)
                     if succeeded:
@@ -375,13 +582,18 @@ class ArtifactCache:
 
     def close(self, timeout: float = 1.0) -> None:
         """Stops accepting new uploads and waits briefly for the background worker to exit."""
+        to_unlink: list[str] = []
         with self._cond:
             self._closed = True
             while self._queue:
-                tag, _, _, _ = self._queue.popleft()
+                tag, path, _, _, unlink_after = self._queue.popleft()
                 self._queued_or_active.discard(tag)
+                if unlink_after:
+                    to_unlink.append(path)
             self._cond.notify_all()
             worker = self._worker
+        for path in to_unlink:
+            _safe_unlink(path)
         if worker is not None and worker.is_alive():
             worker.join(timeout=timeout)
 

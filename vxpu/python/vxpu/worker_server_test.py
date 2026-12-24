@@ -6123,6 +6123,120 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 self.assertEqual(xla_fn._compiled_entry.backend, "openxla")  # pyright: ignore[reportPrivateUsage]
                 self.assertEqual(xla_fn._compiled_entry.define_aoti_dir, "")  # pyright: ignore[reportPrivateUsage]
 
+    class _LocalModelstoreStub:
+        """Minimal local OCI/resolve HTTP stub for modelstore artifact cache tests."""
+
+        def __init__(self) -> None:
+            self.blobs: dict[str, bytes] = {}
+            self.resolved: dict[tuple[str, str, str], str] = {}
+            self.manifest_types: dict[tuple[str, str], str] = {}
+            self.pushed_tags: list[tuple[str, str]] = []
+            self.get_count: int = 0
+            self.lock = threading.Lock()
+            self.upload_gate = threading.Event()
+            self.upload_done = threading.Event()
+            self._fault_mode: str = ""
+            self._fault_body: bytes = b""
+            stub = self
+
+            class _Handler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: object) -> None:
+                    del format, args
+
+                def do_HEAD(self) -> None:
+                    path = urlparse(self.path).path
+                    digest = path.split("/blobs/", 1)[1] if "/blobs/" in path else ""
+                    with stub.lock:
+                        exists = bool(digest) and digest in stub.blobs
+                    self.send_response(200 if exists else 404)
+                    self.end_headers()
+
+                def do_POST(self) -> None:
+                    parsed = urlparse(self.path)
+                    body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                    stub.upload_gate.wait(timeout=5.0)
+                    digest = parse_qs(parsed.query).get("digest", [""])[0]
+                    with stub.lock:
+                        stub.blobs[digest] = body
+                    self.send_response(201)
+                    self.send_header("Docker-Content-Digest", digest)
+                    self.end_headers()
+
+                def do_PUT(self) -> None:
+                    body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                    repo, tag = urlparse(self.path).path.removeprefix("/v2/").split("/manifests/", 1)
+                    doc = json.loads(body.decode("utf-8"))
+                    with stub.lock:
+                        stub.manifest_types[(repo, tag)] = str(doc.get("artifactType", ""))
+                        for layer in doc.get("layers", []):
+                            title = layer.get("annotations", {}).get(modelstore.ANNOTATION_TITLE, "")
+                            if title:
+                                stub.resolved[(repo, tag, title)] = str(layer["digest"])
+                        stub.pushed_tags.append((repo, tag))
+                    stub.upload_done.set()
+                    self.send_response(201)
+                    self.send_header("Docker-Content-Digest", "sha256:" + hashlib.sha256(body).hexdigest())
+                    self.end_headers()
+
+                def do_GET(self) -> None:
+                    path = urlparse(self.path).path
+                    with stub.lock:
+                        stub.get_count += 1
+                        mode, custom = stub._fault_mode, stub._fault_body
+                    if mode == "500":
+                        self.send_response(500)
+                        self.end_headers()
+                        self.wfile.write(b"upstream error")
+                        return
+                    if mode in ("corrupt_body", "bad_etag"):
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(custom)))
+                        etag = "0" * 64 if mode == "bad_etag" else hashlib.sha256(custom).hexdigest()
+                        self.send_header("ETag", f'"{etag}"')
+                        self.end_headers()
+                        self.wfile.write(custom)
+                        return
+                    if "/resolve/" not in path:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    repo, rest = path.lstrip("/").split("/resolve/", 1)
+                    tag, rel = rest.split("/", 1)
+                    with stub.lock:
+                        digest = stub.resolved.get((repo, tag, rel))
+                        data = stub.blobs.get(digest) if digest is not None else None
+                    if data is None:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("ETag", f'"{hashlib.sha256(data).hexdigest()}"')
+                    self.end_headers()
+                    self.wfile.write(data)
+
+            self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            self.url = f"http://127.0.0.1:{self._httpd.server_port}"
+            self._running = True
+            threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
+
+        def set_fault(self, mode: str = "", body: bytes = b"") -> None:
+            with self.lock:
+                self._fault_mode = mode
+                self._fault_body = body
+
+        def stop(self) -> None:
+            if self._running:
+                self._running = False
+                self._httpd.shutdown()
+                self._httpd.server_close()
+
+        def __enter__(self) -> TestWorkerServicerGRPC._LocalModelstoreStub:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            self.stop()
+
     def test_define_function_aoti_modelstore_sharing_and_fault_tolerance(self) -> None:
         scale_ops = [
             worker_pb2.FunctionOp(
@@ -6134,89 +6248,6 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 args=[worker_pb2.OpArg(value_slot=1), worker_pb2.OpArg(float_val=1.5)],
             ),
         ]
-        blobs: dict[str, bytes] = {}
-        resolved_digests: dict[tuple[str, str, str], str] = {}
-        manifest_types: dict[tuple[str, str], str] = {}
-        state_lock = threading.Lock()
-        upload_gate, upload_done = threading.Event(), threading.Event()
-        fault_mode: dict[str, object] = {"mode": "", "payload": b""}
-        manifest_puts = 0
-
-        class _ModelstoreHandler(BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: object) -> None:
-                del format, args
-
-            def do_HEAD(self) -> None:
-                path = urlparse(self.path).path
-                digest = path.split("/blobs/", 1)[1] if "/blobs/" in path else ""
-                with state_lock:
-                    exists = bool(digest) and digest in blobs
-                self.send_response(200 if exists else 404)
-                self.end_headers()
-
-            def do_POST(self) -> None:
-                parsed = urlparse(self.path)
-                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                upload_gate.wait(timeout=5.0)
-                digest = parse_qs(parsed.query).get("digest", [""])[0]
-                with state_lock:
-                    blobs[digest] = body
-                self.send_response(201)
-                self.send_header("Docker-Content-Digest", digest)
-                self.end_headers()
-
-            def do_PUT(self) -> None:
-                nonlocal manifest_puts
-                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                repo, tag = urlparse(self.path).path.removeprefix("/v2/").split("/manifests/", 1)
-                doc = json.loads(body.decode("utf-8"))
-                with state_lock:
-                    manifest_types[(repo, tag)] = str(doc.get("artifactType", ""))
-                    for layer in doc.get("layers", []):
-                        title = layer.get("annotations", {}).get(modelstore.ANNOTATION_TITLE, "")
-                        if title:
-                            resolved_digests[(repo, tag, title)] = str(layer["digest"])
-                    manifest_puts += 1
-                upload_done.set()
-                self.send_response(201)
-                self.send_header("Docker-Content-Digest", "sha256:" + hashlib.sha256(body).hexdigest())
-                self.end_headers()
-
-            def do_GET(self) -> None:
-                path = urlparse(self.path).path
-                with state_lock:
-                    mode, custom = str(fault_mode["mode"]), fault_mode["payload"]
-                if mode == "500":
-                    self.send_response(500)
-                    self.end_headers()
-                    self.wfile.write(b"upstream error")
-                    return
-                if mode in ("corrupt_body", "bad_etag") and isinstance(custom, bytes):
-                    self.send_response(200)
-                    self.send_header("Content-Length", str(len(custom)))
-                    if mode == "bad_etag":
-                        self.send_header("ETag", f'"{"0" * 64}"')
-                    self.end_headers()
-                    self.wfile.write(custom)
-                    return
-                if "/resolve/" not in path:
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-                repo, rest = path.lstrip("/").split("/resolve/", 1)
-                tag, rel = rest.split("/", 1)
-                with state_lock:
-                    digest = resolved_digests.get((repo, tag, rel))
-                    data = blobs.get(digest) if digest is not None else None
-                if data is None:
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("ETag", f'"{hashlib.sha256(data).hexdigest()}"')
-                self.end_headers()
-                self.wfile.write(data)
 
         def _make_zip(member_name: str, data: bytes) -> bytes:
             buf = io.BytesIO()
@@ -6224,112 +6255,469 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 zf.writestr(member_name, data)
             return buf.getvalue()
 
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _ModelstoreHandler)
-        stub_url = f"http://127.0.0.1:{httpd.server_port}"
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        server_running = True
-        try:
-            with tempfile.TemporaryDirectory(prefix="vxpu-aoti-ms-") as td:
-                x = torch.tensor([1.0, -2.0, 4.0, 0.5], dtype=torch.float32)
-                expected = x * 2.5 + 1.5
-                aoti_env = dict(os.environ, VXPU_WORKER_DEFINE_AOTI="1")
+        with self._LocalModelstoreStub() as stub, tempfile.TemporaryDirectory(prefix="vxpu-aoti-ms-") as td:
+            x = torch.tensor([1.0, -2.0, 4.0, 0.5], dtype=torch.float32)
+            expected = x * 2.5 + 1.5
+            aoti_env = dict(os.environ, VXPU_WORKER_DEFINE_AOTI="1")
 
-                # Path traversal and empty repository names are rejected upfront.
-                for bad_repo, bad_path in (("", "k.pt2"), ("vxpu-packages/define-aoti", "../escape.pt2")):
-                    with self.assertRaises(ValueError):
-                        modelstore.pull_file(stub_url, bad_repo, "tag1", bad_path, os.path.join(td, "x"))
-                    with self.assertRaises(ValueError):
-                        modelstore.push_file(stub_url, bad_repo, "tag1", os.path.join(td, "x"), remote_path=bad_path)
+            # Path traversal and empty repository names are rejected upfront.
+            for bad_repo, bad_path in (("", "k.pt2"), ("vxpu-packages/define-aoti", "../escape.pt2")):
+                with self.assertRaises(ValueError):
+                    modelstore.pull_file(stub.url, bad_repo, "tag1", bad_path, os.path.join(td, "x"))
+                with self.assertRaises(ValueError):
+                    modelstore.push_file(stub.url, bad_repo, "tag1", os.path.join(td, "x"), remote_path=bad_path)
 
-                # 1. Cold local + cold modelstore (404): CallFunction returns before upload finishes,
-                # in-flight duplicate pushes are skipped, and async upload populates modelstore.
-                pkg_dir_1 = os.path.join(td, "worker1")
+            # 1. Cold local + cold modelstore (404): CallFunction returns before upload finishes,
+            # in-flight duplicate pushes are skipped, and async upload populates modelstore.
+            pkg_dir_1 = os.path.join(td, "worker1")
 
-                def verify_async_upload(servicer: worker_server.TensorWorkerServicer) -> None:
-                    self.assertFalse(upload_done.is_set())
-                    cache = servicer._define_aoti_cache  # pyright: ignore[reportPrivateUsage]
-                    assert cache is not None
-                    aoti_dir_1 = os.path.join(pkg_dir_1, "define_aoti")
-                    pt2_file = next(f for f in os.listdir(aoti_dir_1) if f.endswith(".pt2"))
-                    self.assertFalse(
-                        cache.enqueue_push(pt2_file.removesuffix(".pt2"), os.path.join(aoti_dir_1, pt2_file))
-                    )
-                    upload_gate.set()
-                    self.assertTrue(upload_done.wait(timeout=5.0))
-
-                with (
-                    mock.patch.dict(os.environ, aoti_env, clear=True),
-                    mock.patch.object(aoti, "compile_package", wraps=aoti.compile_package) as comp_spy,
-                ):
-                    out1 = self._run_define_aoti_calls(
-                        pkg_dir_1, scale_ops, [2], [x], name="cold_ms",
-                        modelstore_url=stub_url, before_close=verify_async_upload,
-                    )[0]
-                    torch.testing.assert_close(out1, expected)
-                    self.assertEqual(comp_spy.call_count, 1)
-                self.assertEqual(manifest_puts, 1)
-                self.assertEqual(len(manifest_types), 1)
-                (repo, _tag), artifact_type = next(iter(manifest_types.items()))
-                self.assertEqual(repo, "vxpu-packages/define-aoti")
-                self.assertEqual(artifact_type, modelstore.PACKAGE_ARTIFACT_TYPE)
-
-                # 2. Cold local + warm modelstore: pulls atomically (with ETag check) and loads with zero compile.
-                pkg_dir_2 = os.path.join(td, "worker2")
-                with (
-                    mock.patch.dict(os.environ, aoti_env, clear=True),
-                    mock.patch.object(torch.export, "export", wraps=torch.export.export) as exp_spy,
-                    mock.patch.object(aoti, "compile_package", wraps=aoti.compile_package) as comp_spy,
-                ):
-                    out2 = self._run_define_aoti_calls(
-                        pkg_dir_2, scale_ops, [2], [x], name="warm_ms", modelstore_url=stub_url
-                    )[0]
-                    torch.testing.assert_close(out2, expected)
-                    self.assertEqual((exp_spy.call_count, comp_spy.call_count), (0, 0))
-                self.assertFalse(any(".tmp" in name for name in os.listdir(os.path.join(pkg_dir_2, "define_aoti"))))
-
-                # 3. Fault tolerance: HTTP 500, ETag digest mismatch, corrupt zip member CRC,
-                # wrong-device archive (_PackageDeviceError), and unreachable modelstore all rebuild cleanly.
+            def verify_async_upload(servicer: worker_server.TensorWorkerServicer) -> None:
+                self.assertFalse(stub.upload_done.is_set())
+                cache = servicer._define_aoti_cache  # pyright: ignore[reportPrivateUsage]
+                assert cache is not None
                 aoti_dir_1 = os.path.join(pkg_dir_1, "define_aoti")
-                real_pt2 = os.path.join(aoti_dir_1, next(f for f in os.listdir(aoti_dir_1) if f.endswith(".pt2")))
+                pt2_file = next(f for f in os.listdir(aoti_dir_1) if f.endswith(".pt2"))
+                self.assertFalse(
+                    cache.enqueue_push(pt2_file.removesuffix(".pt2"), os.path.join(aoti_dir_1, pt2_file))
+                )
+                stub.upload_gate.set()
+                self.assertTrue(stub.upload_done.wait(timeout=5.0))
 
-                def fast_compile(_ep: torch.export.ExportedProgram, pt2_path: str, _threads: int | None = None) -> None:
-                    with open(real_pt2, "rb") as src, open(pt2_path, "wb") as dst:
-                        dst.write(src.read())
+            with (
+                mock.patch.dict(os.environ, aoti_env, clear=True),
+                mock.patch.object(aoti, "compile_package", wraps=aoti.compile_package) as comp_spy,
+            ):
+                out1 = self._run_define_aoti_calls(
+                    pkg_dir_1, scale_ops, [2], [x], name="cold_ms",
+                    modelstore_url=stub.url, before_close=verify_async_upload,
+                )[0]
+                torch.testing.assert_close(out1, expected)
+                self.assertEqual(comp_spy.call_count, 1)
+            self.assertEqual(len(stub.pushed_tags), 1)
+            (repo, _tag), artifact_type = next(iter(stub.manifest_types.items()))
+            self.assertEqual(repo, "vxpu-packages/define-aoti")
+            self.assertEqual(artifact_type, modelstore.PACKAGE_ARTIFACT_TYPE)
 
-                corrupt_crc_zip = _make_zip("data/aotinductor/model/model.so", b"A" * 32).replace(b"A" * 32, b"B" * 32, 1)
-                wrong_device_zip = _make_zip("serialized_exported_program.json", b"{}")
-                fault_cases: list[tuple[str, bytes, str, str, str, bool]] = [
-                    ("500", b"", "worker_500", "vxpu.modelstore", "pull failed", False),
-                    ("bad_etag", b"payload", "worker_etag", "vxpu.modelstore", "digest mismatch", False),
-                    ("corrupt_body", corrupt_crc_zip, "worker_crc", "vxpu.worker_server", "remote AOTInductor package is corrupt; rebuilding", False),
-                    ("corrupt_body", wrong_device_zip, "worker_dev", "vxpu.worker_server", "remote AOTInductor package is corrupt; rebuilding", False),
-                    ("", b"", "worker_down", "vxpu.modelstore", "pull failed", True),
-                ]
-                for mode, payload, subdir, log_name, expected_log, stop_server in fault_cases:
-                    if stop_server:
-                        httpd.shutdown()
-                        httpd.server_close()
-                        server_running = False
-                    else:
-                        with state_lock:
-                            fault_mode["mode"], fault_mode["payload"] = mode, payload
-                    pkg_dir_fb = os.path.join(td, subdir)
-                    with (
-                        mock.patch.dict(os.environ, aoti_env, clear=True),
-                        mock.patch.object(aoti, "compile_package", side_effect=fast_compile) as comp_spy,
-                        self.assertLogs(log_name, level="WARNING") as cm,
-                    ):
-                        out_fb = self._run_define_aoti_calls(
-                            pkg_dir_fb, scale_ops, [2], [x], name=subdir, modelstore_url=stub_url
-                        )[0]
-                        torch.testing.assert_close(out_fb, expected)
-                        self.assertEqual(comp_spy.call_count, 1)
-                        self.assertTrue(any(expected_log in msg for msg in cm.output))
-                    self.assertFalse(any(".tmp" in name for name in os.listdir(os.path.join(pkg_dir_fb, "define_aoti"))))
+            # 2. Cold local + warm modelstore: pulls atomically (with ETag check) and loads with zero compile.
+            pkg_dir_2 = os.path.join(td, "worker2")
+            with (
+                mock.patch.dict(os.environ, aoti_env, clear=True),
+                mock.patch.object(torch.export, "export", wraps=torch.export.export) as exp_spy,
+                mock.patch.object(aoti, "compile_package", wraps=aoti.compile_package) as comp_spy,
+            ):
+                out2 = self._run_define_aoti_calls(
+                    pkg_dir_2, scale_ops, [2], [x], name="warm_ms", modelstore_url=stub.url
+                )[0]
+                torch.testing.assert_close(out2, expected)
+                self.assertEqual((exp_spy.call_count, comp_spy.call_count), (0, 0))
+            self.assertFalse(any(".tmp" in name for name in os.listdir(os.path.join(pkg_dir_2, "define_aoti"))))
+
+            # 3. Fault tolerance: HTTP 500, ETag digest mismatch, corrupt zip member CRC,
+            # wrong-device archive (_PackageDeviceError), and unreachable modelstore all rebuild cleanly.
+            aoti_dir_1 = os.path.join(pkg_dir_1, "define_aoti")
+            real_pt2 = os.path.join(aoti_dir_1, next(f for f in os.listdir(aoti_dir_1) if f.endswith(".pt2")))
+
+            def fast_compile(_ep: torch.export.ExportedProgram, pt2_path: str, _threads: int | None = None) -> None:
+                with open(real_pt2, "rb") as src, open(pt2_path, "wb") as dst:
+                    dst.write(src.read())
+
+            corrupt_crc_zip = _make_zip("data/aotinductor/model/model.so", b"A" * 32).replace(b"A" * 32, b"B" * 32, 1)
+            wrong_device_zip = _make_zip("serialized_exported_program.json", b"{}")
+            fault_cases: list[tuple[str, bytes, str, str, str, bool]] = [
+                ("500", b"", "worker_500", "vxpu.modelstore", "pull failed", False),
+                ("bad_etag", b"payload", "worker_etag", "vxpu.modelstore", "digest mismatch", False),
+                ("corrupt_body", corrupt_crc_zip, "worker_crc", "vxpu.worker_server", "remote AOTInductor package is corrupt; rebuilding", False),
+                ("corrupt_body", wrong_device_zip, "worker_dev", "vxpu.worker_server", "remote AOTInductor package is corrupt; rebuilding", False),
+                ("", b"", "worker_down", "vxpu.modelstore", "pull failed", True),
+            ]
+            for mode, payload, subdir, log_name, expected_log, stop_server in fault_cases:
+                if stop_server:
+                    stub.stop()
+                else:
+                    stub.set_fault(mode, payload)
+                pkg_dir_fb = os.path.join(td, subdir)
+                with (
+                    mock.patch.dict(os.environ, aoti_env, clear=True),
+                    mock.patch.object(aoti, "compile_package", side_effect=fast_compile) as comp_spy,
+                    self.assertLogs(log_name, level="WARNING") as cm,
+                ):
+                    out_fb = self._run_define_aoti_calls(
+                        pkg_dir_fb, scale_ops, [2], [x], name=subdir, modelstore_url=stub.url
+                    )[0]
+                    torch.testing.assert_close(out_fb, expected)
+                    self.assertEqual(comp_spy.call_count, 1)
+                    self.assertTrue(any(expected_log in msg for msg in cm.output))
+                self.assertFalse(any(".tmp" in name for name in os.listdir(os.path.join(pkg_dir_fb, "define_aoti"))))
+
+    def test_inductor_backend_cache_modelstore_sync_and_fault_tolerance(self) -> None:
+        from torch._dynamo.utils import counters
+        from torch._inductor import config as inductor_config, utils as inductor_utils
+
+        scale_ops = [
+            worker_pb2.FunctionOp(
+                op="aten.mul.Scalar",
+                args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=1.75)],
+            ),
+            worker_pb2.FunctionOp(
+                op="aten.add.Scalar",
+                args=[worker_pb2.OpArg(value_slot=1), worker_pb2.OpArg(float_val=0.5)],
+            ),
+        ]
+        prev_fx_cache = inductor_config.fx_graph_cache
+        base_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("TORCHINDUCTOR_CACHE_DIR", "TORCHINDUCTOR_FX_GRAPH_CACHE", "VXPU_WORKER_DEFINE_AOTI")
+        }
+
+        def run_pod(
+            pkg_dir: str,
+            inputs: list[torch.Tensor],
+            ms_url: str,
+            *,
+            extra_env: dict[str, str] | None = None,
+            before_close: Callable[[worker_server.TensorWorkerServicer], None] | None = None,
+        ) -> tuple[list[torch.Tensor], int, int]:
+            torch.compiler.reset()
+            inductor_utils.clear_caches()
+            counters.clear()
+            env = dict(base_env, **(extra_env or {}))
+            with mock.patch.dict(os.environ, env, clear=True):
+                outs = self._run_define_aoti_calls(
+                    pkg_dir, scale_ops, [2], inputs, name="ind_sync", modelstore_url=ms_url, before_close=before_close
+                )
+                return outs, int(counters["inductor"]["fxgraph_cache_hit"]), int(counters["inductor"]["fxgraph_cache_miss"])
+
+        try:
+            with self._LocalModelstoreStub() as stub, tempfile.TemporaryDirectory(prefix="vxpu-ind-ms-") as td:
+                x1 = torch.tensor([1.0, -2.0, 3.0, 0.5], dtype=torch.float32)
+                x2 = torch.tensor([2.0, -1.0, 0.5, 4.0, -3.0, 1.5], dtype=torch.float32)
+
+                # 1. Cold pod: CallFunction completes before upload finishes, then async upload publishes both shapes.
+                def release_upload(_servicer: worker_server.TensorWorkerServicer) -> None:
+                    self.assertFalse(stub.upload_done.is_set())
+                    stub.upload_gate.set()
+                    self.assertTrue(stub.upload_done.wait(timeout=5.0))
+
+                outs1, hits1, misses1 = run_pod(os.path.join(td, "ind1"), [x1], stub.url, before_close=release_upload)
+                torch.testing.assert_close(outs1[0], x1 * 1.75 + 0.5)
+                self.assertEqual((hits1, misses1), (0, 1))
+                self.assertEqual(stub.pushed_tags[0][0], "vxpu-packages/backend-cache")
+                self.assertTrue(stub.pushed_tags[0][1].startswith("inductor-"))
+
+                # Multi-shape DefineFunction on one pod syncs the second shape and publishes a second bundle tag.
+                stub.upload_done.clear()
+
+                def wait_second(_servicer: worker_server.TensorWorkerServicer) -> None:
+                    self.assertTrue(stub.upload_done.wait(timeout=5.0))
+
+                outs_multi, hits_m, misses_m = run_pod(
+                    os.path.join(td, "ind_multi"), [x1, x2], stub.url, before_close=wait_second
+                )
+                torch.testing.assert_close(outs_multi[0], x1 * 1.75 + 0.5)
+                torch.testing.assert_close(outs_multi[1], x2 * 1.75 + 0.5)
+                self.assertEqual((hits_m, misses_m), (1, 1))
+                self.assertEqual(len(stub.pushed_tags), 2)
+                self.assertNotEqual(stub.pushed_tags[0][1], stub.pushed_tags[1][1])
+
+                # 2. Fresh second pod hits FX graph cache for both shapes with zero re-upload.
+                outs2, hits2, misses2 = run_pod(os.path.join(td, "ind2"), [x1, x2], stub.url)
+                torch.testing.assert_close(outs2[0], x1 * 1.75 + 0.5)
+                torch.testing.assert_close(outs2[1], x2 * 1.75 + 0.5)
+                self.assertEqual((hits2, misses2), (2, 0))
+                self.assertEqual(len(stub.pushed_tags), 2)
+
+                # 3. Opt-outs (empty modelstore_url and TORCHINDUCTOR_FX_GRAPH_CACHE=0/false) make zero HTTP requests.
+                gets_before = stub.get_count
+                outs3, _, _ = run_pod(os.path.join(td, "ind_optout_url"), [x1], "")
+                torch.testing.assert_close(outs3[0], x1 * 1.75 + 0.5)
+                outs4, _, _ = run_pod(
+                    os.path.join(td, "ind_optout_fx"), [x1], stub.url, extra_env={"TORCHINDUCTOR_FX_GRAPH_CACHE": "false"}
+                )
+                torch.testing.assert_close(outs4[0], x1 * 1.75 + 0.5)
+                self.assertEqual(stub.get_count, gets_before)
+
+                # 4. Fault tolerance: HTTP 500, corrupt zip, encrypted zip, and mkstemp OSError degrade cleanly.
+                enc_buf = io.BytesIO()
+                with zipfile.ZipFile(enc_buf, "w") as zf:
+                    zf.writestr("a.bin", b"secret")
+                enc_bytes = bytearray(enc_buf.getvalue())
+                enc_bytes[6] |= 0x01
+                enc_bytes[enc_bytes.index(b"PK\x01\x02") + 8] |= 0x01  # encrypted flag -> RuntimeError on zf.open()
+                for subdir, mode, body in (
+                    ("ind_500", "500", b""),
+                    ("ind_corrupt", "corrupt_body", b"not-a-zip"),
+                    ("ind_enc", "corrupt_body", bytes(enc_bytes)),
+                ):
+                    stub.set_fault(mode, body)
+                    pkg_fb = os.path.join(td, subdir)
+                    with self.assertLogs("vxpu.modelstore", level="WARNING"):
+                        out_fb, _, _ = run_pod(pkg_fb, [x1], stub.url)
+                    torch.testing.assert_close(out_fb[0], x1 * 1.75 + 0.5)
+                    for _, _, files in os.walk(os.path.join(pkg_fb, "inductor")):
+                        self.assertFalse(any(".tmp" in name for name in files))
+                stub.set_fault()
+                with (
+                    mock.patch.object(tempfile, "mkstemp", side_effect=OSError("read-only fs")),
+                    self.assertLogs("vxpu.modelstore", level="WARNING"),
+                ):
+                    out_ro, _, _ = run_pod(os.path.join(td, "ind_ro"), [x1], stub.url)
+                torch.testing.assert_close(out_ro[0], x1 * 1.75 + 0.5)
+
+                # 5. Size cap, traversal, and pre-existing symlink directory escapes are rejected safely.
+                outside = os.path.join(td, "outside")
+                os.makedirs(outside)
+                with open(os.path.join(outside, "secret.bin"), "wb") as f:
+                    f.write(b"secret")
+                cap_src, cap_dst = os.path.join(td, "cap_src"), os.path.join(td, "cap_dst")
+                os.makedirs(cap_src)
+                os.makedirs(cap_dst)
+                os.symlink(outside, os.path.join(cap_src, "linkdir"))
+                os.symlink(outside, os.path.join(cap_dst, "linkdir"))
+                with open(os.path.join(cap_src, "big.bin"), "wb") as f:
+                    f.write(b"x" * 2048)
+                small_cap = modelstore.ArtifactCache(stub.url, "vxpu-packages/backend-cache", max_entry_bytes=256)
+                trav_buf = io.BytesIO()
+                with zipfile.ZipFile(trav_buf, "w") as zf:
+                    zf.writestr("../escape.bin", b"bad")
+                sym_buf = io.BytesIO()
+                with zipfile.ZipFile(sym_buf, "w") as zf:
+                    zf.writestr("linkdir/pwned.bin", b"bad")
+                try:
+                    with self.assertLogs("vxpu.modelstore", level="WARNING"):
+                        self.assertFalse(small_cap.enqueue_push_files("oversized", cap_src, ["big.bin"]))
+                    with self.assertLogs("vxpu.modelstore", level="WARNING"):
+                        self.assertFalse(small_cap.enqueue_push_files("sympush", cap_src, ["linkdir/secret.bin"]))
+                    with self.assertLogs("vxpu.modelstore", level="WARNING"):
+                        self.assertFalse(small_cap.pull_bundle(stub.pushed_tags[0][1], cap_dst))
+                    for tag, payload in (("trav-tag", trav_buf.getvalue()), ("sym-tag", sym_buf.getvalue())):
+                        stub.set_fault("corrupt_body", payload)
+                        with self.assertLogs("vxpu.modelstore", level="WARNING"):
+                            self.assertFalse(small_cap.pull_bundle(tag, cap_dst))
+                    self.assertFalse(os.path.exists(os.path.join(outside, "pwned.bin")))
+                finally:
+                    small_cap.close()
         finally:
-            if server_running:
-                httpd.shutdown()
-                httpd.server_close()
+            inductor_config.fx_graph_cache = prev_fx_cache
+            torch.compiler.reset()
+            inductor_utils.clear_caches()
+            counters.clear()
+
+    def test_xla_and_torchtpu_backend_cache_modelstore_sync(self) -> None:
+        base_env = {
+            k: v for k, v in os.environ.items()
+            if k not in (
+                "XLA_PERSISTENT_CACHE_PATH",
+                worker_server.torchtpu_runtime.CACHE_ENV_VAR,
+                "TPU_ACCELERATOR_TYPE",
+                "PJRT_DEVICE",
+            )
+        }
+        scale_ops = [
+            worker_pb2.FunctionOp(
+                op="aten.mul.Scalar",
+                args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=2.0)],
+            ),
+        ]
+
+        # 1. Lazy target_identity() does not import torch_xla/torch_tpu, omits tpu=None, and encodes SPMD mesh_shape.
+        with mock.patch.dict(os.environ, base_env, clear=True):
+            with mock.patch.dict(sys.modules, {}, clear=False):
+                sys.modules.pop("torch_xla", None)
+                sys.modules.pop("torch_xla.runtime", None)
+                sys.modules.pop("torch_xla.distributed.spmd", None)
+                sys.modules.pop("torch_tpu", None)
+                self.assertTrue(xla_runtime.target_identity().startswith("openxla"))
+                self.assertTrue(worker_server.torchtpu_runtime.target_identity().startswith("torchtpu"))
+                self.assertNotIn("torch_xla", sys.modules)
+                self.assertNotIn("torch_tpu", sys.modules)
+
+            fake_xla = types.ModuleType("torch_xla")
+            fake_xla.__dict__["__version__"] = "2.9.0"
+            fake_xla.__dict__["tpu"] = types.SimpleNamespace(version=lambda: None)
+            fake_xr = types.ModuleType("torch_xla.runtime")
+            fake_xr.__dict__["device_type"] = lambda: "TPU"
+            fake_xr.__dict__["global_runtime_device_count"] = lambda: 4
+            fake_xr.__dict__["is_spmd"] = lambda: True
+            mesh_shape: list[tuple[int, ...]] = [(4,)]
+            fake_xs = types.ModuleType("torch_xla.distributed.spmd")
+            fake_xs.__dict__["get_global_mesh"] = lambda: types.SimpleNamespace(mesh_shape=mesh_shape[0])
+            with mock.patch.dict(
+                sys.modules,
+                {"torch_xla": fake_xla, "torch_xla.runtime": fake_xr, "torch_xla.distributed.spmd": fake_xs},
+            ):
+                id_4 = xla_runtime.target_identity()
+                self.assertNotIn("tpu=None", id_4)
+                self.assertIn("spmd=4", id_4)
+                mesh_shape[0] = (2, 2)
+                id_2x2 = xla_runtime.target_identity()
+                self.assertIn("spmd=2x2", id_2x2)
+                self.assertNotEqual(id_4, id_2x2)
+
+        # 2. End-to-end OpenXLA & TorchTPU sync through _CompiledFunction and _XLAPackageFunction:
+        # verifies cold sync_device(wait=True) before snapshot, second-pod hit, and pull_bundle deduplication.
+        with (
+            self._LocalModelstoreStub() as stub,
+            tempfile.TemporaryDirectory(prefix="vxpu-tpu-ms-") as td,
+            mock.patch.dict(os.environ, base_env, clear=True),
+        ):
+            stub.upload_gate.set()
+            x = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
+            x_other = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0], dtype=torch.float32)
+
+            for backend, dev_str, runtime_mod in (
+                ("openxla", "xla:0", xla_runtime),
+                ("tpu", "tpu:0", worker_server.torchtpu_runtime),
+            ):
+                dir1, dir2 = os.path.join(td, f"{backend}_1"), os.path.join(td, f"{backend}_2")
+                os.makedirs(dir1)
+                os.makedirs(dir2)
+                pending_hlo: list[tuple[str, str]] = []
+                cold_compiles = 0
+                warm_hits = 0
+                wait_syncs = 0
+
+                def fake_sync(dev: torch.device, *, wait: bool = True) -> None:
+                    nonlocal wait_syncs
+                    del dev
+                    if wait:
+                        wait_syncs += 1
+                        while pending_hlo:
+                            path, payload = pending_hlo.pop(0)
+                            with open(path, "wb") as f:
+                                f.write(payload.encode("utf-8"))
+
+                def make_fake_compiled(cdir: str) -> Callable[[torch.Tensor], torch.Tensor]:
+                    def _run(t: torch.Tensor) -> torch.Tensor:
+                        nonlocal cold_compiles, warm_hits
+                        hlo_path = os.path.join(cdir, f"hlo_{t.numel()}.bin")
+                        if os.path.isfile(hlo_path):
+                            warm_hits += 1
+                        else:
+                            cold_compiles += 1
+                            # Defer writing until sync_device(..., wait=True) proves post-compile sync runs before snapshot.
+                            pending_hlo.append((hlo_path, f"{backend}-hlo-{t.numel()}"))
+                        return t * 2.0
+                    return _run
+
+                # Exercise _CompiledFunction via TensorWorkerServicer (cold pod 1 -> warm pod 2).
+                stub.upload_done.clear()
+                active_dir = [dir1]
+
+                def fake_compile_op_graph(
+                    _fn: worker_server._CompiledFunction,  # pyright: ignore[reportPrivateUsage]
+                    _dev: torch.device,
+                    **_kwargs: object,
+                ) -> worker_server._CompiledOpGraph:  # pyright: ignore[reportPrivateUsage]
+                    return worker_server._CompiledOpGraph(compiled=make_fake_compiled(active_dir[0]), backend=backend)  # pyright: ignore[reportPrivateUsage]
+
+                def run_tpu_worker_pod(cdir: str, wait_upload: bool) -> None:
+                    active_dir[0] = cdir
+                    srv, servicer = worker_server.create_server(
+                        max_workers=2,
+                        device="cpu",
+                        keep_alive_s=0,
+                        xla_cache_dir=cdir if backend == "openxla" else "",
+                        torchtpu_cache_dir=cdir if backend == "tpu" else "",
+                        modelstore_url=stub.url,
+                    )
+                    port = srv.add_insecure_port("127.0.0.1:0")
+                    srv.start()
+                    channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+                    try:
+                        rpc = worker_pb2_grpc.TensorWorkerStub(channel)
+                        sid = rpc.CreateSession(worker_pb2.CreateSessionRequest()).session_id
+                        fn_h = rpc.DefineFunction(
+                            worker_pb2.DefineFunctionRequest(
+                                session_id=sid, name=f"{backend}_fn", num_inputs=1, ops=scale_ops, output_slots=[1], compile=True
+                            )
+                        ).handle
+                        in_h = rpc.PutTensor(
+                            worker_pb2.PutTensorRequest(
+                                session_id=sid,
+                                shape=list(x.shape),
+                                dtype=worker_server.dtype_to_name(x.dtype),
+                                data=worker_server.tensor_to_bytes(x),
+                            )
+                        ).tensor.handle
+                        out_h = rpc.CallFunction(
+                            worker_pb2.CallFunctionRequest(session_id=sid, handle=fn_h, input_handles=[in_h])
+                        ).outputs[0].handle
+                        syncs_after_call = wait_syncs
+                        got = rpc.GetTensor(worker_pb2.GetTensorRequest(session_id=sid, handle=out_h))
+                        torch.testing.assert_close(
+                            worker_server.bytes_to_tensor(got.data, list(got.tensor.shape), got.tensor.dtype, torch.device("cpu")),
+                            x * 2.0,
+                        )
+                        if wait_upload:
+                            self.assertEqual(syncs_after_call, 1)
+                            self.assertTrue(stub.upload_done.wait(timeout=5.0))
+                    finally:
+                        channel.close()
+                        srv.stop(grace=1)
+                        servicer.close()
+
+                with (
+                    mock.patch.object(worker_server, "_compile_backend_for_device", return_value=backend),
+                    mock.patch.object(worker_server, "_compile_op_graph", side_effect=fake_compile_op_graph),
+                    mock.patch.object(worker_server, "sync_device", side_effect=fake_sync),
+                    mock.patch.object(worker_server, "xla_step_barrier", return_value=None),
+                    mock.patch.object(runtime_mod, "target_identity", return_value=f"{backend} chip=v6e"),
+                ):
+                    run_tpu_worker_pod(dir1, wait_upload=True)
+                    self.assertEqual((cold_compiles, warm_hits), (1, 0))
+                    run_tpu_worker_pod(dir2, wait_upload=False)
+                    self.assertEqual((cold_compiles, warm_hits), (1, 1))
+                    self.assertTrue(os.path.isfile(os.path.join(dir2, f"hlo_{x.numel()}.bin")))
+
+                    # Exercise _XLAPackageFunction multi-shape sync + pull_bundle deduplication on second load.
+                    from torch.utils import _pytree as pytree
+
+                    pkg_dir1, pkg_dir2 = os.path.join(td, f"{backend}_pkg1"), os.path.join(td, f"{backend}_pkg2")
+                    os.makedirs(pkg_dir1)
+                    os.makedirs(pkg_dir2)
+                    in_spec = pytree.tree_flatten(((x,), {}))[1]
+                    out_spec = pytree.tree_flatten(x)[1]
+                    c_pkg1 = modelstore.ArtifactCache(stub.url, worker_server._BACKEND_CACHE_REPO)  # pyright: ignore[reportPrivateUsage]
+                    c_pkg2 = modelstore.ArtifactCache(stub.url, worker_server._BACKEND_CACHE_REPO)  # pyright: ignore[reportPrivateUsage]
+                    try:
+                        def _make_pkg_fn(cdir: str, cache: modelstore.ArtifactCache) -> worker_server._XLAPackageFunction:  # pyright: ignore[reportPrivateUsage]
+                            return worker_server._XLAPackageFunction(  # pyright: ignore[reportPrivateUsage]
+                                name="pkg_fn",
+                                num_inputs=1,
+                                num_outputs=1,
+                                mutated_inputs=frozenset(),
+                                in_spec=in_spec,
+                                _out_spec=out_spec,
+                                output_input_aliases=(frozenset(),),
+                                _compiled=make_fake_compiled(cdir),
+                                compile_backend=backend,
+                                cache_dir=cdir,
+                                cache_digest=f"{dev_str}-pkg-key",
+                                device=torch.device("cpu"),
+                                backend_cache=cache,
+                            )
+
+                        fn1 = _make_pkg_fn(pkg_dir1, c_pkg1)
+                        stub.upload_done.clear()
+                        fn1.execute([worker_memory.ResidentTensor(tensor=x)])
+                        self.assertTrue(stub.upload_done.wait(timeout=5.0))
+                        stub.upload_done.clear()
+                        fn1.execute([worker_memory.ResidentTensor(tensor=x_other)])
+                        self.assertTrue(stub.upload_done.wait(timeout=5.0))
+
+                        fn2 = _make_pkg_fn(pkg_dir2, c_pkg2)
+                        fn2.execute([worker_memory.ResidentTensor(tensor=x)])
+                        fn2.execute([worker_memory.ResidentTensor(tensor=x_other)])
+                        self.assertTrue(os.path.isfile(os.path.join(pkg_dir2, f"hlo_{x.numel()}.bin")))
+                        self.assertTrue(os.path.isfile(os.path.join(pkg_dir2, f"hlo_{x_other.numel()}.bin")))
+
+                        # Second _XLAPackageFunction sharing c_pkg2 and pkg_dir2 deduplicates pull_bundle (0 HTTP GETs).
+                        gets_before = stub.get_count
+                        _make_pkg_fn(pkg_dir2, c_pkg2).execute([worker_memory.ResidentTensor(tensor=x)])
+                        self.assertEqual(stub.get_count, gets_before)
+                    finally:
+                        c_pkg1.close()
+                        c_pkg2.close()
 
     def test_define_function_many_distinct_compiled_graphs_and_dynamo_cleanup(self) -> None:
         from torch._dynamo import config as dynamo_config, eval_frame as dynamo_eval_frame
