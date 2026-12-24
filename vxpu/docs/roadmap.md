@@ -39,6 +39,40 @@ measured HBM bandwidth) establish the starting point for this roadmap.
 | Phase 3 | Epic 7: High-Concurrency Continuous Batching & Paged KV Serving | [#1582](https://github.com/gke-labs/generation-ai/issues/1582) | Paged KV rewrite, continuous batching, and OpenAI gateway within `10–15%` of vLLM/SGLang at `b=32–64` |
 | Phase 3 | Epic 8: Ecosystem Compatibility, Model Breadth & GKE Hardening | [#1581](https://github.com/gke-labs/generation-ai/issues/1581) | 4+ pure model families, serving and RL colocation, nightly GPU/TPU roofline CI, and GKE hardening |
 
+## Why constrained shapes simplify compilation and planning
+
+`DefineFunction` graphs in vXPU are far more constrained than general-purpose
+JIT workloads. Roughly 99% of graph inputs are constant-shape bound model
+weights with fixed dtypes and known byte sizes. The remaining dynamic inputs
+vary along only two or three bounded integer axes: batch size `B`, token chunk
+or sequence length `T`, and KV cache capacity `S_max`. During decode, `T` is
+always `1`. Every intermediate tensor shape, FLOP count, and HBM byte transfer
+therefore reduces to a closed-form constant or an affine or bilinear function
+of `(B, T, S_max)`.
+
+This property lets vXPU unify CUDA and Cloud TPU compilation, caching, and
+planning without general-purpose dynamic-JIT machinery. Two architectural
+consequences span the roadmap:
+
+- **Finite bucket grids enable true pre-compilation across GPU and TPU.**
+  Bucketing and padding `(B, T, S_max)` onto a small canonical grid collapses
+  a model's working set to a handful of static shapes. Because those shapes
+  are finite and enumerable, vXPU can compile them ahead of time, cache them
+  across the cluster in `modelstore`, and pre-warm artifacts offline. That
+  workflow covers `.pt2` packages with CUDA graphs on NVIDIA GPUs and
+  TorchTPU or OpenXLA executables on Cloud TPUs. Static buckets also eliminate
+  OpenXLA recompile cliffs as request lengths vary, supporting automatic GPU
+  and TPU parity in Epic 1 and `<5s` cold-pod cache-hit startup in Epic 3.
+- **`SlotMeta` enables closed-form analytical roofline and memory planning in
+  `vxpu-router`.** `DefineFunction` attaches static shapes and dtypes to value
+  slots through `SlotMeta`, so the Go planner traces intermediate tensor sizes
+  across the graph without executing a kernel. From those known shapes, the
+  planner computes exact HBM byte transfers, FLOPs, and peak memory footprint
+  analytically before execution. That analytical model powers roofline
+  verification and `BADPLAN` detection in Epic 5, multi-GPU and multi-chip
+  sharding in Epic 6, and KV-cache and batch sizing for continuous batching in
+  Epic 7.
+
 ## Phase 1: Prove the differentiated thesis
 
 Phase 1 proves that one unmodified pure-PyTorch codebase runs both serving
