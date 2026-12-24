@@ -63,16 +63,19 @@ DEFAULT_SCALE_ATTRS: frozenset[str] = frozenset({
 _MODELSTORE_FALLBACK_CODES: frozenset[str] = frozenset({
     "FAILED_PRECONDITION", "UNIMPLEMENTED", "NOT_FOUND", "INVALID_ARGUMENT", "UNAVAILABLE",
 })
+_DEEPSEEK_V2_SPEC = ("deepseek_v2", "DeepSeekV2Config", "load_deepseek_v2_from_hf")
 _MUSE_GLIMMER_SPEC = ("muse_glimmer", "MuseGlimmerConfig", "load_muse_glimmer_from_hf")
 _QWEN2_5_SPEC = ("qwen2_5", "Qwen2_5Config", "load_qwen2_5_from_hf")
 _QWEN4_SPEC = ("qwen4", "Qwen4Config", "load_qwen4_from_hf")
 _MODEL_DISPATCH: dict[str, tuple[str, str, str]] = {
+    "deepseek_v2": _DEEPSEEK_V2_SPEC,
     "muse_glimmer": _MUSE_GLIMMER_SPEC, "muse_glimmer_text": _MUSE_GLIMMER_SPEC,
     "qwen2": _QWEN2_5_SPEC, "qwen2_5": _QWEN2_5_SPEC,
     "qwen4_moe": _QWEN4_SPEC, "qwen4_moe_text": _QWEN4_SPEC,
     "qwen4_exp": _QWEN4_SPEC, "qwen4_exp_text": _QWEN4_SPEC,
 }
 _CONFIG_MODEL_TYPES: dict[str, str] = {
+    "DeepSeekV2Config": "deepseek_v2",
     "MuseGlimmerConfig": "muse_glimmer_text",
     "Qwen2_5Config": "qwen2",
     "Qwen4Config": "qwen4_moe_text",
