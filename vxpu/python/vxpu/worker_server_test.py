@@ -6669,6 +6669,71 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                     self.assertEqual((cold_compiles, warm_hits), (1, 1))
                     self.assertTrue(os.path.isfile(os.path.join(dir2, f"hlo_{x.numel()}.bin")))
 
+                    # Verify modelstore sync resolves pre-populated agent env vars and explicit
+                    # overrides even when _resolve_xla_cache_dir returns an empty string.
+                    env_var = (
+                        "XLA_PERSISTENT_CACHE_PATH"
+                        if backend == "openxla"
+                        else worker_server.torchtpu_runtime.CACHE_ENV_VAR
+                    )
+                    subdir = "xla" if backend == "openxla" else "torchtpu"
+                    pkg_agent_dir = os.path.join(td, f"{backend}_agent_pkg")
+                    agent_cache_dir = os.path.join(pkg_agent_dir, subdir)
+                    pkg_override_dir = os.path.join(td, f"{backend}_override_pkg")
+                    override_cache_dir = os.path.join(td, f"{backend}_env_override")
+                    for pkg_dir_case, target_cache_dir, check_default_unused in (
+                        (pkg_agent_dir, agent_cache_dir, False),
+                        (pkg_override_dir, override_cache_dir, True),
+                    ):
+                        active_dir[0] = target_cache_dir
+                        with mock.patch.dict(os.environ, {env_var: target_cache_dir}):
+                            srv, servicer = worker_server.create_server(
+                                max_workers=2,
+                                device="cpu",
+                                keep_alive_s=0,
+                                package_dir=pkg_dir_case,
+                                modelstore_url=stub.url,
+                            )
+                            if backend == "openxla":
+                                self.assertEqual(servicer._xla_cache_dir, "")  # pyright: ignore[reportPrivateUsage]
+                            port = srv.add_insecure_port("127.0.0.1:0")
+                            srv.start()
+                            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+                            try:
+                                rpc = worker_pb2_grpc.TensorWorkerStub(channel)
+                                sid = rpc.CreateSession(worker_pb2.CreateSessionRequest()).session_id
+                                fn_h = rpc.DefineFunction(
+                                    worker_pb2.DefineFunctionRequest(
+                                        session_id=sid,
+                                        name=f"{backend}_env_fn",
+                                        num_inputs=1,
+                                        ops=scale_ops,
+                                        output_slots=[1],
+                                        compile=True,
+                                    )
+                                ).handle
+                                in_h = rpc.PutTensor(
+                                    worker_pb2.PutTensorRequest(
+                                        session_id=sid,
+                                        shape=list(x.shape),
+                                        dtype=worker_server.dtype_to_name(x.dtype),
+                                        data=worker_server.tensor_to_bytes(x),
+                                    )
+                                ).tensor.handle
+                                rpc.CallFunction(
+                                    worker_pb2.CallFunctionRequest(
+                                        session_id=sid, handle=fn_h, input_handles=[in_h]
+                                    )
+                                )
+                            finally:
+                                channel.close()
+                                srv.stop(grace=1)
+                                servicer.close()
+                        self.assertTrue(os.path.isfile(os.path.join(target_cache_dir, f"hlo_{x.numel()}.bin")))
+                        if check_default_unused:
+                            self.assertFalse(os.path.exists(os.path.join(pkg_dir_case, subdir)))
+                    self.assertEqual((cold_compiles, warm_hits), (1, 3))
+
                     # Exercise _XLAPackageFunction multi-shape sync + pull_bundle deduplication on second load.
                     from torch.utils import _pytree as pytree
 

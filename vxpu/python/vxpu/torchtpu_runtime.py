@@ -151,10 +151,9 @@ def initialize_cache(path: str) -> bool:
     so execution continues without a persistent cache.
 
     TorchTPU documentation recommends setting TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT
-    before importing torch or torch_tpu. Because worker processes import torch
-    before opening a TPU session, this helper configures the variable lazily
-    before device resolution and compilation; set it in the process environment
-    before startup if live TPU validation shows torch_tpu reads it at import time.
+    before importing torch or torch_tpu. Supervised workers inherit this variable
+    from vxpu-agent before startup. This helper configures it lazily as a fallback
+    for direct or unsupervised worker launches.
     """
     global _cache_state
     if not path:
