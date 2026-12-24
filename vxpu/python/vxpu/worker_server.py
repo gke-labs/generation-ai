@@ -7403,8 +7403,30 @@ def _run_while_loop_op(
             prompt_val = slots[ps].value
             if isinstance(prompt_val, torch.Tensor):
                 prompt_tensor = prompt_val
+        spec_plan = wl.speculation
+
+        def _record_spec_snapshots(
+            last_body_inputs: Sequence[worker_memory.ResidentTensor] | None,
+            last_verify_inputs: Sequence[worker_memory.ResidentTensor] | None,
+        ) -> None:
+            if deferred_snapshots is None:
+                return
+            if last_body_inputs is not None:
+                body_snap = wl.body.snapshot_cudagraph_inputs(last_body_inputs)
+                if body_snap is not None:
+                    deferred_snapshots[id(wl.body)] = (wl.body, body_snap)
+            if last_verify_inputs is not None and isinstance(
+                spec_plan.verify_body, _CompiledFunction
+            ):
+                verify_snap = spec_plan.verify_body.snapshot_cudagraph_inputs(last_verify_inputs)
+                if verify_snap is not None:
+                    deferred_snapshots[id(spec_plan.verify_body)] = (
+                        spec_plan.verify_body,
+                        verify_snap,
+                    )
+
         final_carried, run_stats = speculative_loop.execute_speculative_while_loop(
-            wl.speculation,
+            spec_plan,
             wl.body,
             carried,
             invariants,
@@ -7414,6 +7436,7 @@ def _run_while_loop_op(
             compiled_flag,
             deferred_snapshots,
             _run_unspeculated,
+            record_snapshots=_record_spec_snapshots,
         )
         if speculation_stats is not None:
             speculation_stats.append(run_stats)

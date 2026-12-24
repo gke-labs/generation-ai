@@ -28,6 +28,14 @@ from vxpu import worker_memory, worker_pb2
 
 _TSnapshots_contra = TypeVar("_TSnapshots_contra", contravariant=True)
 
+SnapshotRecorder = Callable[
+    [
+        Sequence[worker_memory.ResidentTensor] | None,
+        Sequence[worker_memory.ResidentTensor] | None,
+    ],
+    None,
+]
+
 
 class CompiledSubgraphRunner(Protocol[_TSnapshots_contra]):
     """Protocol for compiled or eager DefineFunction subgraphs invoked during speculation."""
@@ -70,6 +78,26 @@ class CompiledWhileLoopSpeculation(Generic[_TSnapshots_contra]):
     pos_dtype: torch.dtype
 
 
+@dataclass
+class _SpecLoopState:
+    carried: list[worker_memory.ResidentTensor]
+    step_val: int
+    emitted_iters: int
+    cur_tokens: list[int]
+    done_flags: list[bool]
+    histories: list[list[int]]
+    drafted_by_pos: list[int]
+    accepted_by_pos: list[int]
+    decode_steps: int = 0
+    base_step_count: int = 0
+    base_step_total_ms: float = 0.0
+    verify_step_count: int = 0
+    verify_step_total_ms: float = 0.0
+    draft_step_total_ms: float = 0.0
+    last_body_inputs: list[worker_memory.ResidentTensor] | None = None
+    last_verify_inputs: list[worker_memory.ResidentTensor] | None = None
+
+
 def propose_ngram_drafts(
     history: Sequence[int], max_drafts: int, max_ngram_order: int
 ) -> list[int]:
@@ -80,7 +108,6 @@ def propose_ngram_drafts(
     upper_n = min(max_ngram_order, hist_len - 1)
     for n in range(upper_n, 0, -1):
         suffix_start = hist_len - n
-        # Search from the most recent occurrence backward for recency bias.
         for start in range(suffix_start - 1, -1, -1):
             matched = True
             for offset in range(n):
@@ -144,9 +171,9 @@ def _init_histories(
     prompt_rows: list[list[int]] | None = None
     if prompt_tensor is not None and prompt_tensor.ndim == 2 and int(prompt_tensor.shape[0]) == batch_size:
         prompt_rows = _tensor_to_int_grid_2d(prompt_tensor)
-    prefix_rows: list[list[int]] | None = None
-    if step_val > 0:
-        prefix_rows = _tensor_to_int_grid_2d(out_tokens[:, :step_val])
+    prefix_rows: list[list[int]] | None = (
+        _tensor_to_int_grid_2d(out_tokens[:, :step_val]) if step_val > 0 else None
+    )
     histories: list[list[int]] = []
     for b in range(batch_size):
         row: list[int] = []
@@ -160,6 +187,252 @@ def _init_histories(
     return histories
 
 
+def _should_skip_speculation(
+    spec: CompiledWhileLoopSpeculation[_TSnapshots_contra],
+    carried: Sequence[worker_memory.ResidentTensor],
+    invariants: Sequence[worker_memory.ResidentTensor],
+    deferred_snapshots: _TSnapshots_contra | None,
+) -> bool:
+    if spec.sample_guard is not None:
+        guard_out, _ = spec.sample_guard.execute_with_compile_info(
+            invariants,
+            update_cudagraph_snapshot=False,
+            deferred_snapshots=deferred_snapshots,
+        )
+        if len(guard_out) != 1 or guard_out[0].tensor.ndim != 0 or guard_out[0].tensor.dtype != torch.bool:
+            return True
+        if bool(guard_out[0].tensor.item()):
+            return True
+    step_t = carried[spec.step_idx].tensor
+    tok_t = carried[spec.tok_idx].tensor
+    out_t = carried[spec.out_tokens_idx].tensor
+    if step_t.ndim != 0 or tok_t.ndim != 1 or out_t.ndim != 2:
+        return True
+    batch_size = int(tok_t.shape[0])
+    if int(out_t.shape[0]) != batch_size or int(out_t.shape[1]) < spec.max_steps:
+        return True
+    if spec.has_done:
+        done_t = carried[spec.done_idx].tensor
+        if done_t.ndim != 1 or int(done_t.shape[0]) != batch_size or done_t.dtype != torch.bool:
+            return True
+    return False
+
+
+def _propose_batch_drafts(
+    spec: CompiledWhileLoopSpeculation[_TSnapshots_contra],
+    state: _SpecLoopState,
+    batch_size: int,
+    active_depth: int,
+    remaining_steps: int,
+    remaining_cache: int,
+) -> tuple[list[list[int]], int]:
+    verify_width = spec.max_draft_depth + 1
+    if remaining_steps < 2 or remaining_cache < verify_width:
+        return [], 0
+    t_draft = time.perf_counter()
+    cap_depth = min(active_depth, remaining_steps - 1)
+    draft_rows: list[list[int]] = []
+    for b in range(batch_size):
+        if spec.has_eos and state.done_flags[b]:
+            draft_rows.append([spec.pad_token_id] * cap_depth)
+        else:
+            draft_rows.append(
+                propose_ngram_drafts(state.histories[b], cap_depth, spec.max_ngram_order)
+            )
+    active_lens = [
+        len(draft_rows[b])
+        for b in range(batch_size)
+        if not (spec.has_eos and state.done_flags[b])
+    ]
+    max_proposed = min(active_lens) if active_lens else 0
+    state.draft_step_total_ms += (time.perf_counter() - t_draft) * 1e3
+    return draft_rows, max_proposed
+
+
+def _run_base_step(
+    spec: CompiledWhileLoopSpeculation[_TSnapshots_contra],
+    body_fn: CompiledSubgraphRunner[_TSnapshots_contra],
+    state: _SpecLoopState,
+    invariants: Sequence[worker_memory.ResidentTensor],
+    batch_size: int,
+    compiled_flag: list[bool] | None,
+    deferred_snapshots: _TSnapshots_contra | None,
+) -> None:
+    loop_inputs = [*state.carried, *invariants]
+    state.last_body_inputs = loop_inputs
+    t_base = time.perf_counter()
+    next_carried, body_cold = body_fn.execute_with_compile_info(
+        loop_inputs,
+        update_cudagraph_snapshot=False,
+        deferred_snapshots=deferred_snapshots,
+    )
+    if body_cold and compiled_flag is not None:
+        compiled_flag[0] = True
+    state.carried = next_carried
+    state.step_val += 1
+    prev_done = state.done_flags
+    state.cur_tokens = _tensor_to_int_list_1d(state.carried[spec.tok_idx].tensor)
+    if spec.has_done:
+        state.done_flags = _tensor_to_bool_list_1d(state.carried[spec.done_idx].tensor)
+    state.base_step_total_ms += (time.perf_counter() - t_base) * 1e3
+    state.base_step_count += 1
+    state.decode_steps += 1
+    state.emitted_iters += 1
+    for b in range(batch_size):
+        if not (spec.has_eos and prev_done[b]):
+            state.histories[b].append(state.cur_tokens[b])
+
+
+def _match_and_commit_verified_tokens(
+    spec: CompiledWhileLoopSpeculation[_TSnapshots_contra],
+    state: _SpecLoopState,
+    target_grid: Sequence[Sequence[int]],
+    draft_rows: Sequence[Sequence[int]],
+    max_proposed: int,
+    eos_set: frozenset[int],
+    max_iterations: int,
+    device: torch.device,
+    tok_dtype: torch.dtype,
+    step_dtype: torch.dtype,
+    out_dtype: torch.dtype,
+) -> None:
+    batch_size = len(state.cur_tokens)
+    emitted_cols: list[list[int]] = []
+    was_done_cols: list[list[bool]] = []
+    cur_done = list(state.done_flags)
+    accepted_drafts = 0
+    for j in range(max_proposed + 1):
+        was_done_cols.append(list(cur_done))
+        col: list[int] = []
+        next_done: list[bool] = []
+        for b in range(batch_size):
+            if spec.has_eos and cur_done[b]:
+                tok_b = spec.pad_token_id
+                done_b = True
+            else:
+                tok_b = target_grid[b][j]
+                done_b = (tok_b in eos_set) if spec.has_eos else cur_done[b]
+            col.append(tok_b)
+            next_done.append(done_b)
+        emitted_cols.append(col)
+        cur_done = next_done
+        if j > 0:
+            accepted_drafts = j
+        if (spec.has_eos and all(cur_done)) or (state.step_val + j + 1 >= spec.max_steps):
+            break
+        if max_iterations > 0 and (state.emitted_iters + j + 1 >= max_iterations):
+            break
+        if j < max_proposed and not all(
+            (spec.has_eos and cur_done[b]) or draft_rows[b][j] == col[b]
+            for b in range(batch_size)
+        ):
+            break
+
+    for p in range(max_proposed):
+        state.drafted_by_pos[p] += 1
+    for p in range(accepted_drafts):
+        state.accepted_by_pos[p] += 1
+
+    num_emitted = len(emitted_cols)
+    emitted_t = torch.tensor(
+        [[emitted_cols[j][b] for j in range(num_emitted)] for b in range(batch_size)],
+        dtype=out_dtype,
+        device=device,
+    )
+    out_buf = state.carried[spec.out_tokens_idx].tensor
+    if not spec.output_tokens_inplace:
+        out_buf = out_buf.clone()
+    out_buf[:, state.step_val : state.step_val + num_emitted] = emitted_t
+    state.carried[spec.out_tokens_idx] = worker_memory.ResidentTensor(
+        tensor=out_buf, read_only=False
+    )
+    for j in range(num_emitted):
+        for b in range(batch_size):
+            if not (spec.has_eos and was_done_cols[j][b]):
+                state.histories[b].append(emitted_cols[j][b])
+
+    state.step_val += num_emitted
+    state.emitted_iters += num_emitted
+    state.cur_tokens = emitted_cols[-1]
+    state.done_flags = cur_done
+    state.carried[spec.step_idx] = worker_memory.ResidentTensor(
+        tensor=torch.tensor(state.step_val, dtype=step_dtype, device=device), read_only=False
+    )
+    state.carried[spec.tok_idx] = worker_memory.ResidentTensor(
+        tensor=torch.tensor(state.cur_tokens, dtype=tok_dtype, device=device), read_only=False
+    )
+    if spec.has_done:
+        state.carried[spec.done_idx] = worker_memory.ResidentTensor(
+            tensor=torch.tensor(state.done_flags, dtype=torch.bool, device=device), read_only=False
+        )
+
+
+def _run_verify_step(
+    spec: CompiledWhileLoopSpeculation[_TSnapshots_contra],
+    state: _SpecLoopState,
+    invariants: Sequence[worker_memory.ResidentTensor],
+    draft_rows: Sequence[Sequence[int]],
+    max_proposed: int,
+    cur_pos: int,
+    eos_set: frozenset[int],
+    max_iterations: int,
+    device: torch.device,
+    tok_dtype: torch.dtype,
+    step_dtype: torch.dtype,
+    out_dtype: torch.dtype,
+    compiled_flag: list[bool] | None,
+    deferred_snapshots: _TSnapshots_contra | None,
+) -> None:
+    verify_width = spec.max_draft_depth + 1
+    token_grid: list[list[int]] = []
+    for b, cur_tok in enumerate(state.cur_tokens):
+        row = [cur_tok, *draft_rows[b][:max_proposed]]
+        fill_tok = spec.pad_token_id if spec.has_eos else cur_tok
+        while len(row) < verify_width:
+            row.append(fill_tok)
+        token_grid.append(row)
+    verify_tokens = torch.tensor(token_grid, dtype=tok_dtype, device=device)
+    verify_positions = torch.arange(
+        cur_pos, cur_pos + verify_width, dtype=spec.pos_dtype, device=device
+    )
+    verify_inputs: list[worker_memory.ResidentTensor] = [
+        worker_memory.ResidentTensor(tensor=verify_tokens, read_only=False),
+        worker_memory.ResidentTensor(tensor=verify_positions, read_only=False),
+        *(state.carried[c_idx] for c_idx in spec.verify_carried_indices),
+        *(invariants[i_idx] for i_idx in spec.verify_invariant_indices),
+    ]
+    state.last_verify_inputs = verify_inputs
+
+    t_verify = time.perf_counter()
+    verify_outs, verify_cold = spec.verify_body.execute_with_compile_info(
+        verify_inputs,
+        update_cudagraph_snapshot=False,
+        deferred_snapshots=deferred_snapshots,
+    )
+    if verify_cold and compiled_flag is not None:
+        compiled_flag[0] = True
+    for out_offset, c_idx in enumerate(spec.verify_carried_indices):
+        state.carried[c_idx] = verify_outs[1 + out_offset]
+    target_grid = _tensor_to_int_grid_2d(verify_outs[0].tensor)
+    state.verify_step_total_ms += (time.perf_counter() - t_verify) * 1e3
+    state.verify_step_count += 1
+    state.decode_steps += 1
+
+    _match_and_commit_verified_tokens(
+        spec,
+        state,
+        target_grid,
+        draft_rows,
+        max_proposed,
+        eos_set,
+        max_iterations,
+        device,
+        tok_dtype,
+        step_dtype,
+        out_dtype,
+    )
+
+
 def execute_speculative_while_loop(
     spec: CompiledWhileLoopSpeculation[_TSnapshots_contra],
     body_fn: CompiledSubgraphRunner[_TSnapshots_contra],
@@ -171,43 +444,20 @@ def execute_speculative_while_loop(
     compiled_flag: list[bool] | None,
     deferred_snapshots: _TSnapshots_contra | None,
     run_unspeculated: Callable[[], list[worker_memory.ResidentTensor]],
+    record_snapshots: SnapshotRecorder | None = None,
 ) -> tuple[list[worker_memory.ResidentTensor], worker_pb2.SpeculationRunStats]:
     """Runs a planner-verified speculative while_loop or fails closed to run_unspeculated."""
     active_depth = spec.initial_draft_depth if requested_depth is None else requested_depth
     active_depth = max(0, min(active_depth, spec.max_draft_depth))
-    if active_depth <= 0:
+    if active_depth <= 0 or _should_skip_speculation(spec, carried, invariants, deferred_snapshots):
         return run_unspeculated(), worker_pb2.SpeculationRunStats(active_depth=0)
 
-    if spec.sample_guard is not None:
-        guard_out, _ = spec.sample_guard.execute_with_compile_info(
-            invariants,
-            update_cudagraph_snapshot=False,
-            deferred_snapshots=deferred_snapshots,
-        )
-        if len(guard_out) != 1 or guard_out[0].tensor.ndim != 0 or guard_out[0].tensor.dtype != torch.bool:
-            return run_unspeculated(), worker_pb2.SpeculationRunStats(active_depth=0)
-        if bool(guard_out[0].tensor.item()):
-            return run_unspeculated(), worker_pb2.SpeculationRunStats(active_depth=0)
-
-    step_tensor = carried[spec.step_idx].tensor
-    tok_tensor = carried[spec.tok_idx].tensor
-    out_tokens_tensor = carried[spec.out_tokens_idx].tensor
-    if step_tensor.ndim != 0 or tok_tensor.ndim != 1 or out_tokens_tensor.ndim != 2:
-        return run_unspeculated(), worker_pb2.SpeculationRunStats(active_depth=0)
-    batch_size = int(tok_tensor.shape[0])
-    if int(out_tokens_tensor.shape[0]) != batch_size or int(out_tokens_tensor.shape[1]) < spec.max_steps:
-        return run_unspeculated(), worker_pb2.SpeculationRunStats(active_depth=0)
-    if spec.has_done:
-        done_tensor = carried[spec.done_idx].tensor
-        if done_tensor.ndim != 1 or int(done_tensor.shape[0]) != batch_size or done_tensor.dtype != torch.bool:
-            return run_unspeculated(), worker_pb2.SpeculationRunStats(active_depth=0)
-
-    device = tok_tensor.device
-    tok_dtype = tok_tensor.dtype
-    step_dtype = step_tensor.dtype
-    out_dtype = out_tokens_tensor.dtype
-    step_val = int(step_tensor.item())
-    cur_tokens = _tensor_to_int_list_1d(tok_tensor)
+    step_t = carried[spec.step_idx].tensor
+    tok_t = carried[spec.tok_idx].tensor
+    out_t = carried[spec.out_tokens_idx].tensor
+    batch_size = int(tok_t.shape[0])
+    step_val = int(step_t.item())
+    cur_tokens = _tensor_to_int_list_1d(tok_t)
     done_flags = (
         _tensor_to_bool_list_1d(carried[spec.done_idx].tensor)
         if spec.has_done
@@ -218,190 +468,63 @@ def execute_speculative_while_loop(
         if spec.has_eos
         else frozenset()
     )
-    histories = _init_histories(batch_size, step_val, cur_tokens, out_tokens_tensor, prompt_tensor)
-    verify_width = spec.max_draft_depth + 1
-    drafted_by_pos = [0] * spec.max_draft_depth
-    accepted_by_pos = [0] * spec.max_draft_depth
-    decode_steps = 0
-    base_step_count = 0
-    base_step_total_ms = 0.0
-    verify_step_count = 0
-    verify_step_total_ms = 0.0
-    draft_step_total_ms = 0.0
-    emitted_iters = 0
+    state = _SpecLoopState(
+        carried=carried,
+        step_val=step_val,
+        emitted_iters=0,
+        cur_tokens=cur_tokens,
+        done_flags=done_flags,
+        histories=_init_histories(batch_size, step_val, cur_tokens, out_t, prompt_tensor),
+        drafted_by_pos=[0] * spec.max_draft_depth,
+        accepted_by_pos=[0] * spec.max_draft_depth,
+    )
 
-    while step_val < spec.max_steps:
-        if spec.has_eos and all(done_flags):
+    while state.step_val < spec.max_steps:
+        if (spec.has_eos and all(state.done_flags)) or (
+            max_iterations > 0 and state.emitted_iters >= max_iterations
+        ):
             break
-        if max_iterations > 0 and emitted_iters >= max_iterations:
-            break
-        remaining_steps = spec.max_steps - step_val
+        remaining_steps = spec.max_steps - state.step_val
         if max_iterations > 0:
-            remaining_steps = min(remaining_steps, max_iterations - emitted_iters)
-        cur_pos = step_val + spec.position_offset
-        remaining_cache = spec.max_cache_len - cur_pos
-
-        draft_rows: list[list[int]] = []
-        max_proposed = 0
-        if remaining_steps >= 2 and remaining_cache >= verify_width:
-            t_draft = time.perf_counter()
-            cap_depth = min(active_depth, remaining_steps - 1)
-            for b in range(batch_size):
-                if spec.has_eos and done_flags[b]:
-                    draft_rows.append([spec.pad_token_id] * cap_depth)
-                else:
-                    draft_rows.append(
-                        propose_ngram_drafts(histories[b], cap_depth, spec.max_ngram_order)
-                    )
-            active_lens = [
-                len(draft_rows[b])
-                for b in range(batch_size)
-                if not (spec.has_eos and done_flags[b])
-            ]
-            max_proposed = min(active_lens) if active_lens else 0
-            draft_step_total_ms += (time.perf_counter() - t_draft) * 1e3
-
+            remaining_steps = min(remaining_steps, max_iterations - state.emitted_iters)
+        cur_pos = state.step_val + spec.position_offset
+        draft_rows, max_proposed = _propose_batch_drafts(
+            spec, state, batch_size, active_depth, remaining_steps, spec.max_cache_len - cur_pos
+        )
         if max_proposed == 0:
-            t_base = time.perf_counter()
-            next_carried, body_cold = body_fn.execute_with_compile_info(
-                [*carried, *invariants],
-                update_cudagraph_snapshot=False,
-                deferred_snapshots=deferred_snapshots,
+            _run_base_step(
+                spec, body_fn, state, invariants, batch_size, compiled_flag, deferred_snapshots
             )
-            if body_cold and compiled_flag is not None:
-                compiled_flag[0] = True
-            carried = next_carried
-            step_val += 1
-            prev_done = done_flags
-            cur_tokens = _tensor_to_int_list_1d(carried[spec.tok_idx].tensor)
-            if spec.has_done:
-                done_flags = _tensor_to_bool_list_1d(carried[spec.done_idx].tensor)
-            base_step_total_ms += (time.perf_counter() - t_base) * 1e3
-            base_step_count += 1
-            decode_steps += 1
-            emitted_iters += 1
-            for b in range(batch_size):
-                if not (spec.has_eos and prev_done[b]):
-                    histories[b].append(cur_tokens[b])
-            continue
-
-        token_grid: list[list[int]] = []
-        for b in range(batch_size):
-            row = [cur_tokens[b]]
-            row.extend(draft_rows[b][:max_proposed])
-            fill_tok = spec.pad_token_id if spec.has_eos else cur_tokens[b]
-            while len(row) < verify_width:
-                row.append(fill_tok)
-            token_grid.append(row)
-        verify_tokens = torch.tensor(token_grid, dtype=tok_dtype, device=device)
-        verify_positions = torch.arange(
-            cur_pos, cur_pos + verify_width, dtype=spec.pos_dtype, device=device
-        )
-        verify_inputs: list[worker_memory.ResidentTensor] = [
-            worker_memory.ResidentTensor(tensor=verify_tokens, read_only=False),
-            worker_memory.ResidentTensor(tensor=verify_positions, read_only=False),
-        ]
-        for c_idx in spec.verify_carried_indices:
-            verify_inputs.append(carried[c_idx])
-        for i_idx in spec.verify_invariant_indices:
-            verify_inputs.append(invariants[i_idx])
-
-        t_verify = time.perf_counter()
-        verify_outs, verify_cold = spec.verify_body.execute_with_compile_info(
-            verify_inputs,
-            update_cudagraph_snapshot=False,
-            deferred_snapshots=deferred_snapshots,
-        )
-        if verify_cold and compiled_flag is not None:
-            compiled_flag[0] = True
-
-        for out_offset, c_idx in enumerate(spec.verify_carried_indices):
-            carried[c_idx] = verify_outs[1 + out_offset]
-
-        target_grid = _tensor_to_int_grid_2d(verify_outs[0].tensor)
-        verify_step_total_ms += (time.perf_counter() - t_verify) * 1e3
-        verify_step_count += 1
-        decode_steps += 1
-        emitted_cols: list[list[int]] = []
-        was_done_cols: list[list[bool]] = []
-        cur_done = list(done_flags)
-        accepted_drafts = 0
-        for j in range(max_proposed + 1):
-            was_done_cols.append(list(cur_done))
-            col: list[int] = []
-            next_done: list[bool] = []
-            for b in range(batch_size):
-                if spec.has_eos and cur_done[b]:
-                    tok_b = spec.pad_token_id
-                    done_b = True
-                else:
-                    tok_b = target_grid[b][j]
-                    done_b = spec.has_eos and (tok_b in eos_set)
-                col.append(tok_b)
-                next_done.append(done_b)
-            emitted_cols.append(col)
-            cur_done = next_done
-            if j > 0:
-                accepted_drafts = j
-            if (spec.has_eos and all(cur_done)) or (step_val + j + 1 >= spec.max_steps):
-                break
-            if max_iterations > 0 and (emitted_iters + j + 1 >= max_iterations):
-                break
-            if j < max_proposed:
-                if not all(
-                    (spec.has_eos and cur_done[b]) or draft_rows[b][j] == col[b]
-                    for b in range(batch_size)
-                ):
-                    break
-
-        for p in range(max_proposed):
-            drafted_by_pos[p] += 1
-        for p in range(accepted_drafts):
-            accepted_by_pos[p] += 1
-
-        num_emitted = len(emitted_cols)
-        emitted_t = torch.tensor(
-            [[emitted_cols[j][b] for j in range(num_emitted)] for b in range(batch_size)],
-            dtype=out_dtype,
-            device=device,
-        )
-        out_buf = carried[spec.out_tokens_idx].tensor
-        if not spec.output_tokens_inplace:
-            out_buf = out_buf.clone()
-        out_buf[:, step_val : step_val + num_emitted] = emitted_t
-        carried[spec.out_tokens_idx] = worker_memory.ResidentTensor(
-            tensor=out_buf, read_only=False
-        )
-
-        for j in range(num_emitted):
-            for b in range(batch_size):
-                if not (spec.has_eos and was_done_cols[j][b]):
-                    histories[b].append(emitted_cols[j][b])
-
-        step_val += num_emitted
-        emitted_iters += num_emitted
-        cur_tokens = emitted_cols[-1]
-        done_flags = cur_done
-        carried[spec.step_idx] = worker_memory.ResidentTensor(
-            tensor=torch.tensor(step_val, dtype=step_dtype, device=device), read_only=False
-        )
-        carried[spec.tok_idx] = worker_memory.ResidentTensor(
-            tensor=torch.tensor(cur_tokens, dtype=tok_dtype, device=device), read_only=False
-        )
-        if spec.has_done:
-            carried[spec.done_idx] = worker_memory.ResidentTensor(
-                tensor=torch.tensor(done_flags, dtype=torch.bool, device=device), read_only=False
+        else:
+            _run_verify_step(
+                spec,
+                state,
+                invariants,
+                draft_rows,
+                max_proposed,
+                cur_pos,
+                eos_set,
+                max_iterations,
+                tok_t.device,
+                tok_t.dtype,
+                step_t.dtype,
+                out_t.dtype,
+                compiled_flag,
+                deferred_snapshots,
             )
+
+    if record_snapshots is not None:
+        record_snapshots(state.last_body_inputs, state.last_verify_inputs)
 
     stats = worker_pb2.SpeculationRunStats(
-        decode_steps=decode_steps,
-        drafted_by_position=drafted_by_pos,
-        accepted_by_position=accepted_by_pos,
-        base_step_count=base_step_count,
-        base_step_total_ms=base_step_total_ms,
-        verify_step_count=verify_step_count,
-        verify_step_total_ms=verify_step_total_ms,
-        draft_step_total_ms=draft_step_total_ms,
+        decode_steps=state.decode_steps,
+        drafted_by_position=state.drafted_by_pos,
+        accepted_by_position=state.accepted_by_pos,
+        base_step_count=state.base_step_count,
+        base_step_total_ms=state.base_step_total_ms,
+        verify_step_count=state.verify_step_count,
+        verify_step_total_ms=state.verify_step_total_ms,
+        draft_step_total_ms=state.draft_step_total_ms,
         active_depth=active_depth,
     )
-    return carried, stats
+    return state.carried, stats
