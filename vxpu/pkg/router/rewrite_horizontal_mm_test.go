@@ -667,3 +667,203 @@ func TestRewriteHorizontalMM_AddMM(t *testing.T) {
 		})
 	}
 }
+
+func makeWhileLoopHMMReq(m int64, escapeM1 bool) *pb.DefineFunctionRequest {
+	boolMeta, xMeta, vMeta := testSlotMeta("bool"), testSlotMeta("bfloat16", m, 6), testSlotMeta("bfloat16", m, 5)
+	wqMeta, wvMeta := testSlotMeta("bfloat16", 8, 6), testSlotMeta("bfloat16", 5, 6)
+	body := &hmmGraphBuilder{}
+	bx := body.dynInput("bfloat16", m, 6)
+	bv := body.dynInput("bfloat16", m, 5)
+	bwq := body.dynInput("bfloat16", 8, 6)
+	_ = body.dynInput("bool") // interleaved dynamic invariant slot
+	bwv := body.dynInput("bfloat16", 5, 6)
+	wqt := body.emit("aten.t.default", []*pb.OpArg{slotArg(bwq)}, nil, testSlotMeta("bfloat16", 6, 8), 0)
+	wvt := body.emit("aten.t.default", []*pb.OpArg{slotArg(bwv)}, nil, testSlotMeta("bfloat16", 6, 5), 0)
+	qMM := body.mm(bx, wqt, "bfloat16", m, 8, 1)
+	vMM := body.mm(bx, wvt, "bfloat16", m, 5, 2)
+	vNext := vMM
+	if !escapeM1 {
+		qMM = body.emit("aten.silu.default", []*pb.OpArg{slotArg(qMM)}, nil, testSlotMeta("bfloat16", m, 8), 0)
+		vNext = body.emit("aten.copy_.default", []*pb.OpArg{slotArg(bv), slotArg(vMM)}, nil, vMeta, 0)
+	}
+	bodyReq := body.build(bx, vNext)
+	if escapeM1 {
+		bodyReq.OutputSlots = []uint32{bx, qMM}
+	}
+	condSub := &pb.FunctionSubgraph{
+		NumInputs:   5,
+		OutputSlots: []uint32{3},
+		SlotMeta:    []*pb.SlotMeta{xMeta, vMeta, wqMeta, boolMeta, wvMeta},
+	}
+	bodySub := &pb.FunctionSubgraph{
+		NumInputs: 5, Ops: bodyReq.GetOps(), OutputSlots: bodyReq.GetOutputSlots(), SlotMeta: bodyReq.GetSlotMeta(),
+	}
+	// Outer slots: 0=x, 1=vCache, 2=flag (dynamic); 3=wq(101), 4=wv(102) (bound); 5..6=loop outputs.
+	return &pb.DefineFunctionRequest{
+		SessionId: "sess-hmm-wl", Name: "while_hmm", NumInputs: 3, BoundInputHandles: []uint64{101, 102},
+		Ops: []*pb.FunctionOp{{WhileLoop: &pb.WhileLoopOp{
+			Cond: condSub, Body: bodySub, CarriedSlots: []uint32{0, 1}, InvariantSlots: []uint32{3, 2, 4},
+		}}},
+		OutputSlots: []uint32{5, 6},
+		SlotMeta:    []*pb.SlotMeta{xMeta, vMeta, boolMeta, wqMeta, wvMeta, xMeta, vMeta},
+		Provenance:  &pb.FunctionProvenance{Entries: []*pb.OpProvenance{{}, {}, {}}},
+	}
+}
+
+func TestRewriteHorizontalMM_WhileLoopSubgraphs(t *testing.T) {
+	t.Run("fuses_invariant_bound_weights_on_cuda_and_tpu", func(t *testing.T) {
+		for _, m := range []int64{1, 4} {
+			req := makeWhileLoopHMMReq(m, false)
+			orig := proto.CloneOf(req)
+			wantBodyOps := []string{"aten.cat.default", "aten.t.default", "aten.mm.default", "aten.split_with_sizes.default", "aten.silu.default", "aten.copy_.default"}
+			if m > 1 {
+				wantBodyOps = []string{"aten.cat.default", "aten.t.default", "aten.mm.default", "aten.split_with_sizes.default", "aten.contiguous.default", "aten.contiguous.default", "aten.silu.default", "aten.copy_.default"}
+			}
+			for _, dev := range []string{"cuda:0", "tpu:0"} {
+				got, summary := rewriteDefineFunctionForDevice(req, dev)
+				if !proto.Equal(req, orig) {
+					t.Fatalf("m=%d dev=%s mutated caller request", m, dev)
+				}
+				if len(summary) != 1 || summary[0].GetRule() != horizontalMMRuleName || summary[0].GetAppliedCount() != 1 {
+					t.Fatalf("m=%d dev=%s summary=%v, want [{%s 1}]", m, dev, summary, horizontalMMRuleName)
+				}
+				wl := got.GetOps()[0].GetWhileLoop()
+				gotBody := wl.GetBody()
+				gotOps := opNamesOf(&pb.DefineFunctionRequest{Ops: gotBody.GetOps()})
+				if !slices.Equal(gotOps, wantBodyOps) || gotBody.GetOps()[0].GetProvenanceId() != 1 {
+					t.Fatalf("m=%d dev=%s body ops=%v (prov=%d), want %v (prov=1)", m, dev, gotOps, gotBody.GetOps()[0].GetProvenanceId(), wantBodyOps)
+				}
+				origBody := orig.GetOps()[0].GetWhileLoop().GetBody()
+				asReq := func(s *pb.FunctionSubgraph) *pb.DefineFunctionRequest {
+					return &pb.DefineFunctionRequest{NumInputs: s.GetNumInputs(), Ops: s.GetOps(), OutputSlots: s.GetOutputSlots(), SlotMeta: s.GetSlotMeta()}
+				}
+				assertGraphEquiv(t, asReq(origBody), asReq(gotBody), []testTensor{
+					makeTestTensor(1, m, 6), makeTestTensor(2, m, 5), makeTestTensor(3, 8, 6), makeTestTensor(4), makeTestTensor(5, 5, 6),
+				})
+			}
+			if got, n := rewriteDefineFunction(req, "cpu"); n != 0 || got != req {
+				t.Fatalf("m=%d cpu rewrites=%d, want 0", m, n)
+			}
+		}
+	})
+
+	t.Run("nested_while_loop_propagates_bound_weights", func(t *testing.T) {
+		innerReq := makeWhileLoopHMMReq(1, false)
+		innerWL := innerReq.GetOps()[0].GetWhileLoop()
+		// Wrap innerWL inside an outer WhileLoopOp forwarding bound slots 3 and 4 as invariants.
+		outerMeta := innerReq.GetSlotMeta()
+		midBody := &pb.FunctionSubgraph{
+			NumInputs: 5,
+			Ops: []*pb.FunctionOp{{WhileLoop: &pb.WhileLoopOp{
+				Cond: innerWL.GetCond(), Body: innerWL.GetBody(),
+				CarriedSlots: []uint32{0, 1}, InvariantSlots: []uint32{2, 3, 4},
+			}}},
+			OutputSlots: []uint32{5, 6},
+			SlotMeta:    []*pb.SlotMeta{outerMeta[0], outerMeta[1], outerMeta[3], outerMeta[2], outerMeta[4], outerMeta[0], outerMeta[1]},
+		}
+		nested := proto.CloneOf(innerReq)
+		nested.Ops[0].WhileLoop.Body = midBody
+		for _, dev := range []string{"cuda:0", "tpu:0"} {
+			got, n := rewriteDefineFunction(nested, dev)
+			innerBody := got.GetOps()[0].GetWhileLoop().GetBody().GetOps()[0].GetWhileLoop().GetBody()
+			if n != 1 || slices.Index(opNamesOf(&pb.DefineFunctionRequest{Ops: innerBody.GetOps()}), "aten.split_with_sizes.default") < 0 {
+				t.Fatalf("dev=%s nested rewrites=%d inner ops=%v", dev, n, innerBody.GetOps())
+			}
+		}
+	})
+
+	t.Run("sound_rejections_inside_while_loop", func(t *testing.T) {
+		rejectCases := []struct {
+			name  string
+			build func() *pb.DefineFunctionRequest
+		}{
+			{"carried_weights_initialized_from_bound_inputs", func() *pb.DefineFunctionRequest {
+				req := makeWhileLoopHMMReq(4, false)
+				wl := req.Ops[0].WhileLoop
+				wl.CarriedSlots, wl.InvariantSlots = []uint32{0, 1, 3, 4}, []uint32{2}
+				// Reorder body/cond input slots so carried weights occupy slots 2 and 3.
+				wqMeta, wvMeta, boolMeta := req.SlotMeta[3], req.SlotMeta[4], req.SlotMeta[2]
+				wl.Cond.SlotMeta = []*pb.SlotMeta{req.SlotMeta[0], req.SlotMeta[1], wqMeta, wvMeta, boolMeta}
+				wl.Cond.OutputSlots = []uint32{4}
+				wl.Body.SlotMeta[3], wl.Body.SlotMeta[4] = wvMeta, boolMeta
+				wl.Body.Ops[1].Args[0] = slotArg(3)
+				wl.Body.OutputSlots = []uint32{0, wl.Body.OutputSlots[1], 2, 3}
+				req.SlotMeta = append(req.SlotMeta, wqMeta, wvMeta)
+				return req
+			}},
+			{"bound_handle_in_both_carried_and_invariant", func() *pb.DefineFunctionRequest {
+				req := makeWhileLoopHMMReq(4, false)
+				wl := req.Ops[0].WhileLoop
+				wl.CarriedSlots = append(wl.CarriedSlots, 3)
+				wl.Cond.NumInputs, wl.Body.NumInputs = 6, 6
+				wl.Cond.SlotMeta = slices.Insert(wl.Cond.SlotMeta, 2, req.SlotMeta[3])
+				wl.Cond.OutputSlots = []uint32{4}
+				wl.Body.SlotMeta = slices.Insert(wl.Body.SlotMeta, 2, req.SlotMeta[3])
+				for _, op := range wl.Body.Ops {
+					visitOpValueSlots(op, func(s *uint32) bool {
+						if *s >= 2 {
+							*s++
+						}
+						return true
+					})
+				}
+				wl.Body.OutputSlots = []uint32{0, wl.Body.OutputSlots[1] + 1, 2}
+				req.SlotMeta = append(req.SlotMeta, req.SlotMeta[3])
+				return req
+			}},
+			{"outer_mutation_of_bound_weight", func() *pb.DefineFunctionRequest {
+				req := makeWhileLoopHMMReq(4, false)
+				req.Ops = append([]*pb.FunctionOp{{Op: "aten.zero_.default", Args: []*pb.OpArg{slotArg(3)}}}, req.Ops...)
+				req.SlotMeta = slices.Insert(req.SlotMeta, 5, req.SlotMeta[3])
+				req.OutputSlots = []uint32{6, 7}
+				return req
+			}},
+			{"body_mutation_of_duplicate_invariant_slot", func() *pb.DefineFunctionRequest {
+				req := makeWhileLoopHMMReq(4, false)
+				wl := req.Ops[0].WhileLoop
+				wl.InvariantSlots = append(wl.InvariantSlots, 3)
+				wl.Cond.NumInputs, wl.Body.NumInputs = 6, 6
+				wl.Cond.SlotMeta = append(wl.Cond.SlotMeta, req.SlotMeta[3])
+				wl.Body.SlotMeta = slices.Insert(wl.Body.SlotMeta, 5, req.SlotMeta[3])
+				for _, op := range wl.Body.Ops {
+					visitOpValueSlots(op, func(s *uint32) bool {
+						if *s >= 5 {
+							*s++
+						}
+						return true
+					})
+				}
+				wl.Body.Ops = append(wl.Body.Ops, &pb.FunctionOp{Op: "aten.zero_.default", Args: []*pb.OpArg{slotArg(5)}})
+				wl.Body.SlotMeta = append(wl.Body.SlotMeta, req.SlotMeta[3])
+				wl.Body.OutputSlots[1]++
+				return req
+			}},
+			{"cond_mutation_of_invariant_bound_weight", func() *pb.DefineFunctionRequest {
+				req := makeWhileLoopHMMReq(4, false)
+				cond := req.Ops[0].WhileLoop.Cond
+				cond.Ops = []*pb.FunctionOp{{Op: "aten.zero_.default", Args: []*pb.OpArg{slotArg(2)}}}
+				cond.SlotMeta = append(cond.SlotMeta, req.SlotMeta[3])
+				return req
+			}},
+			{"m1_escaping_mm_output_in_body_output_slots", func() *pb.DefineFunctionRequest {
+				req := makeWhileLoopHMMReq(1, true)
+				req.SlotMeta[6] = testSlotMeta("bfloat16", 1, 8)
+				return req
+			}},
+		}
+		for _, tc := range rejectCases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := tc.build()
+				if _, ok := newSSAGraph(req); !ok {
+					t.Fatalf("test fixture %q is not a valid SSA graph", tc.name)
+				}
+				orig := proto.CloneOf(req)
+				for _, dev := range []string{"cuda:0", "tpu:0"} {
+					if got, n := rewriteDefineFunction(req, dev); n != 0 || got != req || !proto.Equal(got, orig) {
+						t.Fatalf("dev=%s expected no rewrite, got n=%d", dev, n)
+					}
+				}
+			})
+		}
+	})
+}
