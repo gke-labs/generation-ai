@@ -10251,6 +10251,193 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         self.assertIsNotNone(pre_mut_fn.fold_plan.cached_folded)
         torch.testing.assert_close(self._get_tensor(sid, out_pre2.outputs[0].handle), (w_alias + 2.0) + 2.0)
 
+    def test_define_function_speculative_while_loop_compile_outcome_and_snapshots(self) -> None:
+        # Verifies that (1) speculative WhileLoopOps report COMPILED once at least one
+        # executed subgraph compiles cleanly even when cond and verify_body stay uninvoked,
+        # and (2) deferred CUDA-graph snapshots populate both body and verify_body on Call 1
+        # even when Call 1 runs zero steps of one of the two subgraphs.
+        arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
+
+        def make_spec_req(max_steps: int, compile_mode: str = "") -> worker_pb2.DefineFunctionRequest:
+            cond = worker_pb2.FunctionSubgraph(
+                num_inputs=7,
+                ops=[op(op="aten.lt.Scalar", args=[arg(value_slot=0), arg(int_val=max_steps)])],
+                output_slots=[7],
+            )
+            body = worker_pb2.FunctionSubgraph(
+                num_inputs=7,
+                ops=[
+                    op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+                    op(op="aten.add.Scalar", args=[arg(value_slot=1), arg(int_val=1)]),
+                    op(op="aten.unsqueeze.default", args=[arg(value_slot=0), arg(int_val=0)]),
+                    op(op="aten.unsqueeze.default", args=[arg(value_slot=8), arg(int_val=1)]),
+                    op(
+                        op="aten.index_copy_.default",
+                        args=[arg(value_slot=2), arg(int_val=1), arg(value_slot=9), arg(value_slot=10)],
+                    ),
+                    op(op="aten.add_.Scalar", args=[arg(value_slot=6), arg(float_val=1.0)]),
+                ],
+                output_slots=[7, 8, 11, 3],
+            )
+            verify = worker_pb2.FunctionSubgraph(
+                num_inputs=5,  # 0=verify_toks, 1=verify_pos, 2=do_sample, 3=kv, 4=eos
+                ops=[
+                    op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+                    op(op="aten.add_.Scalar", args=[arg(value_slot=3), arg(float_val=1.0)]),
+                ],
+                output_slots=[5],
+            )
+            return worker_pb2.DefineFunctionRequest(
+                name="spec_while_outcome_test",
+                num_inputs=7,
+                bound_input_handles=[1],
+                ops=[
+                    op(
+                        unpack_outputs=4,
+                        while_loop=worker_pb2.WhileLoopOp(
+                            cond=cond,
+                            body=body,
+                            carried_slots=[1, 2, 3, 4],
+                            invariant_slots=[5, 7, 6],
+                            speculation=worker_pb2.WhileLoopSpeculationPlan(
+                                verify_body=verify,
+                                max_draft_depth=2,
+                                initial_draft_depth=2,
+                                max_ngram_order=3,
+                                step_carried_index=0,
+                                token_carried_index=1,
+                                output_tokens_carried_index=2,
+                                has_done_carried=True,
+                                done_carried_index=3,
+                                position_offset=0,
+                                max_steps=max_steps,
+                                max_cache_len=32,
+                                pad_token_id=0,
+                                has_eos=True,
+                                eos_invariant_index=1,
+                                has_prompt_slot=True,
+                                prompt_outer_slot=0,
+                                verify_invariant_indices=[0, 2, 1],
+                                output_tokens_inplace=True,
+                            ),
+                        ),
+                    )
+                ],
+                output_slots=[10],
+                compile=True,
+                compile_mode=compile_mode,
+            )
+
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        h_eos = int(self._put_tensor(sid, torch.tensor([99], dtype=torch.int64)).handle)
+        h_sample = int(self._put_tensor(sid, torch.tensor(False, dtype=torch.bool)).handle)
+        h_kv = int(self._put_tensor(sid, torch.zeros((1, 4), dtype=torch.float32)).handle)
+        req = make_spec_req(max_steps=4)
+        req.session_id = sid
+        req.bound_input_handles[0] = h_eos
+        fn_handle = int(self.stub.DefineFunction(req).handle)
+
+        def _status(handle: int) -> worker_pb2.FunctionStatsInfo:
+            resp = self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid))
+            return {int(f.handle): f for f in resp.functions}[handle]
+
+        self.assertEqual(
+            _status(fn_handle).compile_status, worker_pb2.FUNCTION_COMPILE_STATUS_UNCOMPILED
+        )
+
+        h_prompt = int(self._put_tensor(sid, torch.tensor([[50, 51, 52, 53]], dtype=torch.int64)).handle)
+        h_step = int(self._put_tensor(sid, torch.tensor(1, dtype=torch.int64)).handle)
+        h_tok = int(self._put_tensor(sid, torch.tensor([10], dtype=torch.int64)).handle)
+        h_out = int(self._put_tensor(sid, torch.zeros((1, 4), dtype=torch.int64)).handle)
+        h_done = int(self._put_tensor(sid, torch.tensor([False], dtype=torch.bool)).handle)
+        resp = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(
+                session_id=sid,
+                handle=fn_handle,
+                input_handles=[h_prompt, h_step, h_tok, h_out, h_done, h_sample, h_kv],
+            )
+        )
+        self.assertEqual(resp.speculation.verify_step_count, 0)
+        self.assertGreater(resp.speculation.base_step_count, 0)
+        st = _status(fn_handle)
+        self.assertEqual(st.compile_status, worker_pb2.FUNCTION_COMPILE_STATUS_COMPILED)
+        self.assertEqual(st.compile_backend, "inductor")
+
+        # Under reduce-overhead, Call 1 taking 100% verify steps (0 base steps) must still
+        # commit wl.body._prev_cudagraph_inputs so Call 2 with depth=0 compiles body immediately.
+        req_cg = make_spec_req(max_steps=4, compile_mode="reduce-overhead")
+        with mock.patch.object(worker_server, "_uses_inductor_cudagraphs", return_value=True):
+            fn_cg = worker_server.compile_function(req_cg, torch.device("cpu"))
+            wl = fn_cg.ops[0].while_loop
+            assert wl is not None and wl.speculation is not None
+            verify_fn = wl.speculation.verify_body
+            assert isinstance(verify_fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+            do_sample_rt = worker_memory.ResidentTensor(
+                tensor=torch.tensor(False, dtype=torch.bool), read_only=False
+            )
+            kv_rt = worker_memory.ResidentTensor(
+                tensor=torch.zeros((1, 4), dtype=torch.float32), read_only=False
+            )
+            eos_rt = worker_memory.ResidentTensor(
+                tensor=torch.tensor([99], dtype=torch.int64), read_only=True
+            )
+            with mock.patch("torch.compiler.cudagraph_mark_step_begin"):
+                inputs_c1 = [
+                    worker_memory.ResidentTensor(
+                        tensor=torch.tensor([[1, 2, 3, 4]], dtype=torch.int64), read_only=False
+                    ),
+                    worker_memory.ResidentTensor(
+                        tensor=torch.tensor(1, dtype=torch.int64), read_only=False
+                    ),
+                    worker_memory.ResidentTensor(
+                        tensor=torch.tensor([1], dtype=torch.int64), read_only=False
+                    ),
+                    worker_memory.ResidentTensor(
+                        tensor=torch.zeros((1, 4), dtype=torch.int64), read_only=False
+                    ),
+                    worker_memory.ResidentTensor(
+                        tensor=torch.tensor([False], dtype=torch.bool), read_only=False
+                    ),
+                    do_sample_rt,
+                    kv_rt,
+                    eos_rt,
+                ]
+                stats_c1: list[worker_pb2.SpeculationRunStats] = []
+                fn_cg.execute_with_compile_info(
+                    inputs_c1, speculation_depth=2, speculation_stats=stats_c1
+                )
+                self.assertEqual(stats_c1[0].base_step_count, 0)
+                self.assertGreater(stats_c1[0].verify_step_count, 0)
+                self.assertIsNotNone(wl.body._prev_cudagraph_inputs)  # pyright: ignore[reportPrivateUsage]
+                self.assertIsNotNone(verify_fn._prev_cudagraph_inputs)  # pyright: ignore[reportPrivateUsage]
+
+                inputs_c2 = [
+                    worker_memory.ResidentTensor(
+                        tensor=torch.tensor([[50, 51, 52, 53]], dtype=torch.int64), read_only=False
+                    ),
+                    worker_memory.ResidentTensor(
+                        tensor=torch.tensor(1, dtype=torch.int64), read_only=False
+                    ),
+                    worker_memory.ResidentTensor(
+                        tensor=torch.tensor([10], dtype=torch.int64), read_only=False
+                    ),
+                    worker_memory.ResidentTensor(
+                        tensor=torch.zeros((1, 4), dtype=torch.int64), read_only=False
+                    ),
+                    worker_memory.ResidentTensor(
+                        tensor=torch.tensor([False], dtype=torch.bool), read_only=False
+                    ),
+                    do_sample_rt,
+                    kv_rt,
+                    eos_rt,
+                ]
+                _, cold_c2 = fn_cg.execute_with_compile_info(inputs_c2, speculation_depth=0)
+                self.assertTrue(cold_c2)
+                self.assertEqual(
+                    wl.body.compile_outcome.status, worker_stats.CompileStatus.COMPILED
+                )
+                self.assertEqual(fn_cg.compile_outcome.status, worker_stats.CompileStatus.COMPILED)
+
 
 @unittest.skipUnless(_has_torch, "requires torch")
 class TestWorkerServicerXLA(unittest.TestCase):
@@ -12845,6 +13032,152 @@ if _has_torch:
                 torch.testing.assert_close(
                     self._get_tensor(stub, sid, h_kv), kv_ref, atol=1e-4, rtol=1e-4
                 )
+                self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+            finally:
+                torch.compiler.reset()
+                inductor_utils.clear_caches()
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
+        def test_define_function_speculative_while_loop_reduce_overhead_cudagraph_cuda(
+            self,
+        ) -> None:
+            from torch._dynamo.utils import counters
+            import torch._inductor.utils as inductor_utils
+
+            server, servicer = worker_server.create_server(
+                max_workers=2, device="cuda", keep_alive_s=0
+            )
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            try:
+                torch.compiler.reset()
+                inductor_utils.clear_caches()
+                counters.clear()
+
+                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                sid = stub.CreateSession(
+                    worker_pb2.CreateSessionRequest(device="cuda")
+                ).session_id
+                h_eos = int(self._put_tensor(stub, sid, torch.tensor([99], dtype=torch.int64)))
+                h_sample = int(self._put_tensor(stub, sid, torch.tensor(False, dtype=torch.bool)))
+                h_kv = int(self._put_tensor(stub, sid, torch.zeros((1, 8), dtype=torch.float32)))
+                arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
+                cond = worker_pb2.FunctionSubgraph(
+                    num_inputs=7,
+                    ops=[op(op="aten.lt.Scalar", args=[arg(value_slot=0), arg(int_val=8)])],
+                    output_slots=[7],
+                )
+                body = worker_pb2.FunctionSubgraph(
+                    num_inputs=7,
+                    ops=[
+                        op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+                        op(op="aten.add.Scalar", args=[arg(value_slot=1), arg(int_val=1)]),
+                        op(op="aten.unsqueeze.default", args=[arg(value_slot=0), arg(int_val=0)]),
+                        op(op="aten.unsqueeze.default", args=[arg(value_slot=8), arg(int_val=1)]),
+                        op(
+                            op="aten.index_copy_.default",
+                            args=[
+                                arg(value_slot=2),
+                                arg(int_val=1),
+                                arg(value_slot=9),
+                                arg(value_slot=10),
+                            ],
+                        ),
+                        op(op="aten.add_.Scalar", args=[arg(value_slot=6), arg(float_val=1.0)]),
+                    ],
+                    output_slots=[7, 8, 11, 3],
+                )
+                verify = worker_pb2.FunctionSubgraph(
+                    num_inputs=4,
+                    ops=[
+                        op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+                        op(op="aten.add_.Scalar", args=[arg(value_slot=2), arg(float_val=1.0)]),
+                    ],
+                    output_slots=[4],
+                )
+                fn_handle = int(
+                    stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=sid,
+                            name="spec_while_cg_cuda",
+                            num_inputs=7,
+                            bound_input_handles=[h_eos],
+                            ops=[
+                                op(
+                                    unpack_outputs=4,
+                                    while_loop=worker_pb2.WhileLoopOp(
+                                        cond=cond,
+                                        body=body,
+                                        carried_slots=[1, 2, 3, 4],
+                                        invariant_slots=[5, 7, 6],
+                                        speculation=worker_pb2.WhileLoopSpeculationPlan(
+                                            verify_body=verify,
+                                            max_draft_depth=2,
+                                            initial_draft_depth=2,
+                                            max_ngram_order=3,
+                                            step_carried_index=0,
+                                            token_carried_index=1,
+                                            output_tokens_carried_index=2,
+                                            has_done_carried=True,
+                                            done_carried_index=3,
+                                            position_offset=0,
+                                            max_steps=8,
+                                            max_cache_len=32,
+                                            pad_token_id=0,
+                                            has_eos=True,
+                                            eos_invariant_index=1,
+                                            has_prompt_slot=True,
+                                            prompt_outer_slot=0,
+                                            verify_invariant_indices=[2, 1],
+                                            output_tokens_inplace=True,
+                                        ),
+                                    ),
+                                )
+                            ],
+                            output_slots=[10],
+                            compile=True,
+                            compile_mode="reduce-overhead",
+                        )
+                    ).handle
+                )
+
+                for prompt_vals, tok0 in (
+                    ([[50, 51, 52, 53]], 10),
+                    ([[50, 51, 52, 53]], 10),
+                    ([[10, 11, 12, 13]], 10),
+                ):
+                    h_p = int(
+                        self._put_tensor(stub, sid, torch.tensor(prompt_vals, dtype=torch.int64))
+                    )
+                    h_s = int(self._put_tensor(stub, sid, torch.tensor(1, dtype=torch.int64)))
+                    h_t = int(self._put_tensor(stub, sid, torch.tensor([tok0], dtype=torch.int64)))
+                    h_o = int(self._put_tensor(stub, sid, torch.zeros((1, 8), dtype=torch.int64)))
+                    h_d = int(
+                        self._put_tensor(stub, sid, torch.tensor([False], dtype=torch.bool))
+                    )
+                    resp = stub.CallFunction(
+                        worker_pb2.CallFunctionRequest(
+                            session_id=sid,
+                            handle=fn_handle,
+                            input_handles=[h_p, h_s, h_t, h_o, h_d, h_sample, h_kv],
+                            free_handles=[h_p, h_s, h_t, h_o, h_d],
+                        )
+                    )
+                    got = self._get_tensor(stub, sid, int(resp.outputs[0].handle))
+                    self.assertTrue(
+                        torch.equal(
+                            got,
+                            torch.tensor([[0, 11, 12, 13, 14, 15, 16, 17]], dtype=torch.int64),
+                        )
+                    )
+                stats_resp = stub.GetSessionStats(
+                    worker_pb2.GetSessionStatsRequest(session_id=sid)
+                )
+                fn_st = {int(f.handle): f for f in stats_resp.functions}[fn_handle]
+                self.assertEqual(fn_st.compile_status, worker_pb2.FUNCTION_COMPILE_STATUS_COMPILED)
                 self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
             finally:
                 torch.compiler.reset()

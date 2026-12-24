@@ -585,6 +585,88 @@ enum WhileLoopLowering {
   WHILE_LOOP_LOWERING_NATIVE = 3;
 }
 
+// WhileLoopSpeculationPlan carries a planner-verified multi-token verification
+// subgraph and slot bindings so TensorWorker can accelerate a single-token
+// autoregressive WhileLoopOp with lossless n-gram speculative decoding. The Go
+// router verifies all structural soundness checks and selects draft depths; the
+// worker executes this plan verbatim when the active draft depth is positive
+// and falls back to the original WhileLoopOp body otherwise.
+message WhileLoopSpeculationPlan {
+  // VerifyBody is the planner-synthesized multi-token target verification
+  // subgraph. Slot 0 holds verify_tokens with shape [batch_size, verify_width],
+  // slot 1 holds verify_positions with shape [verify_width], the next
+  // len(verify_carried_indices) slots hold carried tensors referenced by the
+  // target forward pass (such as functional KV caches), and the remaining slots
+  // hold invariant tensors matching WhileLoopOp.invariant_slots at
+  // VerifyInvariantIndices. Output 0 returns target_tokens with shape
+  // [batch_size, verify_width], and remaining outputs return updated carried
+  // tensors matching VerifyCarriedIndices.
+  FunctionSubgraph verify_body = 1;
+  // MaxDraftDepth is the maximum draft depth K supported by VerifyBody.
+  // VerifyBody operates on verify_width = MaxDraftDepth + 1 tokens.
+  uint32 max_draft_depth = 2;
+  // InitialDraftDepth is the initial Go-selected draft depth in
+  // [0, MaxDraftDepth] used when CallFunction or StreamCallFunction does not
+  // supply an explicit speculation_depth override.
+  uint32 initial_draft_depth = 3;
+  // MaxNgramOrder is the maximum suffix length checked by the zero-weight
+  // prompt and output history n-gram drafter.
+  uint32 max_ngram_order = 4;
+  // StepCarriedIndex identifies the WhileLoopOp.carried_slots entry holding the
+  // 0-D integer step counter incremented by 1 per decoded token.
+  uint32 step_carried_index = 5;
+  // TokenCarriedIndex identifies the WhileLoopOp.carried_slots entry holding
+  // the [batch_size] integer current token tensor fed to each decode step.
+  uint32 token_carried_index = 6;
+  // OutputTokensCarriedIndex identifies the WhileLoopOp.carried_slots entry
+  // holding the [batch_size, max_new_tokens] output token buffer updated along
+  // dimension 1 at step.
+  uint32 output_tokens_carried_index = 7;
+  // HasDoneCarried reports whether DoneCarriedIndex identifies a carried
+  // [batch_size] boolean termination mask.
+  bool has_done_carried = 8;
+  // DoneCarriedIndex identifies the WhileLoopOp.carried_slots entry holding the
+  // [batch_size] boolean termination mask when HasDoneCarried is true.
+  uint32 done_carried_index = 9;
+  // PositionOffset is the constant integer offset added to step to produce the
+  // cache position, such as prompt_len - 1.
+  int64 position_offset = 10;
+  // MaxSteps is the exclusive upper bound on step extracted from Cond.
+  int64 max_steps = 11;
+  // MaxCacheLen is the static KV cache sequence capacity inferred from the
+  // target forward pass so VerifyBody never writes past the end of the cache.
+  int64 max_cache_len = 12;
+  // PadTokenId is the fill token written for rows already marked done when
+  // HasEos is true.
+  int64 pad_token_id = 13;
+  // HasEos reports whether EOS early stopping uses EosInvariantIndex.
+  bool has_eos = 14;
+  // EosInvariantIndex identifies the WhileLoopOp.invariant_slots entry holding
+  // the 1-D integer EOS token ID tensor when HasEos is true.
+  uint32 eos_invariant_index = 15;
+  // HasPromptSlot reports whether PromptOuterSlot identifies the enclosing
+  // graph's [batch_size, prompt_len] integer prompt token tensor used to seed
+  // the n-gram history drafter.
+  bool has_prompt_slot = 16;
+  // PromptOuterSlot identifies the enclosing DefineFunction value slot holding
+  // prompt_ids when HasPromptSlot is true.
+  uint32 prompt_outer_slot = 17;
+  // SampleGuard is an optional pure subgraph over WhileLoopOp.invariant_slots
+  // that returns a 0-D boolean tensor indicating whether stochastic sampling is
+  // active at runtime. When SampleGuard evaluates to true, the worker fails
+  // closed and runs the original un-speculated loop.
+  FunctionSubgraph sample_guard = 18;
+  // VerifyCarriedIndices lists the WhileLoopOp.carried_slots indices passed to
+  // and returned by VerifyBody, such as functional KV cache tensors.
+  repeated uint32 verify_carried_indices = 19;
+  // VerifyInvariantIndices lists the WhileLoopOp.invariant_slots indices passed
+  // to VerifyBody after VerifyCarriedIndices.
+  repeated uint32 verify_invariant_indices = 20;
+  // OutputTokensInplace reports whether the original loop body updates the
+  // output token buffer in place rather than functionally.
+  bool output_tokens_inplace = 21;
+}
+
 // WhileLoopOp describes a structured while loop inside a DefineFunction op
 // graph. Before each iteration, the worker evaluates Cond over the current
 // carried state tensors followed by the invariant input tensors. While Cond
@@ -624,6 +706,10 @@ message WhileLoopOp {
   // Lowering instructs the worker how to compile this WhileLoopOp. When
   // WHILE_LOOP_LOWERING_UNSPECIFIED, the worker uses the backend default.
   WhileLoopLowering lowering = 7;
+  // Speculation carries an optional planner-verified speculative decoding plan
+  // for autoregressive decode loops. When unset, the worker executes Cond and
+  // Body directly.
+  WhileLoopSpeculationPlan speculation = 8;
 }
 
 // FunctionOp describes one operator invocation or structured control-flow op
@@ -732,6 +818,38 @@ message DefineFunctionResponse {
   uint32 num_outputs = 4;
 }
 
+// SpeculationRunStats reports raw per-position speculative decoding counts and
+// step timings observed by TensorWorker during DefineFunction WhileLoopOp
+// execution. The worker reports only raw facts; Go derives acceptance metrics
+// and chooses draft depths with kernelplan.ChooseSpeculationDepth.
+message SpeculationRunStats {
+  // DecodeSteps is the total number of target forward steps executed across
+  // both multi-token verify steps and single-token fallback steps.
+  int64 decode_steps = 1;
+  // DraftedByPosition counts how many times the drafter proposed a token at
+  // each zero-based draft position.
+  repeated int64 drafted_by_position = 2;
+  // AcceptedByPosition counts how many times the target verifier accepted the
+  // draft token at each zero-based draft position.
+  repeated int64 accepted_by_position = 3;
+  // BaseStepCount is the number of single-token fallback steps timed.
+  int64 base_step_count = 4;
+  // BaseStepTotalMs is the cumulative wall time in milliseconds spent in
+  // single-token fallback steps.
+  double base_step_total_ms = 5;
+  // VerifyStepCount is the number of multi-token verify steps timed.
+  int64 verify_step_count = 6;
+  // VerifyStepTotalMs is the cumulative wall time in milliseconds spent in
+  // multi-token verify steps.
+  double verify_step_total_ms = 7;
+  // DraftStepTotalMs is the cumulative wall time in milliseconds spent
+  // proposing n-gram draft tokens.
+  double draft_step_total_ms = 8;
+  // ActiveDepth is the draft depth K executed for this call, or zero when
+  // speculation was disabled or fell back to the un-speculated loop.
+  uint32 active_depth = 9;
+}
+
 // CallFunctionRequest invokes a defined or compiled function on session tensor
 // handles.
 message CallFunctionRequest {
@@ -754,6 +872,11 @@ message CallFunctionRequest {
   // ops remain committed in the session if function validation or invocation
   // fails.
   repeated BatchOp prefix_ops = 5;
+  // SpeculationDepth optionally overrides the active draft depth K for any
+  // speculative WhileLoopOp in this call. Zero disables speculation and runs
+  // the original un-speculated loop; when unset, the worker uses the plan's
+  // initial_draft_depth.
+  optional uint32 speculation_depth = 6;
 }
 
 // CallFunctionResponse returns metadata for each output tensor produced by the call.
@@ -761,6 +884,9 @@ message CallFunctionResponse {
   // Outputs describes the output tensors stored in the session, in the
   // function's declared output order.
   repeated TensorMeta outputs = 1;
+  // Speculation reports raw speculative decoding counts and step timings for
+  // this call when the function contains a speculative WhileLoopOp.
+  SpeculationRunStats speculation = 2;
 }
 
 // LoadCompiledFunctionRequest loads a compiled AOTInductor .pt2 graph package
@@ -952,6 +1078,10 @@ message FunctionStatsInfo {
   // CompileError holds a concise truncated error message when compilation or
   // compiled execution fell back to eager execution, or is empty otherwise.
   string compile_error = 14;
+  // Speculation holds cumulative raw speculative decoding counts and timings
+  // recorded across invocations of this function when it executes a
+  // speculative WhileLoopOp.
+  SpeculationRunStats speculation = 15;
 }
 
 // TierOccupancyInfo reports live tensor handle count and byte occupancy for one
@@ -1282,6 +1412,11 @@ message StreamCallFunction {
   // FreeHandles lists session tensor handles to drop after the function call
   // succeeds.
   repeated uint64 free_handles = 4;
+  // SpeculationDepth optionally overrides the active draft depth K for any
+  // speculative WhileLoopOp in this call. Zero disables speculation and runs
+  // the original un-speculated loop; when unset, the worker uses the plan's
+  // initial_draft_depth.
+  optional uint32 speculation_depth = 5;
 }
 
 // StreamGetTensor is an ordered synchronization point that flushes all prior
@@ -1342,6 +1477,15 @@ message StreamOpened {
   string device = 2;
 }
 
+// FunctionSpeculationUpdate pairs a defined function handle with the raw
+// speculative decoding stats produced by one StreamCallFunction invocation.
+message FunctionSpeculationUpdate {
+  // FunctionHandle identifies the invoked DefineFunction handle.
+  uint64 function_handle = 1;
+  // Stats holds the raw speculative decoding counts and step timings.
+  SpeculationRunStats stats = 2;
+}
+
 // StreamGetTensorReply returns the metadata and contiguous raw bytes for a
 // StreamGetTensor synchronization point.
 message StreamGetTensorReply {
@@ -1352,6 +1496,9 @@ message StreamGetTensorReply {
   TensorMeta tensor = 2;
   // Data holds the contiguous little-endian raw bytes of the tensor.
   bytes data = 3;
+  // SpeculationUpdates carries any raw speculative decoding stats recorded by
+  // StreamCallFunction frames flushed before this reply.
+  repeated FunctionSpeculationUpdate speculation_updates = 4;
 }
 
 // StreamSyncReply confirms that a StreamSync barrier completed after all prior
@@ -1359,6 +1506,9 @@ message StreamGetTensorReply {
 message StreamSyncReply {
   // RequestId echoes StreamSync.request_id.
   uint64 request_id = 1;
+  // SpeculationUpdates carries any raw speculative decoding stats recorded by
+  // StreamCallFunction frames flushed before this reply.
+  repeated FunctionSpeculationUpdate speculation_updates = 2;
 }
 
 // StreamErrorReply reports a structured failure for the first failing frame on

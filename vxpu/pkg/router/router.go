@@ -187,6 +187,8 @@ type Server struct {
 	workerSessionLoop reconcileLoop
 	// functionTracer captures opt-in DefineFunction opstreams and session stats when non-nil.
 	functionTracer atomic.Pointer[functionTraceCapture]
+	// speculativeLoops tracks live acceptance counts and chooses draft depths in Go for speculative WhileLoopOp functions.
+	speculativeLoops speculativeLoopController
 	// pricingOptions holds the default owned-hardware pricing assumptions used in hardware estimates.
 	pricingOptions machines.PricingOptions
 	// pkgBuildDedup deduplicates concurrent local-agent package compilations.
@@ -1631,12 +1633,8 @@ func (s *Server) recordInstanceSession(key, backendSessionID string) {
 	m.recentSessionIDs = next
 	s.instanceMetrics[key] = m
 	s.mu.Unlock()
-	if len(evicted) > 0 {
-		if tracer := s.functionTracer.Load(); tracer != nil {
-			for _, sid := range evicted {
-				tracer.releaseSession(key + ":" + sid)
-			}
-		}
+	for _, sid := range evicted {
+		s.releaseSessionState(key + ":" + sid)
 	}
 }
 
@@ -1665,9 +1663,7 @@ func (s *Server) removeInstanceSession(key, backendSessionID string) {
 		}
 	}
 	s.mu.Unlock()
-	if tracer := s.functionTracer.Load(); tracer != nil {
-		tracer.releaseSession(key + ":" + backendSessionID)
-	}
+	s.releaseSessionState(key + ":" + backendSessionID)
 }
 
 func (s *Server) instanceSessionIDs(key string) []string {
@@ -1776,9 +1772,7 @@ func (s *Server) resetInstanceLatencyMetrics(key string) {
 		s.instanceMetrics[key] = m
 	}
 	s.mu.Unlock()
-	if tracer := s.functionTracer.Load(); tracer != nil {
-		tracer.releaseSessionPrefix(key + ":")
-	}
+	s.releaseSessionStatePrefix(key + ":")
 }
 
 func (s *Server) resetInstanceMetrics(key string) {
@@ -1788,9 +1782,7 @@ func (s *Server) resetInstanceMetrics(key string) {
 	s.mu.Lock()
 	delete(s.instanceMetrics, key)
 	s.mu.Unlock()
-	if tracer := s.functionTracer.Load(); tracer != nil {
-		tracer.releaseSessionPrefix(key + ":")
-	}
+	s.releaseSessionStatePrefix(key + ":")
 }
 
 // PeerMappingMethods helper for tests to directly query and inject mapping

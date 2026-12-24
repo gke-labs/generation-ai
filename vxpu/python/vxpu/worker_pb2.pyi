@@ -384,8 +384,54 @@ class FunctionSubgraph(_message.Message):
     slot_meta: _containers.RepeatedCompositeFieldContainer[SlotMeta]
     def __init__(self, num_inputs: _Optional[int] = ..., ops: _Optional[_Iterable[_Union[FunctionOp, _Mapping[_Any, _Any]]]] = ..., output_slots: _Optional[_Iterable[int]] = ..., slot_meta: _Optional[_Iterable[_Union[SlotMeta, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
+class WhileLoopSpeculationPlan(_message.Message):
+    __slots__ = ("verify_body", "max_draft_depth", "initial_draft_depth", "max_ngram_order", "step_carried_index", "token_carried_index", "output_tokens_carried_index", "has_done_carried", "done_carried_index", "position_offset", "max_steps", "max_cache_len", "pad_token_id", "has_eos", "eos_invariant_index", "has_prompt_slot", "prompt_outer_slot", "sample_guard", "verify_carried_indices", "verify_invariant_indices", "output_tokens_inplace")
+    VERIFY_BODY_FIELD_NUMBER: _ClassVar[int]
+    MAX_DRAFT_DEPTH_FIELD_NUMBER: _ClassVar[int]
+    INITIAL_DRAFT_DEPTH_FIELD_NUMBER: _ClassVar[int]
+    MAX_NGRAM_ORDER_FIELD_NUMBER: _ClassVar[int]
+    STEP_CARRIED_INDEX_FIELD_NUMBER: _ClassVar[int]
+    TOKEN_CARRIED_INDEX_FIELD_NUMBER: _ClassVar[int]
+    OUTPUT_TOKENS_CARRIED_INDEX_FIELD_NUMBER: _ClassVar[int]
+    HAS_DONE_CARRIED_FIELD_NUMBER: _ClassVar[int]
+    DONE_CARRIED_INDEX_FIELD_NUMBER: _ClassVar[int]
+    POSITION_OFFSET_FIELD_NUMBER: _ClassVar[int]
+    MAX_STEPS_FIELD_NUMBER: _ClassVar[int]
+    MAX_CACHE_LEN_FIELD_NUMBER: _ClassVar[int]
+    PAD_TOKEN_ID_FIELD_NUMBER: _ClassVar[int]
+    HAS_EOS_FIELD_NUMBER: _ClassVar[int]
+    EOS_INVARIANT_INDEX_FIELD_NUMBER: _ClassVar[int]
+    HAS_PROMPT_SLOT_FIELD_NUMBER: _ClassVar[int]
+    PROMPT_OUTER_SLOT_FIELD_NUMBER: _ClassVar[int]
+    SAMPLE_GUARD_FIELD_NUMBER: _ClassVar[int]
+    VERIFY_CARRIED_INDICES_FIELD_NUMBER: _ClassVar[int]
+    VERIFY_INVARIANT_INDICES_FIELD_NUMBER: _ClassVar[int]
+    OUTPUT_TOKENS_INPLACE_FIELD_NUMBER: _ClassVar[int]
+    verify_body: FunctionSubgraph
+    max_draft_depth: int
+    initial_draft_depth: int
+    max_ngram_order: int
+    step_carried_index: int
+    token_carried_index: int
+    output_tokens_carried_index: int
+    has_done_carried: bool
+    done_carried_index: int
+    position_offset: int
+    max_steps: int
+    max_cache_len: int
+    pad_token_id: int
+    has_eos: bool
+    eos_invariant_index: int
+    has_prompt_slot: bool
+    prompt_outer_slot: int
+    sample_guard: FunctionSubgraph
+    verify_carried_indices: _containers.RepeatedScalarFieldContainer[int]
+    verify_invariant_indices: _containers.RepeatedScalarFieldContainer[int]
+    output_tokens_inplace: bool
+    def __init__(self, verify_body: _Optional[_Union[FunctionSubgraph, _Mapping[_Any, _Any]]] = ..., max_draft_depth: _Optional[int] = ..., initial_draft_depth: _Optional[int] = ..., max_ngram_order: _Optional[int] = ..., step_carried_index: _Optional[int] = ..., token_carried_index: _Optional[int] = ..., output_tokens_carried_index: _Optional[int] = ..., has_done_carried: _Optional[bool] = ..., done_carried_index: _Optional[int] = ..., position_offset: _Optional[int] = ..., max_steps: _Optional[int] = ..., max_cache_len: _Optional[int] = ..., pad_token_id: _Optional[int] = ..., has_eos: _Optional[bool] = ..., eos_invariant_index: _Optional[int] = ..., has_prompt_slot: _Optional[bool] = ..., prompt_outer_slot: _Optional[int] = ..., sample_guard: _Optional[_Union[FunctionSubgraph, _Mapping[_Any, _Any]]] = ..., verify_carried_indices: _Optional[_Iterable[int]] = ..., verify_invariant_indices: _Optional[_Iterable[int]] = ..., output_tokens_inplace: _Optional[bool] = ...) -> None: ...
+
 class WhileLoopOp(_message.Message):
-    __slots__ = ("cond", "body", "carried_slots", "invariant_slots", "max_iterations", "fixed_iterations", "lowering")
+    __slots__ = ("cond", "body", "carried_slots", "invariant_slots", "max_iterations", "fixed_iterations", "lowering", "speculation")
     COND_FIELD_NUMBER: _ClassVar[int]
     BODY_FIELD_NUMBER: _ClassVar[int]
     CARRIED_SLOTS_FIELD_NUMBER: _ClassVar[int]
@@ -393,6 +439,7 @@ class WhileLoopOp(_message.Message):
     MAX_ITERATIONS_FIELD_NUMBER: _ClassVar[int]
     FIXED_ITERATIONS_FIELD_NUMBER: _ClassVar[int]
     LOWERING_FIELD_NUMBER: _ClassVar[int]
+    SPECULATION_FIELD_NUMBER: _ClassVar[int]
     cond: FunctionSubgraph
     body: FunctionSubgraph
     carried_slots: _containers.RepeatedScalarFieldContainer[int]
@@ -400,7 +447,8 @@ class WhileLoopOp(_message.Message):
     max_iterations: int
     fixed_iterations: int
     lowering: WhileLoopLowering
-    def __init__(self, cond: _Optional[_Union[FunctionSubgraph, _Mapping[_Any, _Any]]] = ..., body: _Optional[_Union[FunctionSubgraph, _Mapping[_Any, _Any]]] = ..., carried_slots: _Optional[_Iterable[int]] = ..., invariant_slots: _Optional[_Iterable[int]] = ..., max_iterations: _Optional[int] = ..., fixed_iterations: _Optional[int] = ..., lowering: _Optional[_Union[WhileLoopLowering, str]] = ...) -> None: ...
+    speculation: WhileLoopSpeculationPlan
+    def __init__(self, cond: _Optional[_Union[FunctionSubgraph, _Mapping[_Any, _Any]]] = ..., body: _Optional[_Union[FunctionSubgraph, _Mapping[_Any, _Any]]] = ..., carried_slots: _Optional[_Iterable[int]] = ..., invariant_slots: _Optional[_Iterable[int]] = ..., max_iterations: _Optional[int] = ..., fixed_iterations: _Optional[int] = ..., lowering: _Optional[_Union[WhileLoopLowering, str]] = ..., speculation: _Optional[_Union[WhileLoopSpeculationPlan, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class FunctionOp(_message.Message):
     __slots__ = ("op", "args", "kwargs", "unpack_outputs", "provenance_id", "while_loop")
@@ -454,25 +502,51 @@ class DefineFunctionResponse(_message.Message):
     num_outputs: int
     def __init__(self, handle: _Optional[int] = ..., name: _Optional[str] = ..., num_inputs: _Optional[int] = ..., num_outputs: _Optional[int] = ...) -> None: ...
 
+class SpeculationRunStats(_message.Message):
+    __slots__ = ("decode_steps", "drafted_by_position", "accepted_by_position", "base_step_count", "base_step_total_ms", "verify_step_count", "verify_step_total_ms", "draft_step_total_ms", "active_depth")
+    DECODE_STEPS_FIELD_NUMBER: _ClassVar[int]
+    DRAFTED_BY_POSITION_FIELD_NUMBER: _ClassVar[int]
+    ACCEPTED_BY_POSITION_FIELD_NUMBER: _ClassVar[int]
+    BASE_STEP_COUNT_FIELD_NUMBER: _ClassVar[int]
+    BASE_STEP_TOTAL_MS_FIELD_NUMBER: _ClassVar[int]
+    VERIFY_STEP_COUNT_FIELD_NUMBER: _ClassVar[int]
+    VERIFY_STEP_TOTAL_MS_FIELD_NUMBER: _ClassVar[int]
+    DRAFT_STEP_TOTAL_MS_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_DEPTH_FIELD_NUMBER: _ClassVar[int]
+    decode_steps: int
+    drafted_by_position: _containers.RepeatedScalarFieldContainer[int]
+    accepted_by_position: _containers.RepeatedScalarFieldContainer[int]
+    base_step_count: int
+    base_step_total_ms: float
+    verify_step_count: int
+    verify_step_total_ms: float
+    draft_step_total_ms: float
+    active_depth: int
+    def __init__(self, decode_steps: _Optional[int] = ..., drafted_by_position: _Optional[_Iterable[int]] = ..., accepted_by_position: _Optional[_Iterable[int]] = ..., base_step_count: _Optional[int] = ..., base_step_total_ms: _Optional[float] = ..., verify_step_count: _Optional[int] = ..., verify_step_total_ms: _Optional[float] = ..., draft_step_total_ms: _Optional[float] = ..., active_depth: _Optional[int] = ...) -> None: ...
+
 class CallFunctionRequest(_message.Message):
-    __slots__ = ("session_id", "handle", "input_handles", "free_handles", "prefix_ops")
+    __slots__ = ("session_id", "handle", "input_handles", "free_handles", "prefix_ops", "speculation_depth")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     HANDLE_FIELD_NUMBER: _ClassVar[int]
     INPUT_HANDLES_FIELD_NUMBER: _ClassVar[int]
     FREE_HANDLES_FIELD_NUMBER: _ClassVar[int]
     PREFIX_OPS_FIELD_NUMBER: _ClassVar[int]
+    SPECULATION_DEPTH_FIELD_NUMBER: _ClassVar[int]
     session_id: str
     handle: int
     input_handles: _containers.RepeatedScalarFieldContainer[int]
     free_handles: _containers.RepeatedScalarFieldContainer[int]
     prefix_ops: _containers.RepeatedCompositeFieldContainer[BatchOp]
-    def __init__(self, session_id: _Optional[str] = ..., handle: _Optional[int] = ..., input_handles: _Optional[_Iterable[int]] = ..., free_handles: _Optional[_Iterable[int]] = ..., prefix_ops: _Optional[_Iterable[_Union[BatchOp, _Mapping[_Any, _Any]]]] = ...) -> None: ...
+    speculation_depth: int
+    def __init__(self, session_id: _Optional[str] = ..., handle: _Optional[int] = ..., input_handles: _Optional[_Iterable[int]] = ..., free_handles: _Optional[_Iterable[int]] = ..., prefix_ops: _Optional[_Iterable[_Union[BatchOp, _Mapping[_Any, _Any]]]] = ..., speculation_depth: _Optional[int] = ...) -> None: ...
 
 class CallFunctionResponse(_message.Message):
-    __slots__ = ("outputs",)
+    __slots__ = ("outputs", "speculation")
     OUTPUTS_FIELD_NUMBER: _ClassVar[int]
+    SPECULATION_FIELD_NUMBER: _ClassVar[int]
     outputs: _containers.RepeatedCompositeFieldContainer[TensorMeta]
-    def __init__(self, outputs: _Optional[_Iterable[_Union[TensorMeta, _Mapping[_Any, _Any]]]] = ...) -> None: ...
+    speculation: SpeculationRunStats
+    def __init__(self, outputs: _Optional[_Iterable[_Union[TensorMeta, _Mapping[_Any, _Any]]]] = ..., speculation: _Optional[_Union[SpeculationRunStats, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class LoadCompiledFunctionRequest(_message.Message):
     __slots__ = ("session_id", "name", "model", "package_key")
@@ -565,7 +639,7 @@ class GetSessionStatsRequest(_message.Message):
     def __init__(self, session_id: _Optional[str] = ...) -> None: ...
 
 class FunctionStatsInfo(_message.Message):
-    __slots__ = ("handle", "name", "call_count", "total_ms", "mean_ms", "last_ms", "freed", "compile_ms", "warm_call_count", "warm_total_ms", "warm_mean_ms", "compile_status", "compile_backend", "compile_error")
+    __slots__ = ("handle", "name", "call_count", "total_ms", "mean_ms", "last_ms", "freed", "compile_ms", "warm_call_count", "warm_total_ms", "warm_mean_ms", "compile_status", "compile_backend", "compile_error", "speculation")
     HANDLE_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     CALL_COUNT_FIELD_NUMBER: _ClassVar[int]
@@ -580,6 +654,7 @@ class FunctionStatsInfo(_message.Message):
     COMPILE_STATUS_FIELD_NUMBER: _ClassVar[int]
     COMPILE_BACKEND_FIELD_NUMBER: _ClassVar[int]
     COMPILE_ERROR_FIELD_NUMBER: _ClassVar[int]
+    SPECULATION_FIELD_NUMBER: _ClassVar[int]
     handle: int
     name: str
     call_count: int
@@ -594,7 +669,8 @@ class FunctionStatsInfo(_message.Message):
     compile_status: FunctionCompileStatus
     compile_backend: str
     compile_error: str
-    def __init__(self, handle: _Optional[int] = ..., name: _Optional[str] = ..., call_count: _Optional[int] = ..., total_ms: _Optional[float] = ..., mean_ms: _Optional[float] = ..., last_ms: _Optional[float] = ..., freed: _Optional[bool] = ..., compile_ms: _Optional[float] = ..., warm_call_count: _Optional[int] = ..., warm_total_ms: _Optional[float] = ..., warm_mean_ms: _Optional[float] = ..., compile_status: _Optional[_Union[FunctionCompileStatus, str]] = ..., compile_backend: _Optional[str] = ..., compile_error: _Optional[str] = ...) -> None: ...
+    speculation: SpeculationRunStats
+    def __init__(self, handle: _Optional[int] = ..., name: _Optional[str] = ..., call_count: _Optional[int] = ..., total_ms: _Optional[float] = ..., mean_ms: _Optional[float] = ..., last_ms: _Optional[float] = ..., freed: _Optional[bool] = ..., compile_ms: _Optional[float] = ..., warm_call_count: _Optional[int] = ..., warm_total_ms: _Optional[float] = ..., warm_mean_ms: _Optional[float] = ..., compile_status: _Optional[_Union[FunctionCompileStatus, str]] = ..., compile_backend: _Optional[str] = ..., compile_error: _Optional[str] = ..., speculation: _Optional[_Union[SpeculationRunStats, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class TierOccupancyInfo(_message.Message):
     __slots__ = ("tier", "handle_count", "bytes")
@@ -791,16 +867,18 @@ class StreamFreeHandles(_message.Message):
     def __init__(self, handles: _Optional[_Iterable[int]] = ...) -> None: ...
 
 class StreamCallFunction(_message.Message):
-    __slots__ = ("function_handle", "input_handles", "output_handles", "free_handles")
+    __slots__ = ("function_handle", "input_handles", "output_handles", "free_handles", "speculation_depth")
     FUNCTION_HANDLE_FIELD_NUMBER: _ClassVar[int]
     INPUT_HANDLES_FIELD_NUMBER: _ClassVar[int]
     OUTPUT_HANDLES_FIELD_NUMBER: _ClassVar[int]
     FREE_HANDLES_FIELD_NUMBER: _ClassVar[int]
+    SPECULATION_DEPTH_FIELD_NUMBER: _ClassVar[int]
     function_handle: int
     input_handles: _containers.RepeatedScalarFieldContainer[int]
     output_handles: _containers.RepeatedScalarFieldContainer[int]
     free_handles: _containers.RepeatedScalarFieldContainer[int]
-    def __init__(self, function_handle: _Optional[int] = ..., input_handles: _Optional[_Iterable[int]] = ..., output_handles: _Optional[_Iterable[int]] = ..., free_handles: _Optional[_Iterable[int]] = ...) -> None: ...
+    speculation_depth: int
+    def __init__(self, function_handle: _Optional[int] = ..., input_handles: _Optional[_Iterable[int]] = ..., output_handles: _Optional[_Iterable[int]] = ..., free_handles: _Optional[_Iterable[int]] = ..., speculation_depth: _Optional[int] = ...) -> None: ...
 
 class StreamGetTensor(_message.Message):
     __slots__ = ("request_id", "handle")
@@ -848,21 +926,33 @@ class StreamOpened(_message.Message):
     device: str
     def __init__(self, session_id: _Optional[str] = ..., device: _Optional[str] = ...) -> None: ...
 
+class FunctionSpeculationUpdate(_message.Message):
+    __slots__ = ("function_handle", "stats")
+    FUNCTION_HANDLE_FIELD_NUMBER: _ClassVar[int]
+    STATS_FIELD_NUMBER: _ClassVar[int]
+    function_handle: int
+    stats: SpeculationRunStats
+    def __init__(self, function_handle: _Optional[int] = ..., stats: _Optional[_Union[SpeculationRunStats, _Mapping[_Any, _Any]]] = ...) -> None: ...
+
 class StreamGetTensorReply(_message.Message):
-    __slots__ = ("request_id", "tensor", "data")
+    __slots__ = ("request_id", "tensor", "data", "speculation_updates")
     REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
     TENSOR_FIELD_NUMBER: _ClassVar[int]
     DATA_FIELD_NUMBER: _ClassVar[int]
+    SPECULATION_UPDATES_FIELD_NUMBER: _ClassVar[int]
     request_id: int
     tensor: TensorMeta
     data: bytes
-    def __init__(self, request_id: _Optional[int] = ..., tensor: _Optional[_Union[TensorMeta, _Mapping[_Any, _Any]]] = ..., data: _Optional[bytes] = ...) -> None: ...
+    speculation_updates: _containers.RepeatedCompositeFieldContainer[FunctionSpeculationUpdate]
+    def __init__(self, request_id: _Optional[int] = ..., tensor: _Optional[_Union[TensorMeta, _Mapping[_Any, _Any]]] = ..., data: _Optional[bytes] = ..., speculation_updates: _Optional[_Iterable[_Union[FunctionSpeculationUpdate, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class StreamSyncReply(_message.Message):
-    __slots__ = ("request_id",)
+    __slots__ = ("request_id", "speculation_updates")
     REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    SPECULATION_UPDATES_FIELD_NUMBER: _ClassVar[int]
     request_id: int
-    def __init__(self, request_id: _Optional[int] = ...) -> None: ...
+    speculation_updates: _containers.RepeatedCompositeFieldContainer[FunctionSpeculationUpdate]
+    def __init__(self, request_id: _Optional[int] = ..., speculation_updates: _Optional[_Iterable[_Union[FunctionSpeculationUpdate, _Mapping[_Any, _Any]]]] = ...) -> None: ...
 
 class StreamErrorReply(_message.Message):
     __slots__ = ("request_id", "frame_index", "code", "message")

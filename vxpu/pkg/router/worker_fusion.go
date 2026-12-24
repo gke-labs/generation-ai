@@ -214,6 +214,15 @@ func rewriteDefineFunctionForDeviceWithRules(req *pb.DefineFunctionRequest, devi
 			summary = append(summary, lowerSummary...)
 		}
 	}
+	if hasWhileLoop(cur.GetOps()) {
+		if spec, count := attachSpeculativeWhileLoops(cur, device); count > 0 {
+			cur = spec
+			summary = append(summary, &pb.FunctionRewriteRuleInfo{
+				Rule:         whileLoopSpeculationRuleName,
+				AppliedCount: uint32(count),
+			})
+		}
+	}
 	return cur, summary
 }
 
