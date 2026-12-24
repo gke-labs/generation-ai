@@ -165,10 +165,18 @@ func TestWhileLoopBufferDonation_KVAndOutputTokensOnCUDA(t *testing.T) {
 
 func TestWhileLoopBufferDonation_NoOpOnNonCUDA(t *testing.T) {
 	req := kvDecodeWhileLoopReq()
-	for _, device := range []string{"cpu", "", "tpu", "tpu:0", "xla", "xla:0"} {
+	for _, device := range []string{"cpu", ""} {
 		t.Run("device_"+device, func(t *testing.T) {
 			if got, summary := rewriteDefineFunctionForDevice(req, device); got != req || len(summary) != 0 {
 				t.Fatalf("device %q: got same=%v summary=%v, want untouched no-op", device, got == req, summary)
+			}
+		})
+	}
+	for _, device := range []string{"tpu", "tpu:0", "xla", "xla:0"} {
+		t.Run("device_"+device, func(t *testing.T) {
+			got, summary := rewriteDefineFunctionForDevice(req, device)
+			if ruleCount(summary, whileLoopBufferDonationRuleName) != 0 || countBodyOps(got, "aten.index_copy.default") != 3 {
+				t.Fatalf("device %q: summary=%v functional_index_copy=%d, want no buffer donation", device, summary, countBodyOps(got, "aten.index_copy.default"))
 			}
 		})
 	}
@@ -443,8 +451,8 @@ func TestWhileLoopBufferDonation_ComposesWithSSAFusion(t *testing.T) {
 	// without running buffer donation.
 	activeCUDA := activeRewriteRulesForDevice("cuda:0", defaultRewriteRules)
 	gotTPU, sumTPU := rewriteDefineFunctionForDeviceWithRules(req, "tpu:0", activeCUDA)
-	if len(sumTPU) != 1 || sumTPU[0].GetRule() != fusedAddRMSNormRuleName || sumTPU[0].GetAppliedCount() != 1 {
-		t.Fatalf("TPU summary = %v, want [%s:1]", sumTPU, fusedAddRMSNormRuleName)
+	if ruleCount(sumTPU, fusedAddRMSNormRuleName) != 1 || ruleCount(sumTPU, whileLoopBufferDonationRuleName) != 0 || ruleCount(sumTPU, whileLoopSubgraphsRuleName) != 1 {
+		t.Fatalf("TPU summary = %v, want [%s:1 %s:1] without %s", sumTPU, fusedAddRMSNormRuleName, whileLoopSubgraphsRuleName, whileLoopBufferDonationRuleName)
 	}
 	if countBodyOps(gotTPU, fusedAddRMSNormWorkerOp) != 1 || countBodyOps(gotTPU, "aten.index_copy.default") != 1 {
 		t.Fatalf("TPU body ops = %v, want fused_add_rmsnorm + functional index_copy", gotTPU.GetOps()[1].GetWhileLoop().GetBody().GetOps())
@@ -637,14 +645,6 @@ print(f"WHILE_LOOP_DONATION_OK device={target_device}")
 	loopArtifact := readLoopTraceArtifact(t, traceDir)
 	if gotOrig := countBodyOps(loopArtifact.GetPreRewrite(), "aten.index_copy.default"); gotOrig != 3 {
 		t.Fatalf("original while_loop body has %d aten.index_copy.default ops, want 3", gotOrig)
-	}
-	ruleCount := func(rewrites []*pb.FunctionRewriteRuleInfo, name string) uint32 {
-		for _, r := range rewrites {
-			if r.GetRule() == name {
-				return r.GetAppliedCount()
-			}
-		}
-		return 0
 	}
 	if reqDevice == "cuda" {
 		if gotRewritten := countBodyOps(loopArtifact.GetPostRewrite(), "aten.index_copy_.default"); gotRewritten != 3 {

@@ -208,6 +208,12 @@ func rewriteDefineFunctionForDeviceWithRules(req *pb.DefineFunctionRequest, devi
 			})
 		}
 	}
+	if kernelplan.NormalizeDeviceType(device) == "tpu" && hasWhileLoop(cur.GetOps()) {
+		if lowered, lowerSummary := lowerTPUWhileLoops(cur); len(lowerSummary) > 0 {
+			cur = lowered
+			summary = append(summary, lowerSummary...)
+		}
+	}
 	return cur, summary
 }
 

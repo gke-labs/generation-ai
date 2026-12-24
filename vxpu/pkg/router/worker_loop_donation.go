@@ -70,6 +70,8 @@ type loopOpInfo struct {
 	op *pb.FunctionOp
 	// outputs lists the consecutive value slot indices produced by op.
 	outputs []uint32
+	// cond holds the validated condition subgraph when op is a WhileLoopOp.
+	cond *loopGraph
 	// body holds the validated body subgraph when op is a WhileLoopOp.
 	body *loopGraph
 }
@@ -81,6 +83,15 @@ type loopGraph struct {
 	outputSlots []uint32
 	// slots stores per-slot producer index, consumer op indices, and output count.
 	slots []ssaSlotInfo
+	// slotMeta stores optional per-slot shape and dtype metadata from the request.
+	slotMeta []*pb.SlotMeta
+}
+
+func (g *loopGraph) meta(slot uint32) *pb.SlotMeta {
+	if int(slot) >= len(g.slotMeta) {
+		return nil
+	}
+	return g.slotMeta[slot]
 }
 
 type loopDonationPlan struct {
@@ -173,7 +184,7 @@ func buildLoopGraph(totalInputs int64, ops []*pb.FunctionOp, outputSlots []uint3
 	if !ok {
 		return nil, false
 	}
-	g := &loopGraph{ops: make([]loopOpInfo, len(ops)), outputSlots: outputSlots, slots: make([]ssaSlotInfo, int(total))}
+	g := &loopGraph{ops: make([]loopOpInfo, len(ops)), outputSlots: outputSlots, slots: make([]ssaSlotInfo, int(total)), slotMeta: slotMeta}
 	for i := range g.slots {
 		g.slots[i].producer = -1
 	}
@@ -181,11 +192,11 @@ func buildLoopGraph(totalInputs int64, ops []*pb.FunctionOp, outputSlots []uint3
 		limit := opStarts[i]
 		info := loopOpInfo{op: op, outputs: make([]uint32, opCounts[i])}
 		if wl := op.GetWhileLoop(); wl != nil {
-			bodyGraph, ok := buildWhileLoopNode(g, i, limit, wl, provCount, depth, slotBudget)
+			condGraph, bodyGraph, ok := buildWhileLoopNode(g, i, limit, wl, provCount, depth, slotBudget)
 			if !ok {
 				return nil, false
 			}
-			info.body = bodyGraph
+			info.cond, info.body = condGraph, bodyGraph
 		} else {
 			inSlots, ok := collectOpValueSlots(op, limit)
 			if !ok {
@@ -211,12 +222,12 @@ func buildLoopGraph(totalInputs int64, ops []*pb.FunctionOp, outputSlots []uint3
 	return g, true
 }
 
-func buildWhileLoopNode(g *loopGraph, opIdx int, limit uint32, wl *pb.WhileLoopOp, provCount uint32, depth int, slotBudget *int64) (*loopGraph, bool) {
+func buildWhileLoopNode(g *loopGraph, opIdx int, limit uint32, wl *pb.WhileLoopOp, provCount uint32, depth int, slotBudget *int64) (*loopGraph, *loopGraph, bool) {
 	seen := make(map[uint32]bool, len(wl.GetCarriedSlots())+len(wl.GetInvariantSlots()))
 	for _, slots := range [][]uint32{wl.GetCarriedSlots(), wl.GetInvariantSlots()} {
 		for _, s := range slots {
 			if s >= limit {
-				return nil, false
+				return nil, nil, false
 			}
 			if !seen[s] {
 				seen[s] = true
@@ -228,12 +239,17 @@ func buildWhileLoopNode(g *loopGraph, opIdx int, limit uint32, wl *pb.WhileLoopO
 	cond, body := wl.GetCond(), wl.GetBody()
 	if int64(cond.GetNumInputs()) != expectedInputs || len(cond.GetOutputSlots()) != 1 ||
 		int64(body.GetNumInputs()) != expectedInputs || len(body.GetOutputSlots()) != len(wl.GetCarriedSlots()) {
-		return nil, false
+		return nil, nil, false
 	}
-	if _, ok := buildLoopGraph(expectedInputs, cond.GetOps(), cond.GetOutputSlots(), cond.GetSlotMeta(), provCount, depth+1, slotBudget); !ok {
-		return nil, false
+	condGraph, ok := buildLoopGraph(expectedInputs, cond.GetOps(), cond.GetOutputSlots(), cond.GetSlotMeta(), provCount, depth+1, slotBudget)
+	if !ok {
+		return nil, nil, false
 	}
-	return buildLoopGraph(expectedInputs, body.GetOps(), body.GetOutputSlots(), body.GetSlotMeta(), provCount, depth+1, slotBudget)
+	bodyGraph, ok := buildLoopGraph(expectedInputs, body.GetOps(), body.GetOutputSlots(), body.GetSlotMeta(), provCount, depth+1, slotBudget)
+	if !ok {
+		return nil, nil, false
+	}
+	return condGraph, bodyGraph, true
 }
 
 func planLoopDonations(g *loopGraph) ([]loopDonationPlan, int) {
@@ -281,34 +297,24 @@ func applyLoopDonations(ops []*pb.FunctionOp, plans []loopDonationPlan) {
 	}
 }
 
-// walkAliases computes the transitive alias closure of root through pure
-// may-alias ops. Every aliased slot must satisfy allowSlot. When stopIdx >= 0,
-// uses after stopIdx fail and only root itself may appear at stopIdx.
-func (g *loopGraph) walkAliases(root uint32, stopIdx int, allowSlot func(uint32) bool) (map[uint32]bool, bool) {
+// collectAliases computes the transitive alias closure of root through pure
+// may-alias ops. allowSlot validates each aliased slot, and visitUse returns
+// (follow, ok) for each consumer op of an aliased slot.
+func (g *loopGraph) collectAliases(root uint32, allowSlot func(uint32) bool, visitUse func(useIdx int, s uint32, op *pb.FunctionOp) (bool, bool)) (map[uint32]bool, bool) {
 	aliases := map[uint32]bool{root: true}
 	for queue := []uint32{root}; len(queue) > 0; {
 		s := queue[0]
 		queue = queue[1:]
-		if !allowSlot(s) {
+		if allowSlot != nil && !allowSlot(s) {
 			return nil, false
 		}
 		for _, useIdx := range g.slots[s].uses {
-			if stopIdx >= 0 {
-				if useIdx > stopIdx {
-					return nil, false
-				}
-				if useIdx == stopIdx {
-					if s != root {
-						return nil, false
-					}
-					continue
-				}
-			}
 			useOp := g.ops[useIdx].op
-			if !isPureOp(useOp) {
+			follow, ok := visitUse(useIdx, s, useOp)
+			if !ok {
 				return nil, false
 			}
-			if isMayAliasOp(useOp) {
+			if follow && isMayAliasOp(useOp) {
 				for _, out := range g.ops[useIdx].outputs {
 					if !aliases[out] {
 						aliases[out] = true
@@ -319,6 +325,23 @@ func (g *loopGraph) walkAliases(root uint32, stopIdx int, allowSlot func(uint32)
 		}
 	}
 	return aliases, true
+}
+
+// walkAliases computes the transitive alias closure of root through pure
+// may-alias ops. Every aliased slot must satisfy allowSlot. When stopIdx >= 0,
+// uses after stopIdx fail and only root itself may appear at stopIdx.
+func (g *loopGraph) walkAliases(root uint32, stopIdx int, allowSlot func(uint32) bool) (map[uint32]bool, bool) {
+	return g.collectAliases(root, allowSlot, func(useIdx int, s uint32, useOp *pb.FunctionOp) (bool, bool) {
+		if stopIdx >= 0 {
+			if useIdx > stopIdx || (useIdx == stopIdx && s != root) {
+				return false, false
+			}
+			if useIdx == stopIdx {
+				return false, true
+			}
+		}
+		return true, isPureOp(useOp)
+	})
 }
 
 func isFreshAllocOp(op *pb.FunctionOp) bool {

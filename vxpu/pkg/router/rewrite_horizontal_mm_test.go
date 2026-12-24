@@ -784,8 +784,8 @@ func TestRewriteHorizontalMM_WhileLoopSubgraphs(t *testing.T) {
 				if !proto.Equal(req, orig) {
 					t.Fatalf("m=%d dev=%s mutated caller request", m, dev)
 				}
-				if len(summary) != 1 || summary[0].GetRule() != horizontalMMRuleName || summary[0].GetAppliedCount() != 1 {
-					t.Fatalf("m=%d dev=%s summary=%v, want [{%s 1}]", m, dev, summary, horizontalMMRuleName)
+				if ruleCount(summary, horizontalMMRuleName) != 1 || (dev == "cuda:0" && len(summary) != 1) {
+					t.Fatalf("m=%d dev=%s summary=%v, want %s=1", m, dev, summary, horizontalMMRuleName)
 				}
 				wl := got.GetOps()[0].GetWhileLoop()
 				gotBody := wl.GetBody()
@@ -824,10 +824,10 @@ func TestRewriteHorizontalMM_WhileLoopSubgraphs(t *testing.T) {
 		nested := proto.CloneOf(innerReq)
 		nested.Ops[0].WhileLoop.Body = midBody
 		for _, dev := range []string{"cuda:0", "tpu:0"} {
-			got, n := rewriteDefineFunction(nested, dev)
+			got, summary := rewriteDefineFunctionForDevice(nested, dev)
 			innerBody := got.GetOps()[0].GetWhileLoop().GetBody().GetOps()[0].GetWhileLoop().GetBody()
-			if n != 1 || slices.Index(opNamesOf(&pb.DefineFunctionRequest{Ops: innerBody.GetOps()}), "aten.split_with_sizes.default") < 0 {
-				t.Fatalf("dev=%s nested rewrites=%d inner ops=%v", dev, n, innerBody.GetOps())
+			if ruleCount(summary, horizontalMMRuleName) != 1 || slices.Index(opNamesOf(&pb.DefineFunctionRequest{Ops: innerBody.GetOps()}), "aten.split_with_sizes.default") < 0 {
+				t.Fatalf("dev=%s nested summary=%v inner ops=%v", dev, summary, innerBody.GetOps())
 			}
 		}
 	})
@@ -919,8 +919,9 @@ func TestRewriteHorizontalMM_WhileLoopSubgraphs(t *testing.T) {
 				}
 				orig := proto.CloneOf(req)
 				for _, dev := range []string{"cuda:0", "tpu:0"} {
-					if got, n := rewriteDefineFunction(req, dev); n != 0 || got != req || !proto.Equal(got, orig) {
-						t.Fatalf("dev=%s expected no rewrite, got n=%d", dev, n)
+					got, summary := rewriteDefineFunctionForDevice(req, dev)
+					if ruleCount(summary, horizontalMMRuleName) != 0 || (dev == "cuda:0" && (len(summary) != 0 || got != req || !proto.Equal(got, orig))) {
+						t.Fatalf("dev=%s expected no %s rewrite, got summary=%v", dev, horizontalMMRuleName, summary)
 					}
 				}
 			})
