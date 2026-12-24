@@ -336,6 +336,7 @@ func (s *Server) releaseFunctionTraceSession(sessionID string) {
 func (s *Server) deleteCachedWorkerSession(sessionID string) {
 	s.workerSessions.Delete(sessionID)
 	s.releaseFunctionTraceSession(sessionID)
+	s.speculativeLoops.forgetSession(sessionID)
 }
 
 // deleteWorkerSession removes sessionID from memory and deletes its CRD object.

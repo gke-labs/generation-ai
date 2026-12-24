@@ -653,6 +653,7 @@ func (r resolvedWorkerSession) touch(s *Server) {
 }
 
 func (r resolvedWorkerSession) onNotFound(ctx context.Context, s *Server, sessionID string) {
+	s.speculativeLoops.forgetSession(sessionID)
 	if r.isServingSession {
 		s.removeInstanceSession(r.servingModelKey, r.backendSessionID)
 		return
@@ -1032,6 +1033,14 @@ func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionReque
 		return nil, err
 	}
 	rs.touch(s)
+	if plan := firstSpeculativePlan(fwd.GetOps()); plan != nil {
+		s.speculativeLoops.register(
+			sessionID,
+			resp.GetHandle(),
+			int32(plan.GetMaxDraftDepth()),
+			int32(plan.GetInitialDraftDepth()),
+		)
+	}
 	if tracer := s.functionTracer.Load(); tracer != nil {
 		s.recordDefineFunctionTrace(ctx, tracer, sessionID, rs, req, fwd, rewrites, resp)
 	}
@@ -1093,18 +1102,49 @@ func (s *Server) LoadCompiledFunction(ctx context.Context, req *pb.LoadCompiledF
 	return resp, nil
 }
 
-// CallFunction forwards a function invocation directly to the session's backend worker.
+// CallFunction forwards a function invocation to the session's backend worker,
+// applying the Go-selected speculation depth when the function has an active
+// speculative WhileLoopOp plan and updating acceptance tracking from returned
+// raw counts.
 func (s *Server) CallFunction(ctx context.Context, req *pb.CallFunctionRequest) (*pb.CallFunctionResponse, error) {
-	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.CallFunctionRequest, sid string) { r.SessionId = sid }, false, func(c pb.TensorWorkerClient, r *pb.CallFunctionRequest) (*pb.CallFunctionResponse, error) {
+	sessionID := req.GetSessionId()
+	fwdReq := req
+	if req.SpeculationDepth == nil {
+		if depth, ok := s.speculativeLoops.chooseDepth(sessionID, req.GetHandle()); ok {
+			fwdReq = proto.CloneOf(req)
+			fwdReq.SpeculationDepth = proto.Uint32(depth)
+		}
+	}
+	resp, err := forwardSessionRPC(ctx, s, sessionID, fwdReq, func(r *pb.CallFunctionRequest, sid string) { r.SessionId = sid }, false, func(c pb.TensorWorkerClient, r *pb.CallFunctionRequest) (*pb.CallFunctionResponse, error) {
 		return c.CallFunction(ctx, r)
 	})
+	if err != nil {
+		return nil, err
+	}
+	if stats := resp.GetSpeculation(); stats != nil {
+		if decision, updated := s.speculativeLoops.observe(sessionID, req.GetHandle(), stats); updated {
+			klog.FromContext(ctx).V(2).Info(
+				"Updated speculative while_loop draft depth",
+				"session_id", sessionID,
+				"handle", req.GetHandle(),
+				"depth", decision.Depth,
+				"reason", decision.Reason,
+			)
+		}
+	}
+	return resp, nil
 }
 
 // FreeFunctions forwards function handle release directly to the session's backend worker.
 func (s *Server) FreeFunctions(ctx context.Context, req *pb.FreeFunctionsRequest) (*pb.FreeFunctionsResponse, error) {
-	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.FreeFunctionsRequest, sid string) { r.SessionId = sid }, true, func(c pb.TensorWorkerClient, r *pb.FreeFunctionsRequest) (*pb.FreeFunctionsResponse, error) {
+	resp, err := forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.FreeFunctionsRequest, sid string) { r.SessionId = sid }, true, func(c pb.TensorWorkerClient, r *pb.FreeFunctionsRequest) (*pb.FreeFunctionsResponse, error) {
 		return c.FreeFunctions(ctx, r)
 	})
+	if err != nil {
+		return nil, err
+	}
+	s.speculativeLoops.forgetFunctions(req.GetSessionId(), req.GetHandles())
+	return resp, nil
 }
 
 // GetSessionStats forwards per-function execution statistics and handle
@@ -1162,6 +1202,7 @@ func sendStreamErrorReply(
 }
 
 type openedTensorStream struct {
+	sessionID     string
 	rs            resolvedWorkerSession
 	backendStream pb.TensorWorker_TensorStreamClient
 	cancel        context.CancelFunc
@@ -1238,6 +1279,7 @@ func (s *Server) openBackendTensorStream(
 		return nil, err
 	}
 	return &openedTensorStream{
+		sessionID:     sessionID,
 		rs:            rs,
 		backendStream: backendStream,
 		cancel:        backendCancel,
@@ -1286,6 +1328,12 @@ func (s *Server) TensorStream(stream grpc.BidiStreamingServer[pb.StreamRequest, 
 				return
 			}
 			opened.rs.touch(s)
+			if call := req.GetCallFunction(); call != nil && call.SpeculationDepth == nil {
+				if depth, ok := s.speculativeLoops.chooseDepth(opened.sessionID, call.GetFunctionHandle()); ok {
+					req = proto.CloneOf(req)
+					req.GetCallFunction().SpeculationDepth = proto.Uint32(depth)
+				}
+			}
 			if sendErr := opened.backendStream.Send(req); sendErr != nil {
 				forwarderExiting.Store(true)
 				if errors.Is(sendErr, io.EOF) {
@@ -1321,6 +1369,12 @@ func (s *Server) TensorStream(stream grpc.BidiStreamingServer[pb.StreamRequest, 
 			return recvErr
 		}
 		opened.rs.touch(s)
+		for _, upd := range resp.GetGetTensorReply().GetSpeculationUpdates() {
+			s.speculativeLoops.observe(opened.sessionID, upd.GetFunctionHandle(), upd.GetStats())
+		}
+		for _, upd := range resp.GetSyncReply().GetSpeculationUpdates() {
+			s.speculativeLoops.observe(opened.sessionID, upd.GetFunctionHandle(), upd.GetStats())
+		}
 		if err := stream.Send(resp); err != nil {
 			return err
 		}
