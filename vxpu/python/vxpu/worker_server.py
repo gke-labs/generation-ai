@@ -2818,6 +2818,8 @@ class _CompiledFunction:
                     op.while_loop.speculation.verify_body.close()
                     if op.while_loop.speculation.sample_guard is not None:
                         op.while_loop.speculation.sample_guard.close()
+                    if op.while_loop.speculation.markov is not None:
+                        op.while_loop.speculation.markov.clear()
 
 
 def _abort_if_protected(
@@ -5511,6 +5513,24 @@ def _compile_while_loop_op(
         if len(vb.slot_meta) > 1 and vb.slot_meta[1].dtype:
             pos_dtype = resolve_dtype(vb.slot_meta[1].dtype)
 
+        drafter = int(sp.drafter)
+        if drafter not in speculative_loop.VALID_SPECULATION_DRAFTERS:
+            raise ValueError(
+                f"op[{op_idx}] (while_loop.speculation): unsupported drafter value {drafter}"
+            )
+        if drafter == worker_pb2.SPECULATION_DRAFTER_UNSPECIFIED:
+            drafter = worker_pb2.SPECULATION_DRAFTER_NGRAM
+        markov_order = (
+            min(int(sp.max_ngram_order), speculative_loop.DEFAULT_MARKOV_MAX_ORDER)
+            if int(sp.max_ngram_order) > 0
+            else speculative_loop.DEFAULT_MARKOV_MAX_ORDER
+        )
+        markov_drafter = (
+            speculative_loop.OnlineMarkovDrafter(max_order=markov_order)
+            if drafter == worker_pb2.SPECULATION_DRAFTER_MARKOV
+            else None
+        )
+
         compiled_spec = speculative_loop.CompiledWhileLoopSpeculation(
             verify_body=verify_fn,
             sample_guard=guard_fn,
@@ -5533,6 +5553,8 @@ def _compile_while_loop_op(
             verify_invariant_indices=verify_invs,
             output_tokens_inplace=bool(sp.output_tokens_inplace),
             pos_dtype=pos_dtype,
+            drafter=drafter,
+            markov=markov_drafter,
         )
 
     return _CompiledOp(
