@@ -1386,6 +1386,7 @@ class _CompiledGraphCacheEntry:
     aoti_error: str = ""
     aoti_kernel_digest: str = ""
     fallback_outcome: worker_stats.CompileOutcome | None = None
+    while_loop_subgraph_fallback: bool = False
     compile_generation: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
     warmed: bool = False
@@ -1759,6 +1760,18 @@ class _ConstantFoldPlan:
         self.residual_fn.close()
 
 
+@dataclass(frozen=True, slots=True)
+class _CompileConfig:
+    """Compile options retained for lazy while_loop subgraph fallback."""
+
+    compiled_cache: _CompiledGraphCache | None
+    inductor_cache_dir: str = ""
+    xla_cache_dir: str = ""
+    torchtpu_cache_dir: str = ""
+    define_aoti_dir: str = ""
+    define_aoti_mode: DefineAOTIMode = "sync"
+
+
 @dataclass
 class _CompiledFunction:
     name: str
@@ -1787,6 +1800,7 @@ class _CompiledFunction:
     _compiled_entry: _CompiledGraphCacheEntry | None = None
     _compiled_succeeded: bool = False
     _compiled_while_subgraphs: bool = field(default=False, init=False, repr=False)
+    _while_compile_config: _CompileConfig | None = field(default=None, init=False, repr=False)
     _compile_outcome: worker_stats.CompileOutcome = field(
         default=worker_stats.CompileOutcome(worker_stats.CompileStatus.DISABLED),
         init=False,
@@ -1896,6 +1910,7 @@ class _CompiledFunction:
     def _detach_compiled_entry(self) -> None:
         self._prev_cudagraph_inputs = None
         self._aoti_cudagraphs.clear()
+        self._while_compile_config = None
         entry = self._compiled_entry
         if entry is None:
             return
@@ -1991,6 +2006,66 @@ class _CompiledFunction:
         if entry is not None and entry.use_cudagraphs:
             self._prev_cudagraph_inputs = snapshot
 
+    def has_compilable_while_subgraphs(self) -> bool:
+        """Reports whether any while_loop op in this function has ops in cond or body."""
+        return any(
+            op.while_loop is not None
+            and (bool(op.while_loop.cond.ops) or bool(op.while_loop.body.ops))
+            for op in self.ops
+        )
+
+    def _compile_while_subgraphs(self, config: _CompileConfig) -> None:
+        """Compiles each while_loop's cond and body subgraphs for host-driven execution."""
+        for op in self.ops:
+            if op.while_loop is not None:
+                for sub in (op.while_loop.cond, op.while_loop.body):
+                    sub.compile(
+                        config.compiled_cache,
+                        inductor_cache_dir=config.inductor_cache_dir,
+                        xla_cache_dir=config.xla_cache_dir,
+                        torchtpu_cache_dir=config.torchtpu_cache_dir,
+                        define_aoti_dir=config.define_aoti_dir,
+                        define_aoti_mode=config.define_aoti_mode,
+                    )
+        self._compiled_while_subgraphs = True
+        self._while_compile_config = None
+        self._compile_outcome = self._while_loop_compile_outcome()
+
+    def _detach_inactive_entry_for_execution(self) -> None:
+        """Detaches an inactive entry and compiles while_loop subgraphs if fallback was signaled."""
+        entry = self._compiled_entry
+        config = self._while_compile_config
+        fallback_subgraphs = (
+            entry is not None
+            and entry.while_loop_subgraph_fallback
+            and self.has_while_loop
+            and config is not None
+        )
+        self._detach_compiled_entry()
+        if fallback_subgraphs and config is not None:
+            self._compile_while_subgraphs(config)
+
+    def _should_fallback_while_subgraphs(
+        self,
+        entry: _CompiledGraphCacheEntry,
+        exc: Exception,
+        *,
+        already_warmed: bool,
+    ) -> bool:
+        """Reports whether a whole-graph while_loop failure should fall back to compiled subgraphs."""
+        if (
+            (self._compiled_succeeded or already_warmed)
+            and self.mutates_input_slots
+            and not _is_compiler_error(exc)
+        ):
+            return False
+        return (
+            self.has_while_loop
+            and entry.backend in ("tpu", "openxla")
+            and (self._while_compile_config is not None or self._compiled_while_subgraphs)
+            and self.has_compilable_while_subgraphs()
+        )
+
     def compile(
         self,
         compiled_cache: _CompiledGraphCache | None = None,
@@ -2015,33 +2090,25 @@ class _CompiledFunction:
         backend = _compile_backend_for_device(self.device)
         if not self.ops or not backend:
             return
+        compile_config = _CompileConfig(
+            compiled_cache=compiled_cache,
+            inductor_cache_dir=inductor_cache_dir,
+            xla_cache_dir=xla_cache_dir,
+            torchtpu_cache_dir=torchtpu_cache_dir,
+            define_aoti_dir=define_aoti_dir,
+            define_aoti_mode=define_aoti_mode,
+        )
         # On CPU and CUDA, compile each while_loop's cond and body subgraphs
         # individually so the worker drives the loop on the host and supports
         # reduce-overhead CUDA graphs and in-place KV-cache mutations in body.
-        # On XLA/TPU, compile the entire graph via higher_order.while_loop into
-        # native stablehlo.while.
+        # On XLA and TPU, try compiling the whole graph via
+        # higher_order.while_loop into native stablehlo.while, and fall back to
+        # compiled cond and body subgraphs if whole-graph compilation fails.
         if self.has_while_loop and backend == "inductor":
-            for op in self.ops:
-                if op.while_loop is not None:
-                    op.while_loop.cond.compile(
-                        compiled_cache,
-                        inductor_cache_dir=inductor_cache_dir,
-                        xla_cache_dir=xla_cache_dir,
-                        torchtpu_cache_dir=torchtpu_cache_dir,
-                        define_aoti_dir=define_aoti_dir,
-                        define_aoti_mode=define_aoti_mode,
-                    )
-                    op.while_loop.body.compile(
-                        compiled_cache,
-                        inductor_cache_dir=inductor_cache_dir,
-                        xla_cache_dir=xla_cache_dir,
-                        torchtpu_cache_dir=torchtpu_cache_dir,
-                        define_aoti_dir=define_aoti_dir,
-                        define_aoti_mode=define_aoti_mode,
-                    )
-            self._compiled_while_subgraphs = True
-            self._compile_outcome = self._while_loop_compile_outcome()
+            self._compile_while_subgraphs(compile_config)
             return
+        if self.has_while_loop and backend in ("tpu", "openxla"):
+            self._while_compile_config = compile_config
         if compiled_cache is not None:
             entry = compiled_cache.get_or_compile(
                 self,
@@ -2063,6 +2130,14 @@ class _CompiledFunction:
             )
         self._compiled_entry = entry
         if entry is None:
+            if (
+                self.has_while_loop
+                and backend in ("tpu", "openxla")
+                and self.has_compilable_while_subgraphs()
+            ):
+                self._compile_while_subgraphs(compile_config)
+                return
+            self._while_compile_config = None
             if self._compile_outcome.status != worker_stats.CompileStatus.EAGER_FALLBACK:
                 self.record_eager_fallback(backend, "")
             return
@@ -2176,7 +2251,7 @@ class _CompiledFunction:
             )
         entry = self._compiled_entry
         if entry is None or not entry.is_active:
-            self._detach_compiled_entry()
+            self._detach_inactive_entry_for_execution()
             if self.has_while_loop:
                 return _execute_function_with_compile_info(
                     self,
@@ -2509,20 +2584,61 @@ class _CompiledFunction:
                 xla_step_barrier(wait=False)
             return out
 
+        def _run_detached_fallback() -> tuple[list[worker_memory.ResidentTensor], bool]:
+            self._detach_inactive_entry_for_execution()
+            if self.has_while_loop:
+                outputs, sub_compiled = _execute_function_with_compile_info(
+                    self,
+                    inputs,
+                    update_cudagraph_snapshot=update_cudagraph_snapshot,
+                )
+                return outputs, compiled_or_waited or sub_compiled
+            return execute_function(self, inputs), compiled_or_waited
+
+        def _activate_while_subgraph_fallback_locked() -> bool:
+            already_fallback = entry.while_loop_subgraph_fallback
+            entry.while_loop_subgraph_fallback = True
+            entry.invalidate()
+            config = self._while_compile_config
+            self._detach_compiled_entry()
+            if config is not None:
+                self._compile_while_subgraphs(config)
+            return already_fallback
+
+        def _finish_while_subgraph_fallback(
+            exc: Exception, *, already_fallback: bool
+        ) -> tuple[list[worker_memory.ResidentTensor], bool]:
+            if not already_fallback:
+                _LOG.warning(
+                    "DefineFunction whole-graph while_loop compilation failed; falling back to "
+                    "compiled while_loop subgraphs function=%s device=%s backend=%s error=%s",
+                    self.name or "<unnamed>",
+                    self.device,
+                    entry.backend,
+                    exc,
+                )
+            outputs, _sub_compiled = _execute_function_with_compile_info(
+                self,
+                inputs,
+                update_cudagraph_snapshot=update_cudagraph_snapshot,
+            )
+            return outputs, True
+
         ran_cold = False
         raw_out: object = None
         input_tensors = [e.tensor for e in inputs] if (not entry.warmed or entry.backend_cache is not None) else None
         sig = _input_signature(input_tensors) if (entry.backend_cache is not None and input_tensors is not None) else None
         if not entry.warmed or (sig is not None and sig not in entry.synced_signatures):
             gen_before = entry.compile_generation
+            detached_inactive = False
+            while_fallback_state: tuple[Exception, bool] | None = None
             with entry.lock:
                 if entry.compile_generation != gen_before:
                     compiled_or_waited = True
                 compiled = entry.compiled
                 if compiled is None:
-                    self._detach_compiled_entry()
-                    return execute_function(self, inputs), compiled_or_waited
-                if not entry.warmed or (sig is not None and sig not in entry.synced_signatures):
+                    detached_inactive = True
+                elif not entry.warmed or (sig is not None and sig not in entry.synced_signatures):
                     was_warmed = entry.warmed
                     compiled_or_waited = True
                     try:
@@ -2540,24 +2656,42 @@ class _CompiledFunction:
                         finally:
                             entry.compile_generation += 1
                     except Exception as exc:
-                        outputs = _fallback(exc, already_warmed=was_warmed)
-                        entry.invalidate()
-                        return outputs, compiled_or_waited
-                    entry.warmed = True
-                    if sig is not None:
-                        _record_synced_signature(entry.synced_signatures, sig)
-                    ran_cold = True
+                        if self._should_fallback_while_subgraphs(
+                            entry, exc, already_warmed=was_warmed
+                        ):
+                            while_fallback_state = (
+                                exc,
+                                _activate_while_subgraph_fallback_locked(),
+                            )
+                        else:
+                            outputs = _fallback(exc, already_warmed=was_warmed)
+                            entry.invalidate()
+                            return outputs, compiled_or_waited
+                    else:
+                        entry.warmed = True
+                        if sig is not None:
+                            _record_synced_signature(entry.synced_signatures, sig)
+                        ran_cold = True
                 else:
                     compiled_or_waited = True
+            if detached_inactive:
+                return _run_detached_fallback()
+            if while_fallback_state is not None:
+                return _finish_while_subgraph_fallback(
+                    while_fallback_state[0], already_fallback=while_fallback_state[1]
+                )
 
         if not ran_cold:
             compiled = entry.compiled
             if compiled is None:
-                self._detach_compiled_entry()
-                return execute_function(self, inputs), compiled_or_waited
+                return _run_detached_fallback()
             try:
                 raw_out = _invoke(compiled)
             except Exception as exc:
+                if self._should_fallback_while_subgraphs(entry, exc, already_warmed=True):
+                    with entry.lock:
+                        already_fallback = _activate_while_subgraph_fallback_locked()
+                    return _finish_while_subgraph_fallback(exc, already_fallback=already_fallback)
                 outputs = _fallback(exc, already_warmed=True)
                 with entry.lock:
                     entry.invalidate()
@@ -2648,7 +2782,7 @@ class _CompiledFunction:
                 return _execute_all_inputs_with_prefetch(
                     self.execute_with_compile_info, input_handles, prefetcher, input_skeys
                 )
-            self._detach_compiled_entry()
+            self._detach_inactive_entry_for_execution()
         slots: list[_SlotValue] = [_EMPTY_SLOT] * self.num_slots
         loaded_inputs: set[int] = set()
         num_ops = len(self.ops)
@@ -6978,9 +7112,17 @@ def _compile_op_graph(
                 linecache_keys=module.graph_linecache_keys,
             )
         fn.record_eager_fallback(backend_name, worker_stats.format_compile_exception(exc))
+        fallback_msg = (
+            "DefineFunction whole-graph while_loop compilation failed; falling back to "
+            "compiled while_loop subgraphs"
+            if fn.has_while_loop
+            and backend_name in ("tpu", "openxla")
+            and fn.has_compilable_while_subgraphs()
+            else "DefineFunction compilation failed; falling back to eager execution"
+        )
         _LOG.warning(
-            "DefineFunction compilation failed; falling back to eager execution "
-            "function=%s device=%s backend=%s error=%s",
+            "%s function=%s device=%s backend=%s error=%s",
+            fallback_msg,
             fn.name or "<unnamed>",
             device,
             backend_name,

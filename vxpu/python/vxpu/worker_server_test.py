@@ -10668,6 +10668,153 @@ class TestWorkerServicerXLA(unittest.TestCase):
                 server.stop(grace=1)
                 servicer.close()
 
+    @staticmethod
+    def _counter_while_loop_req(
+        name: str, *, max_iterations: int = 3, step_inc: int = 1
+    ) -> worker_pb2.DefineFunctionRequest:
+        arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
+        cond = worker_pb2.FunctionSubgraph(
+            num_inputs=4,
+            ops=[op(op="aten.lt.Tensor", args=[arg(value_slot=0), arg(value_slot=2)])],
+            output_slots=[4],
+        )
+        body = worker_pb2.FunctionSubgraph(
+            num_inputs=4,
+            ops=[
+                op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=step_inc)]),
+                op(op="aten.add.Tensor", args=[arg(value_slot=1), arg(value_slot=3)]),
+            ],
+            output_slots=[4, 5],
+        )
+        return worker_pb2.DefineFunctionRequest(
+            name=name,
+            num_inputs=4,
+            ops=[op(while_loop=worker_pb2.WhileLoopOp(
+                cond=cond, body=body, carried_slots=[0, 1],
+                invariant_slots=[2, 3], max_iterations=max_iterations,
+            ))],
+            output_slots=[4, 5],
+            compile=True,
+        )
+
+    @contextlib.contextmanager
+    def _patch_while_loop_backend(
+        self, backend: str
+    ) -> Generator[tuple[list[str], list[str], list[str]]]:
+        from torch._dynamo import exc as dynamo_exc
+
+        compiled_tags: list[str] = []
+        executed_tags: list[str] = []
+        mode = ["lazy_whole_fail"]
+
+        def _fake_compile(
+            mod: torch.nn.Module, *, backend: str = "inductor", **_kw: object
+        ) -> Callable[..., object]:
+            gm = getattr(mod, "graph_module", None)
+            code = gm.code if isinstance(gm, torch.fx.GraphModule) else ""
+            tag = (
+                "whole"
+                if "higher_order.while_loop" in code
+                else ("body" if "aten.add.Tensor" in code else "cond")
+            )
+            compiled_tags.append(f"{backend}:{tag}")
+            if tag == "whole" and mode[0] == "eager_whole_fail":
+                raise RuntimeError("example_value While executing %submod_0")
+
+            def _wrapped(*args: object) -> object:
+                executed_tags.append(f"{backend}:{tag}")
+                if tag == "whole" and mode[0] in ("lazy_whole_fail", "body_also_fail"):
+                    raise dynamo_exc.BackendCompilerFailed(
+                        backend, RuntimeError("example_value While executing %submod_0"), None
+                    )
+                if tag == "body" and mode[0] == "body_also_fail":
+                    raise dynamo_exc.BackendCompilerFailed(
+                        backend, RuntimeError("body lowering failed"), None
+                    )
+                return mod(*args)
+
+            return _wrapped
+
+        stub_mod = self._make_xla_stub([]) if backend == "openxla" else types.ModuleType("torch_tpu")
+        if backend == "openxla":
+            setattr(stub_mod, "sync", lambda wait=False: None)
+        mod_key = "torch_xla" if backend == "openxla" else "torch_tpu"
+        with (
+            mock.patch.dict(sys.modules, {mod_key: stub_mod}),
+            mock.patch.object(worker_server, "_compile_backend_for_device", return_value=backend),
+            mock.patch.object(torch, "compile", side_effect=_fake_compile),
+        ):
+            yield compiled_tags, executed_tags, mode
+
+    def _assert_while_loop_subgraph_fallback(self, backend: str) -> None:
+        acc0 = torch.tensor([1.0, -2.0], dtype=torch.float32)
+        delta = torch.tensor([0.5, 1.0], dtype=torch.float32)
+        cache = worker_server._CompiledGraphCache()  # pyright: ignore[reportPrivateUsage]
+        dev = torch.device("cpu")
+        ok = worker_stats.CompileOutcome(worker_stats.CompileStatus.COMPILED, backend)
+
+        def _check_run(
+            fn: worker_server._CompiledFunction, limit: int, want_step: int, want_iters: int  # pyright: ignore[reportPrivateUsage]
+        ) -> bool:
+            outs, cold = fn.execute_with_compile_info([
+                worker_memory.ResidentTensor(torch.tensor(0, dtype=torch.int64)),
+                worker_memory.ResidentTensor(acc0.clone()),
+                worker_memory.ResidentTensor(torch.tensor(limit, dtype=torch.int64)),
+                worker_memory.ResidentTensor(delta),
+            ])
+            torch.testing.assert_close(outs[0].tensor, torch.tensor(want_step, dtype=torch.int64))
+            torch.testing.assert_close(outs[1].tensor, acc0 + float(want_iters) * delta)
+            return cold
+
+        with self._patch_while_loop_backend(backend) as (compiled_tags, executed_tags, mode):
+            # 1. Lazy first-call failure falls back to compiled subgraphs and shares cache with fn2.
+            fn1 = worker_server.compile_function(self._counter_while_loop_req("lazy"), dev, compiled_cache=cache)
+            fn2 = worker_server.compile_function(self._counter_while_loop_req("lazy"), dev, compiled_cache=cache)
+            with self.assertLogs("vxpu.worker_server", level="WARNING") as logs:
+                self.assertTrue(_check_run(fn1, limit=10, want_step=3, want_iters=3))
+            fb_logs = [m for m in logs.output if "compiled while_loop subgraphs" in m]
+            self.assertEqual(len(fb_logs), 1)
+            self.assertIn("example_value", fb_logs[0])
+            self.assertEqual(compiled_tags, [f"{backend}:whole", f"{backend}:cond", f"{backend}:body"])
+            self.assertEqual(fn1.compile_outcome, ok)
+
+            # Warm call on fn1 and first call on sibling fn2 reuse compiled subgraphs without warnings.
+            executed_tags.clear()
+            with self.assertNoLogs("vxpu.worker_server", level="WARNING"):
+                self.assertFalse(_check_run(fn1, limit=2, want_step=2, want_iters=2))
+                self.assertFalse(_check_run(fn2, limit=2, want_step=2, want_iters=2))
+            self.assertNotIn(f"{backend}:whole", executed_tags)
+            self.assertEqual(executed_tags.count(f"{backend}:body"), 4)
+            self.assertEqual(fn2.compile_outcome, ok)
+
+            # 2. Eager compile-time whole-graph failure compiles subgraphs immediately.
+            mode[0] = "eager_whole_fail"
+            with self.assertLogs("vxpu.worker_server", level="WARNING") as eager_logs:
+                fn_e = worker_server.compile_function(
+                    self._counter_while_loop_req("eager_fail", max_iterations=4), dev, compiled_cache=cache
+                )
+            self.assertEqual(sum("compiled while_loop subgraphs" in m for m in eager_logs.output), 1)
+            _check_run(fn_e, limit=3, want_step=3, want_iters=3)
+            self.assertEqual(fn_e.compile_outcome, ok)
+
+            # 3. Subgraph compile failure still reports EAGER_FALLBACK with its error.
+            mode[0] = "body_also_fail"
+            fn_bf = worker_server.compile_function(
+                self._counter_while_loop_req("body_fail", step_inc=2), dev, compiled_cache=cache
+            )
+            with self.assertLogs("vxpu.worker_server", level="WARNING"):
+                _check_run(fn_bf, limit=4, want_step=4, want_iters=2)
+            self.assertEqual(fn_bf.compile_outcome.status, worker_stats.CompileStatus.EAGER_FALLBACK)
+            self.assertEqual(fn_bf.compile_outcome.backend, backend)
+            self.assertIn("body lowering failed", fn_bf.compile_outcome.error)
+            for fn in (fn1, fn2, fn_e, fn_bf):
+                fn.close()
+
+    def test_tpu_and_openxla_while_loop_falls_back_to_compiled_subgraphs(self) -> None:
+        for backend in ("tpu", "openxla"):
+            with self.subTest(backend=backend):
+                self._assert_while_loop_subgraph_fallback(backend)
+
     def test_openxla_define_function_while_loop_bounded_cond_semantics(self) -> None:
         arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
 
