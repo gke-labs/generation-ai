@@ -1232,6 +1232,31 @@ as one on-device program without host syncs. Otherwise, the router sets
 `WHILE_LOOP_LOWERING_SUBGRAPHS` so the TPU executor compiles the loop's
 subgraphs directly instead of failing on unsupported `higher_order.while_loop`.
 
+After SSA fusion and loop buffer donation, `vxpu-router` runs a lossless
+speculative decoding transform on CPU and CUDA `WhileLoopOp` decode graphs at
+low batch sizes (`1` to `4`). The router recognizes single-token autoregressive
+loops that carry step, current token, output buffer, optional done mask, and
+KV-cache state updated only along the sequence axis at the current cache
+position with causal attention. It propagates the sequence dimension symbolically
+from width `1` to `K + 1` to synthesize a multi-token `verify_body` subgraph
+and attaches an explicit `WhileLoopSpeculationPlan` to the `WhileLoopOp`,
+including an optional `sample_guard` subgraph when the loop body branches on
+runtime sampling flags and the outer `prompt_ids` slot when prefill shares the
+embedding weight. Whenever loop structure, non-KV recurrent state, causal
+masking, or sampling behavior cannot be verified losslessly, the router fails
+closed and leaves the `WhileLoopOp` unchanged. At runtime, `TensorWorker`
+executes the explicit plan with a zero-weight prompt and output history n-gram
+drafter, verifies `K + 1` tokens in one forward pass, commits the longest exact
+greedy match while stopping cleanly on early EOS, and falls back to the
+original single-token body when `sample_guard` reports active sampling, when
+the drafter finds no match, or when `speculation_depth` is `0`. The worker
+reports only raw per-position draft counts, acceptance counts, and step timings
+in `CallFunctionResponse`, `GetSessionStats`, and `TensorStream` reply frames.
+`vxpu-router` feeds those raw counts into `kernelplan.ChooseSpeculationDepth`
+in Go and injects the updated `speculation_depth` on subsequent calls so
+workloads with low acceptance automatically back off to depth `0` while
+retaining periodic probes for workload shifts.
+
 `TensorWorker` also loads compiled `.pt2` graph packages into the same session
 function table through `LoadCompiledFunction`. `vxpu-agent` passes its staged
 package and blob directories to the `executor` process. When a client calls

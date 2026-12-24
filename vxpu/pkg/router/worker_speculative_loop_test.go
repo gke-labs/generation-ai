@@ -1,0 +1,559 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package router
+
+import (
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+)
+
+// autoregressiveWhileLoopReq builds a realistic DefineFunctionRequest matching
+// WhileLoopDecoder + single-layer transformer decode with explicit KV cache
+// index_copy_ and causal SDPA, parameterized by batch size, EOS, and sampling guard.
+func autoregressiveWhileLoopReq(batchSize, maxSteps, maxCacheLen int64, withEOS, withSampleGuard, functionalKV bool) *pb.DefineFunctionRequest {
+	// Outer inputs (dynamic):
+	//   0: prompt_ids [B, 4] int64
+	//   1: do_sample [] bool
+	//   2: temperature [] float32
+	// Bound inputs:
+	//   3: embed_w [32, 16] float32
+	//   4: qkv_w [16, 16] float32
+	//   5: lm_w [32, 16] float32
+	//   6: k_cache [B, 2, S_max, 8] float32
+	//   7: v_cache [B, 2, S_max, 8] float32
+	//   8: eos_ids [1] int64
+	// Pre-loop ops:
+	//   9:  prompt_emb = embedding(%3, %0) -> [B, 4, 16]
+	//   10: step0 = scalar_tensor(1) -> [] int64
+	//   11: first_tok = full([B], 3) -> [B] int64
+	//   12: out_tokens = full([B, maxSteps], 2) -> [B, maxSteps] int64
+	//   13: done0 = full([B], false) -> [B] bool
+	outerMeta := []*pb.SlotMeta{
+		{Shape: []int64{batchSize, 4}, Dtype: "int64"},
+		{Shape: nil, Dtype: "bool"},
+		{Shape: nil, Dtype: "float32"},
+		{Shape: []int64{32, 16}, Dtype: "float32"},
+		{Shape: []int64{16, 16}, Dtype: "float32"},
+		{Shape: []int64{32, 16}, Dtype: "float32"},
+		{Shape: []int64{batchSize, 2, maxCacheLen, 8}, Dtype: "float32"},
+		{Shape: []int64{batchSize, 2, maxCacheLen, 8}, Dtype: "float32"},
+		{Shape: []int64{1}, Dtype: "int64"},
+		{Shape: []int64{batchSize, 4, 16}, Dtype: "float32"},
+		{Shape: nil, Dtype: "int64"},
+		{Shape: []int64{batchSize}, Dtype: "int64"},
+		{Shape: []int64{batchSize, maxSteps}, Dtype: "int64"},
+		{Shape: []int64{batchSize}, Dtype: "bool"},
+	}
+
+	carried := []uint32{10, 11, 12, 13}
+	invariants := []uint32{1, 2, 3, 4, 5, 8}
+	if functionalKV {
+		carried = append(carried, 6, 7)
+	} else {
+		invariants = append(invariants, 6, 7)
+	}
+	numCarried := uint32(len(carried))
+	numInputs := numCarried + uint32(len(invariants))
+
+	invDoSample := numCarried + 0
+	invTemp := numCarried + 1
+	invEmbedW := numCarried + 2
+	invQKVW := numCarried + 3
+	invLMW := numCarried + 4
+	invEOS := numCarried + 5
+	var kCacheSlot, vCacheSlot uint32
+	if functionalKV {
+		kCacheSlot = 4
+		vCacheSlot = 5
+	} else {
+		kCacheSlot = numCarried + 6
+		vCacheSlot = numCarried + 7
+	}
+
+	subInMeta := make([]*pb.SlotMeta, 0, numInputs)
+	for _, s := range carried {
+		subInMeta = append(subInMeta, proto.CloneOf(outerMeta[s]))
+	}
+	for _, s := range invariants {
+		subInMeta = append(subInMeta, proto.CloneOf(outerMeta[s]))
+	}
+
+	// Build cond subgraph.
+	condMeta := append([]*pb.SlotMeta(nil), subInMeta...)
+	condOps := []*pb.FunctionOp{
+		{Op: "aten.lt.Scalar", Args: []*pb.OpArg{opSlotArg(0), {Kind: &pb.OpArg_IntVal{IntVal: maxSteps}}}},
+	}
+	condMeta = append(condMeta, &pb.SlotMeta{Dtype: "bool"})
+	condOut := numInputs
+	if withEOS {
+		condOps = append(condOps,
+			&pb.FunctionOp{Op: "aten.all.default", Args: []*pb.OpArg{opSlotArg(3)}},
+			&pb.FunctionOp{Op: "aten.bitwise_not.default", Args: []*pb.OpArg{opSlotArg(numInputs + 1)}},
+			&pb.FunctionOp{Op: "aten.bitwise_and.Tensor", Args: []*pb.OpArg{opSlotArg(numInputs), opSlotArg(numInputs + 2)}},
+		)
+		condMeta = append(condMeta, &pb.SlotMeta{Dtype: "bool"}, &pb.SlotMeta{Dtype: "bool"}, &pb.SlotMeta{Dtype: "bool"})
+		condOut = numInputs + 3
+	}
+
+	// Build body subgraph.
+	bodyMeta := append([]*pb.SlotMeta(nil), subInMeta...)
+	var bodyOps []*pb.FunctionOp
+	emit := func(op *pb.FunctionOp, shape []int64, dtype string) uint32 {
+		s := numInputs + uint32(len(bodyOps))
+		bodyOps = append(bodyOps, op)
+		bodyMeta = append(bodyMeta, &pb.SlotMeta{Shape: shape, Dtype: dtype})
+		return s
+	}
+
+	pos := emit(&pb.FunctionOp{Op: "aten.add.Tensor", Args: []*pb.OpArg{opSlotArg(0), {Kind: &pb.OpArg_IntVal{IntVal: 3}}}}, nil, "int64")
+	inputIds := emit(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(1), {Kind: &pb.OpArg_IntVal{IntVal: 1}}}}, []int64{batchSize, 1}, "int64")
+	pos1d := emit(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(pos), {Kind: &pb.OpArg_IntVal{IntVal: 0}}}}, []int64{1}, "int64")
+	emb := emit(&pb.FunctionOp{Op: "aten.embedding.default", Args: []*pb.OpArg{opSlotArg(invEmbedW), opSlotArg(inputIds)}}, []int64{batchSize, 1, 16}, "float32")
+	arangeS := emit(&pb.FunctionOp{Op: "aten.arange.default", Args: []*pb.OpArg{{Kind: &pb.OpArg_IntVal{IntVal: maxCacheLen}}}}, []int64{maxCacheLen}, "int64")
+	arangeRow := emit(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(arangeS), {Kind: &pb.OpArg_IntVal{IntVal: 0}}}}, []int64{1, maxCacheLen}, "int64")
+	posCol := emit(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(pos1d), {Kind: &pb.OpArg_IntVal{IntVal: 1}}}}, []int64{1, 1}, "int64")
+	leMask := emit(&pb.FunctionOp{Op: "aten.le.Tensor", Args: []*pb.OpArg{opSlotArg(arangeRow), opSlotArg(posCol)}}, []int64{1, maxCacheLen}, "bool")
+	m3 := emit(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(leMask), {Kind: &pb.OpArg_IntVal{IntVal: 0}}}}, []int64{1, 1, maxCacheLen}, "bool")
+	attnMask := emit(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(m3), {Kind: &pb.OpArg_IntVal{IntVal: 1}}}}, []int64{1, 1, 1, maxCacheLen}, "bool")
+
+	flat := emit(&pb.FunctionOp{Op: "aten.view.default", Args: []*pb.OpArg{opSlotArg(emb), intSeqOpArg([]int64{batchSize, 16})}}, []int64{batchSize, 16}, "float32")
+	proj2d := emit(&pb.FunctionOp{Op: "aten.mm.default", Args: []*pb.OpArg{opSlotArg(flat), opSlotArg(invQKVW)}}, []int64{batchSize, 16}, "float32")
+	proj3d := emit(&pb.FunctionOp{Op: "aten._unsafe_view.default", Args: []*pb.OpArg{opSlotArg(proj2d), intSeqOpArg([]int64{batchSize, 1, 16})}}, []int64{batchSize, 1, 16}, "float32")
+	heads4d := emit(&pb.FunctionOp{Op: "aten.view.default", Args: []*pb.OpArg{opSlotArg(proj3d), intSeqOpArg([]int64{batchSize, 1, 2, 8})}}, []int64{batchSize, 1, 2, 8}, "float32")
+	qkv := emit(&pb.FunctionOp{Op: "aten.transpose.int", Args: []*pb.OpArg{opSlotArg(heads4d), {Kind: &pb.OpArg_IntVal{IntVal: 1}}, {Kind: &pb.OpArg_IntVal{IntVal: 2}}}}, []int64{batchSize, 2, 1, 8}, "float32")
+
+	kvOpName := "aten.index_copy_.default"
+	if functionalKV {
+		kvOpName = "aten.index_copy.default"
+	}
+	kNext := emit(&pb.FunctionOp{Op: kvOpName, Args: []*pb.OpArg{opSlotArg(kCacheSlot), {Kind: &pb.OpArg_IntVal{IntVal: 2}}, opSlotArg(pos1d), opSlotArg(qkv)}}, []int64{batchSize, 2, maxCacheLen, 8}, "float32")
+	vNext := emit(&pb.FunctionOp{Op: kvOpName, Args: []*pb.OpArg{opSlotArg(vCacheSlot), {Kind: &pb.OpArg_IntVal{IntVal: 2}}, opSlotArg(pos1d), opSlotArg(qkv)}}, []int64{batchSize, 2, maxCacheLen, 8}, "float32")
+	attn := emit(&pb.FunctionOp{
+		Op:   "aten.scaled_dot_product_attention.default",
+		Args: []*pb.OpArg{opSlotArg(qkv), opSlotArg(kNext), opSlotArg(vNext)},
+		Kwargs: []*pb.NamedOpArg{
+			{Name: "attn_mask", Value: opSlotArg(attnMask)},
+		},
+	}, []int64{batchSize, 2, 1, 8}, "float32")
+	attnT := emit(&pb.FunctionOp{Op: "aten.transpose.int", Args: []*pb.OpArg{opSlotArg(attn), {Kind: &pb.OpArg_IntVal{IntVal: 1}}, {Kind: &pb.OpArg_IntVal{IntVal: 2}}}}, []int64{batchSize, 1, 2, 8}, "float32")
+	attnM := emit(&pb.FunctionOp{Op: "aten.view.default", Args: []*pb.OpArg{opSlotArg(attnT), intSeqOpArg([]int64{batchSize, 1, 16})}}, []int64{batchSize, 1, 16}, "float32")
+	logits3d := emit(&pb.FunctionOp{Op: "aten.linear.default", Args: []*pb.OpArg{opSlotArg(attnM), opSlotArg(invLMW)}}, []int64{batchSize, 1, 32}, "float32")
+	logits2d := emit(&pb.FunctionOp{Op: "aten.select.int", Args: []*pb.OpArg{opSlotArg(logits3d), {Kind: &pb.OpArg_IntVal{IntVal: 1}}, {Kind: &pb.OpArg_IntVal{IntVal: -1}}}}, []int64{batchSize, 32}, "float32")
+	greedy := emit(&pb.FunctionOp{Op: "aten.argmax.default", Args: []*pb.OpArg{opSlotArg(logits2d), {Kind: &pb.OpArg_IntVal{IntVal: -1}}}}, []int64{batchSize}, "int64")
+
+	rawNextTok := greedy
+	if withSampleGuard {
+		gtZero := emit(&pb.FunctionOp{Op: "aten.gt.Scalar", Args: []*pb.OpArg{opSlotArg(invTemp), {Kind: &pb.OpArg_FloatVal{FloatVal: 0.0}}}}, nil, "bool")
+		sampleCond := emit(&pb.FunctionOp{Op: "aten.bitwise_and.Tensor", Args: []*pb.OpArg{opSlotArg(invDoSample), opSlotArg(gtZero)}}, nil, "bool")
+		noise := emit(&pb.FunctionOp{Op: "aten.rand_like.default", Args: []*pb.OpArg{opSlotArg(logits2d)}}, []int64{batchSize, 32}, "float32")
+		noisy := emit(&pb.FunctionOp{Op: "aten.add.Tensor", Args: []*pb.OpArg{opSlotArg(logits2d), opSlotArg(noise)}}, []int64{batchSize, 32}, "float32")
+		sampled := emit(&pb.FunctionOp{Op: "aten.argmax.default", Args: []*pb.OpArg{opSlotArg(noisy), {Kind: &pb.OpArg_IntVal{IntVal: -1}}}}, []int64{batchSize}, "int64")
+		rawNextTok = emit(&pb.FunctionOp{Op: "aten.where.self", Args: []*pb.OpArg{opSlotArg(sampleCond), opSlotArg(sampled), opSlotArg(greedy)}}, []int64{batchSize}, "int64")
+	}
+
+	nextTok := rawNextTok
+	var doneNext uint32
+	if withEOS {
+		pad := emit(&pb.FunctionOp{Op: "aten.full_like.default", Args: []*pb.OpArg{opSlotArg(1), {Kind: &pb.OpArg_IntVal{IntVal: 2}}}}, []int64{batchSize}, "int64")
+		nextTok = emit(&pb.FunctionOp{Op: "aten.where.self", Args: []*pb.OpArg{opSlotArg(3), opSlotArg(pad), opSlotArg(rawNextTok)}}, []int64{batchSize}, "int64")
+		unsqTok := emit(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(nextTok), {Kind: &pb.OpArg_IntVal{IntVal: -1}}}}, []int64{batchSize, 1}, "int64")
+		eqEOS := emit(&pb.FunctionOp{Op: "aten.eq.Tensor", Args: []*pb.OpArg{opSlotArg(unsqTok), opSlotArg(invEOS)}}, []int64{batchSize, 1}, "bool")
+		anyEOS := emit(&pb.FunctionOp{Op: "aten.any.dim", Args: []*pb.OpArg{opSlotArg(eqEOS), {Kind: &pb.OpArg_IntVal{IntVal: -1}}}}, []int64{batchSize}, "bool")
+		doneNext = emit(&pb.FunctionOp{Op: "aten.bitwise_or.Tensor", Args: []*pb.OpArg{opSlotArg(3), opSlotArg(anyEOS)}}, []int64{batchSize}, "bool")
+	} else {
+		doneNext = emit(&pb.FunctionOp{Op: "aten.clone.default", Args: []*pb.OpArg{opSlotArg(3)}}, []int64{batchSize}, "bool")
+	}
+
+	stepNext := emit(&pb.FunctionOp{Op: "aten.add.Tensor", Args: []*pb.OpArg{opSlotArg(0), {Kind: &pb.OpArg_IntVal{IntVal: 1}}}}, nil, "int64")
+	step1d := emit(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(0), {Kind: &pb.OpArg_IntVal{IntVal: 0}}}}, []int64{1}, "int64")
+	tok2d := emit(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(nextTok), {Kind: &pb.OpArg_IntVal{IntVal: 1}}}}, []int64{batchSize, 1}, "int64")
+	outNext := emit(&pb.FunctionOp{Op: "aten.index_copy.default", Args: []*pb.OpArg{opSlotArg(2), {Kind: &pb.OpArg_IntVal{IntVal: 1}}, opSlotArg(step1d), opSlotArg(tok2d)}}, []int64{batchSize, maxSteps}, "int64")
+
+	bodyOutputs := []uint32{stepNext, nextTok, outNext, doneNext}
+	if functionalKV {
+		bodyOutputs = append(bodyOutputs, kNext, vNext)
+	}
+
+	for _, s := range carried {
+		outerMeta = append(outerMeta, proto.CloneOf(outerMeta[s]))
+	}
+	return &pb.DefineFunctionRequest{
+		Name:              "test_autoregressive_while_loop",
+		NumInputs:         3,
+		BoundInputHandles: []uint64{101, 102, 103, 104, 105, 106},
+		Ops: []*pb.FunctionOp{
+			{Op: "aten.embedding.default", Args: []*pb.OpArg{opSlotArg(3), opSlotArg(0)}},
+			{Op: "aten.scalar_tensor.default", Args: []*pb.OpArg{{Kind: &pb.OpArg_IntVal{IntVal: 1}}}},
+			{Op: "aten.full.default", Args: []*pb.OpArg{intSeqOpArg([]int64{batchSize}), {Kind: &pb.OpArg_IntVal{IntVal: 3}}}},
+			{Op: "aten.full.default", Args: []*pb.OpArg{intSeqOpArg([]int64{batchSize, maxSteps}), {Kind: &pb.OpArg_IntVal{IntVal: 2}}}},
+			{Op: "aten.full.default", Args: []*pb.OpArg{intSeqOpArg([]int64{batchSize}), {Kind: &pb.OpArg_BoolVal{BoolVal: false}}}},
+			{
+				UnpackOutputs: numCarried,
+				WhileLoop: &pb.WhileLoopOp{
+					CarriedSlots:   carried,
+					InvariantSlots: invariants,
+					Cond: &pb.FunctionSubgraph{
+						NumInputs:   numInputs,
+						Ops:         condOps,
+						OutputSlots: []uint32{condOut},
+						SlotMeta:    condMeta,
+					},
+					Body: &pb.FunctionSubgraph{
+						NumInputs:   numInputs,
+						Ops:         bodyOps,
+						OutputSlots: bodyOutputs,
+						SlotMeta:    bodyMeta,
+					},
+				},
+			},
+		},
+		OutputSlots: []uint32{16},
+		SlotMeta:    outerMeta,
+	}
+}
+
+func TestSpeculativeWhileLoop_RecognizesAndSynthesizesVerifyBody(t *testing.T) {
+	t.Run("batch1_with_eos_and_sample_guard_cpu", func(t *testing.T) {
+		req := autoregressiveWhileLoopReq(1, 10, 32, true, true, false)
+		out, summary := rewriteDefineFunctionForDevice(req, "cpu")
+		if out == req {
+			t.Fatalf("expected speculative rewrite to attach plan, got unchanged request")
+		}
+		plan := firstSpeculativePlan(out.GetOps())
+		if plan == nil {
+			t.Fatalf("expected WhileLoopSpeculationPlan, summary=%v", summary)
+		}
+		if plan.GetMaxDraftDepth() != 4 || plan.GetInitialDraftDepth() != 3 {
+			t.Fatalf("depths = (%d, %d), want (4, 3)", plan.GetMaxDraftDepth(), plan.GetInitialDraftDepth())
+		}
+		if !plan.GetHasPromptSlot() || plan.GetPromptOuterSlot() != 0 {
+			t.Fatalf("prompt slot = (%v, %d), want (true, 0)", plan.GetHasPromptSlot(), plan.GetPromptOuterSlot())
+		}
+		if !plan.GetHasEos() || plan.GetPadTokenId() != 2 || plan.GetPositionOffset() != 3 || plan.GetMaxSteps() != 10 || plan.GetMaxCacheLen() != 32 {
+			t.Fatalf("unexpected plan metadata: eos=%v pad=%d posOff=%d maxSteps=%d maxCache=%d",
+				plan.GetHasEos(), plan.GetPadTokenId(), plan.GetPositionOffset(), plan.GetMaxSteps(), plan.GetMaxCacheLen())
+		}
+		if plan.GetSampleGuard() == nil || len(plan.GetSampleGuard().GetOps()) != 2 {
+			t.Fatalf("expected 2-op sample_guard subgraph, got %v", plan.GetSampleGuard())
+		}
+		vb := plan.GetVerifyBody()
+		if vb == nil || len(vb.GetOutputSlots()) != 1 {
+			t.Fatalf("unexpected verify_body outputs: %v", vb.GetOutputSlots())
+		}
+		// Verify input 0 is [1, 5], input 1 is [5], and output 0 is [1, 5] int64.
+		if got := vb.GetSlotMeta()[0].GetShape(); len(got) != 2 || got[0] != 1 || got[1] != 5 {
+			t.Fatalf("verify input 0 shape = %v, want [1 5]", got)
+		}
+		if got := vb.GetSlotMeta()[1].GetShape(); len(got) != 1 || got[0] != 5 {
+			t.Fatalf("verify input 1 shape = %v, want [5]", got)
+		}
+		outMeta := vb.GetSlotMeta()[vb.GetOutputSlots()[0]]
+		if got := outMeta.GetShape(); len(got) != 2 || got[0] != 1 || got[1] != 5 || outMeta.GetDtype() != "int64" {
+			t.Fatalf("verify output 0 meta = %v, want [1 5] int64", outMeta)
+		}
+	})
+
+	t.Run("batch2_functional_kv_composes_with_cuda_donation", func(t *testing.T) {
+		req := autoregressiveWhileLoopReq(2, 8, 24, false, false, true)
+		out, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+		plan := firstSpeculativePlan(out.GetOps())
+		if plan == nil {
+			t.Fatalf("expected speculative plan on CUDA, summary=%v", summary)
+		}
+		if plan.GetHasEos() || !plan.GetHasDoneCarried() {
+			t.Fatalf("expected has_eos=false has_done_carried=true, got (%v, %v)", plan.GetHasEos(), plan.GetHasDoneCarried())
+		}
+		if !plan.GetOutputTokensInplace() {
+			t.Fatalf("expected output_tokens_inplace=true after CUDA buffer donation")
+		}
+		if len(plan.GetVerifyCarriedIndices()) != 2 {
+			t.Fatalf("verify_carried_indices = %v, want 2 carried KV slots", plan.GetVerifyCarriedIndices())
+		}
+		if plan.GetMaxDraftDepth() != 3 {
+			t.Fatalf("batch2 max_draft_depth = %d, want 3 (W=4)", plan.GetMaxDraftDepth())
+		}
+	})
+}
+
+func TestSpeculativeWhileLoop_FailsClosed(t *testing.T) {
+	t.Run("high_batch_skips_speculation", func(t *testing.T) {
+		req := autoregressiveWhileLoopReq(8, 10, 32, true, true, false)
+		out, _ := rewriteDefineFunctionForDevice(req, "cuda:0")
+		if firstSpeculativePlan(out.GetOps()) != nil {
+			t.Fatalf("expected batch=8 to skip speculation")
+		}
+	})
+
+	t.Run("tpu_device_skips_speculation", func(t *testing.T) {
+		req := autoregressiveWhileLoopReq(1, 10, 32, true, true, false)
+		out, _ := rewriteDefineFunctionForDevice(req, "tpu:0")
+		if firstSpeculativePlan(out.GetOps()) != nil {
+			t.Fatalf("expected TPU device to skip host-driven speculation")
+		}
+	})
+
+	t.Run("non_kv_inplace_mutation_fails_closed", func(t *testing.T) {
+		req := autoregressiveWhileLoopReq(1, 10, 32, false, false, false)
+		wl := req.Ops[5].WhileLoop
+		// Add an in-place scalar counter mutation (like _ScriptedLM.decode_steps.add_(1) or recurrent conv state).
+		wl.Body.Ops = append(wl.Body.Ops, &pb.FunctionOp{
+			Op:   "aten.add_.Tensor",
+			Args: []*pb.OpArg{opSlotArg(0), {Kind: &pb.OpArg_IntVal{IntVal: 1}}},
+		})
+		wl.Body.SlotMeta = append(wl.Body.SlotMeta, &pb.SlotMeta{Dtype: "int64"})
+		out, _ := rewriteDefineFunctionForDevice(req, "cpu")
+		if firstSpeculativePlan(out.GetOps()) != nil {
+			t.Fatalf("expected non-KV in-place mutation to fail closed")
+		}
+	})
+
+	t.Run("is_causal_true_over_static_kv_fails_closed", func(t *testing.T) {
+		req := autoregressiveWhileLoopReq(1, 10, 32, false, false, false)
+		wl := req.Ops[5].WhileLoop
+		for _, op := range wl.Body.Ops {
+			if op.GetOp() == "aten.scaled_dot_product_attention.default" {
+				op.Kwargs = []*pb.NamedOpArg{{Name: "is_causal", Value: &pb.OpArg{Kind: &pb.OpArg_BoolVal{BoolVal: true}}}}
+			}
+		}
+		out, _ := rewriteDefineFunctionForDevice(req, "cpu")
+		if firstSpeculativePlan(out.GetOps()) != nil {
+			t.Fatalf("expected is_causal=True over static KV cache to fail closed")
+		}
+	})
+}
+
+func TestSpeculativeLoopController_AdaptiveDepthAndBackoff(t *testing.T) {
+	var ctrl speculativeLoopController
+	ctrl.register("s1", 42, 4, 3)
+
+	if d, ok := ctrl.chooseDepth("s1", 42); !ok || d != 3 {
+		t.Fatalf("initial chooseDepth = (%d, %v), want (3, true)", d, ok)
+	}
+
+	// High acceptance keeps full depth (upgrades from 3 -> 4).
+	dec, ok := ctrl.observe("s1", 42, &pb.SpeculationRunStats{
+		DecodeSteps:        10,
+		DraftedByPosition:  []int64{10, 10, 10, 10},
+		AcceptedByPosition: []int64{10, 10, 10, 10},
+		VerifyStepCount:    10,
+		VerifyStepTotalMs:  10.5,
+		DraftStepTotalMs:   0.1,
+		ActiveDepth:        3,
+	})
+	if !ok || dec.Depth != 4 {
+		t.Fatalf("high acceptance observe = (%+v, %v), want depth 4", dec, ok)
+	}
+	if d, ok := ctrl.chooseDepth("s1", 42); !ok || d != 4 {
+		t.Fatalf("chooseDepth after high acceptance = (%d, %v), want (4, true)", d, ok)
+	}
+
+	// Zero acceptance backs off immediately to depth 0.
+	ctrl.register("s1", 43, 3, 3)
+	dec0, ok := ctrl.observe("s1", 43, &pb.SpeculationRunStats{
+		DecodeSteps:        12,
+		DraftedByPosition:  []int64{12, 12, 12},
+		AcceptedByPosition: []int64{0, 0, 0},
+		BaseStepCount:      2,
+		BaseStepTotalMs:    2.0,
+		VerifyStepCount:    10,
+		VerifyStepTotalMs:  12.0,
+		DraftStepTotalMs:   0.2,
+		ActiveDepth:        3,
+	})
+	if !ok || dec0.Depth != 0 {
+		t.Fatalf("zero acceptance observe = (%+v, %v), want depth 0", dec0, ok)
+	}
+	if d, ok := ctrl.chooseDepth("s1", 43); !ok || d != 0 {
+		t.Fatalf("chooseDepth after zero acceptance = (%d, %v), want (0, true)", d, ok)
+	}
+
+	// Depth-0 calls stay disabled until speculativeProbeInterval, then re-probe.
+	for range speculativeProbeInterval {
+		ctrl.observe("s1", 43, &pb.SpeculationRunStats{ActiveDepth: 0})
+	}
+	if d, ok := ctrl.chooseDepth("s1", 43); !ok || d != 3 {
+		t.Fatalf("chooseDepth after probe interval = (%d, %v), want (3, true)", d, ok)
+	}
+
+	// Cleanup via forgetFunctions and forgetSession.
+	ctrl.forgetFunctions("s1", []uint64{42})
+	if _, ok := ctrl.chooseDepth("s1", 42); ok {
+		t.Fatalf("expected handle 42 forgotten")
+	}
+	ctrl.forgetSession("s1")
+	if _, ok := ctrl.chooseDepth("s1", 43); ok {
+		t.Fatalf("expected session s1 forgotten")
+	}
+}
+
+func TestTensorWorker_WhileLoopSpeculativeDecode(t *testing.T) {
+	traceDir := t.TempDir()
+	pyBin, pyPath, routerAddr := startRouterWithRealWorkerAndTrace(t, "import torch_vxpu, vxpu.remote_compile, vxpu.models.generate, vxpu.models.qwen2_5", traceDir)
+	reqDevice := os.Getenv("VXPU_TEST_DEVICE")
+
+	const decodeScript = `
+import sys, torch, torch_vxpu
+from vxpu import remote_compile, worker_pb2
+from vxpu.models import generate, qwen2_5
+
+router_addr, req_device = sys.argv[1], sys.argv[2]
+target_device = req_device if req_device else "cpu"
+
+def get_stats(sess):
+    return sess._stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sess.session_id))
+
+def build_transition_qwen(transitions: dict[int, int], vocab_size: int = 32) -> qwen2_5.Qwen2_5ForCausalLM:
+    """Real Qwen2_5ForCausalLM whose residual stream encodes exact deterministic token transitions."""
+    cfg = qwen2_5.Qwen2_5Config(
+        vocab_size=vocab_size, hidden_size=vocab_size, intermediate_size=vocab_size,
+        num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1,
+        tie_word_embeddings=False, dtype=torch.float32,
+    )
+    m = qwen2_5.Qwen2_5ForCausalLM(cfg).eval()
+    with torch.no_grad():
+        for p in m.parameters():
+            p.zero_()
+        m.model.embed_tokens.weight.copy_(torch.eye(vocab_size, dtype=torch.float32))
+        m.model.norm.weight.fill_(1.0)
+        for src, dst in transitions.items():
+            m.lm_head.weight[dst, src] = 10.0
+    return m
+
+def build_random_qwen(seed: int = 13, vocab_size: int = 32) -> qwen2_5.Qwen2_5ForCausalLM:
+    torch.manual_seed(seed)
+    cfg = qwen2_5.Qwen2_5Config(
+        vocab_size=vocab_size, hidden_size=16, intermediate_size=32,
+        num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1,
+        tie_word_embeddings=False, dtype=torch.float32,
+    )
+    return qwen2_5.Qwen2_5ForCausalLM(cfg).eval()
+
+def run_local(model, prompt, max_new_tokens, eos_ids, do_sample=False, attn_mask=None):
+    cache = model.allocate_cache(prompt.shape[0], 32)
+    dec = generate.WhileLoopDecoder(model, cache, max_new_tokens=max_new_tokens, eos_token_ids=eos_ids)
+    with torch.no_grad():
+        return dec(prompt, torch.tensor(do_sample), torch.tensor(1.0), attn_mask)
+
+compile_backend = remote_compile.make_backend(compile=False)
+with torch_vxpu.connect(router_addr, device=target_device) as sess:
+    # 1. High-acceptance repeating cycle + early EOS inside a draft batch.
+    # Cycle: 3->4->5->6->7->8->2(EOS). Prompt [3, 4, 5, 6, 7, 8, 2, 9, 3] seeds exact continuation.
+    trans_eos = {3: 4, 4: 5, 5: 6, 6: 7, 7: 8, 8: 2, 2: 2, 9: 3}
+    ref_m1 = build_transition_qwen(trans_eos)
+    prompt1 = torch.tensor([[3, 4, 5, 6, 7, 8, 2, 9, 3]], dtype=torch.long)
+    want1 = run_local(ref_m1, prompt1, max_new_tokens=10, eos_ids=(2,))
+
+    rem_m1 = build_transition_qwen(trans_eos).to("vxpu")
+    cache1 = rem_m1.allocate_cache(1, 32)
+    dec1 = generate.WhileLoopDecoder(rem_m1, cache1, max_new_tokens=10, eos_token_ids=(2,))
+    comp1 = torch.compile(dec1, backend=compile_backend, fullgraph=True, dynamic=False)
+    with torch.no_grad():
+        got1 = comp1(prompt1.to("vxpu"), torch.tensor(False, device="vxpu"), torch.tensor(1.0, device="vxpu")).cpu()
+    assert torch.equal(got1, want1), f"EOS cycle parity mismatch: got={got1.tolist()} want={want1.tolist()}"
+    st1 = get_stats(sess)
+    spec_fns1 = [f for f in st1.functions if f.HasField("speculation") and f.speculation.verify_step_count > 0]
+    assert spec_fns1, f"expected speculative verify steps on high-acceptance cycle, stats={st1.functions}"
+    assert spec_fns1[-1].speculation.accepted_by_position[0] > 0, f"expected accepted drafts, got {spec_fns1[-1].speculation}"
+    assert spec_fns1[-1].speculation.decode_steps < 6, f"expected fewer decode steps than 6 tokens, got {spec_fns1[-1].speculation}"
+
+    # 2. Runtime sampling fail-closed (do_sample=True must fall back cleanly to un-speculated loop).
+    prev_verify = spec_fns1[-1].speculation.verify_step_count
+    with torch.no_grad():
+        got_sample = comp1(prompt1.to("vxpu"), torch.tensor(True, device="vxpu"), torch.tensor(0.8, device="vxpu")).cpu()
+    assert got_sample.shape == want1.shape
+    st_after_sample = get_stats(sess)
+    fn_after_sample = [f for f in st_after_sample.functions if f.handle == spec_fns1[-1].handle][0]
+    assert fn_after_sample.speculation.verify_step_count == prev_verify, "do_sample=True must not run verify_body"
+
+    # 3. Full non-zero-attention Qwen2_5ForCausalLM parity with rejection/rewind & B=2 left-padded.
+    ref_rand = build_random_qwen(seed=19)
+    prompt_b2 = torch.tensor([[0, 5, 6, 7, 5, 6], [3, 4, 5, 6, 3, 4]], dtype=torch.long)
+    mask_b2 = torch.tensor([[0, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1]], dtype=torch.long)
+    want_b2 = run_local(ref_rand, prompt_b2, max_new_tokens=8, eos_ids=(), attn_mask=mask_b2)
+    rem_rand = build_random_qwen(seed=19).to("vxpu")
+    cache_b2 = rem_rand.allocate_cache(2, 32)
+    dec_b2 = generate.WhileLoopDecoder(rem_rand, cache_b2, max_new_tokens=8, eos_token_ids=())
+    comp_b2 = torch.compile(dec_b2, backend=compile_backend, fullgraph=True, dynamic=False)
+    with torch.no_grad():
+        got_b2 = comp_b2(
+            prompt_b2.to("vxpu"),
+            torch.tensor(False, device="vxpu"),
+            torch.tensor(1.0, device="vxpu"),
+            mask_b2.to("vxpu"),
+        ).cpu()
+    assert torch.equal(got_b2, want_b2), f"B=2 random Qwen2.5 parity mismatch: got={got_b2.tolist()} want={want_b2.tolist()}"
+
+    # 4. Zero-acceptance workload triggers dynamic Go backoff to K=0 on Call 2.
+    # Model cycles 10->11->12->13->14->15->16->17->18->19, while prompt repeats each token
+    # followed by a WRONG continuation (10->25, 11->25, ...), forcing n-gram drafts that always reject!
+    trans_zero = {i: i + 1 for i in range(10, 22)}
+    ref_zero = build_transition_qwen(trans_zero)
+    prompt_zero = torch.tensor([[10, 25, 11, 25, 12, 25, 13, 25, 14, 25, 15, 25, 10]], dtype=torch.long)
+    want_zero = run_local(ref_zero, prompt_zero, max_new_tokens=7, eos_ids=())
+    rem_zero = build_transition_qwen(trans_zero).to("vxpu")
+    cache_zero = rem_zero.allocate_cache(1, 32)
+    dec_zero = generate.WhileLoopDecoder(rem_zero, cache_zero, max_new_tokens=7, eos_token_ids=())
+    comp_zero = torch.compile(dec_zero, backend=compile_backend, fullgraph=True, dynamic=False)
+    with torch.no_grad():
+        got_z1 = comp_zero(prompt_zero.to("vxpu"), torch.tensor(False, device="vxpu"), torch.tensor(1.0, device="vxpu")).cpu()
+    assert torch.equal(got_z1, want_zero), f"zero-accept call1 mismatch: got={got_z1.tolist()} want={want_zero.tolist()}"
+    st_z1 = get_stats(sess)
+    z_fn1 = [f for f in st_z1.functions if f.HasField("speculation")][-1]
+    assert z_fn1.speculation.verify_step_count > 0, f"call1 should probe verify_body, got {z_fn1.speculation}"
+    assert sum(z_fn1.speculation.accepted_by_position) == 0, f"expected 0 accepted drafts on adversarial prompt, got {z_fn1.speculation}"
+    v_after_c1 = z_fn1.speculation.verify_step_count
+
+    # Call 2: Go router must now send speculation_depth=0 -> ZERO additional verify steps!
+    with torch.no_grad():
+        got_z2 = comp_zero(prompt_zero.to("vxpu"), torch.tensor(False, device="vxpu"), torch.tensor(1.0, device="vxpu")).cpu()
+    assert torch.equal(got_z2, want_zero), f"zero-accept call2 mismatch: got={got_z2.tolist()} want={want_zero.tolist()}"
+    st_z2 = get_stats(sess)
+    z_fn2 = [f for f in st_z2.functions if f.handle == z_fn1.handle][0]
+    assert z_fn2.speculation.active_depth == 0, f"expected Go backoff to active_depth=0 on call2, got {z_fn2.speculation}"
+    assert z_fn2.speculation.verify_step_count == v_after_c1, (
+        f"expected zero additional verify steps after backoff, got {z_fn2.speculation.verify_step_count} vs {v_after_c1}"
+    )
+
+print(f"SPECULATIVE_WHILE_LOOP_OK device={target_device}")
+`
+
+	cmd := exec.CommandContext(t.Context(), pyBin, "-c", decodeScript, routerAddr, reqDevice)
+	cmd.Env = append(envWithoutCUDA(os.Environ()), "PYTHONPATH="+pyPath, "PYTHONDONTWRITEBYTECODE=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("python speculative while_loop integration test failed: %v\n%s", err, string(out))
+	}
+	t.Logf("%s", strings.TrimSpace(string(out)))
+
+	loopArtifact := readLoopTraceArtifact(t, traceDir)
+	foundSpecRule := false
+	for _, r := range loopArtifact.GetRewrites() {
+		if r.GetRule() == whileLoopSpeculationRuleName && r.GetAppliedCount() == 1 {
+			foundSpecRule = true
+		}
+	}
+	if !foundSpecRule {
+		t.Fatalf("router trace rewrites = %v, want %s=1", loopArtifact.GetRewrites(), whileLoopSpeculationRuleName)
+	}
+	if firstSpeculativePlan(loopArtifact.GetPostRewrite().GetOps()) == nil {
+		t.Fatalf("expected post-rewrite trace artifact to carry WhileLoopSpeculationPlan")
+	}
+}
