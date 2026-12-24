@@ -332,7 +332,7 @@ func (s *Server) pruneWorkerSessionsForEndpoint(ctx context.Context, agentHost, 
 		return true
 	})
 	for _, sid := range dropped {
-		s.releaseFunctionTraceSession(sid)
+		s.releaseSessionState(sid)
 		s.deleteWorkerSessionCR(ctx, sid)
 	}
 }

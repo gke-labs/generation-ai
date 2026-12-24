@@ -327,16 +327,23 @@ func (s *Server) persistWorkerSession(ctx context.Context, sessionID string, ses
 	return nil
 }
 
-func (s *Server) releaseFunctionTraceSession(sessionID string) {
+func (s *Server) releaseSessionState(sessionID string) {
 	if tracer := s.functionTracer.Load(); tracer != nil {
 		tracer.releaseSession(sessionID)
 	}
+	s.speculativeLoops.forgetSession(sessionID)
+}
+
+func (s *Server) releaseSessionStatePrefix(prefix string) {
+	if tracer := s.functionTracer.Load(); tracer != nil {
+		tracer.releaseSessionPrefix(prefix)
+	}
+	s.speculativeLoops.forgetSessionPrefix(prefix)
 }
 
 func (s *Server) deleteCachedWorkerSession(sessionID string) {
 	s.workerSessions.Delete(sessionID)
-	s.releaseFunctionTraceSession(sessionID)
-	s.speculativeLoops.forgetSession(sessionID)
+	s.releaseSessionState(sessionID)
 }
 
 // deleteWorkerSession removes sessionID from memory and deletes its CRD object.
@@ -750,7 +757,7 @@ func (s *Server) reconcileWorkerSessions(ctx context.Context) error {
 		return false
 	})
 	for _, sid := range evicted {
-		s.releaseFunctionTraceSession(sid)
+		s.releaseSessionState(sid)
 	}
 	s.pruneStaleWorkerEndpoints(ctx, pods)
 	return nil
