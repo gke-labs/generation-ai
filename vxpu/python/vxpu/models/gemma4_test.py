@@ -332,6 +332,65 @@ class Gemma4Test(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "config is required"):
             gemma4.load_gemma4_from_hf({})
 
+        default_rope_cfg = gemma4.Gemma4Config.from_dict({
+            "model_type": "gemma4_text",
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "global_head_dim": 32,
+            "layer_types": ["sliding_attention", "full_attention"],
+            "rope_parameters": {
+                "full_attention": {"rope_type": "default", "rope_theta": 1000000.0},
+            },
+        })
+        self.assertEqual(default_rope_cfg.full_rope_type, "default")
+        self.assertEqual(default_rope_cfg.full_partial_rotary_factor, 1.0)
+        rotary = gemma4.Gemma4RotaryEmbedding(default_rope_cfg)
+        self.assertEqual(rotary.full_inv_freq.shape, (16,))
+
+        linear_rope_cfg = gemma4.Gemma4Config.from_dict({
+            "model_type": "gemma4_text",
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "global_head_dim": 32,
+            "layer_types": ["sliding_attention", "full_attention"],
+            "rope_parameters": {
+                "full_attention": {"rope_type": "linear", "rope_theta": 1000000.0, "factor": 2.0},
+            },
+        })
+        self.assertEqual(linear_rope_cfg.full_partial_rotary_factor, 1.0)
+
+        explicit_partial_cfg = gemma4.Gemma4Config.from_dict({
+            "model_type": "gemma4_text",
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "global_head_dim": 32,
+            "layer_types": ["sliding_attention", "full_attention"],
+            "rope_parameters": {
+                "full_attention": {"rope_type": "default", "rope_theta": 1000000.0, "partial_rotary_factor": 0.5},
+            },
+        })
+        self.assertEqual(explicit_partial_cfg.full_partial_rotary_factor, 0.5)
+
+        prop_rope_cfg = gemma4.Gemma4Config.from_dict({
+            "model_type": "gemma4_text",
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "global_head_dim": 32,
+            "layer_types": ["sliding_attention", "full_attention"],
+            "rope_parameters": {
+                "full_attention": {"rope_type": "proportional", "rope_theta": 1000000.0},
+            },
+        })
+        self.assertEqual(prop_rope_cfg.full_partial_rotary_factor, 0.25)
+
     def test_torch_compile_fullgraph_dense_and_moe(self) -> None:
         for name, cfg in (("dense_ple", _tiny_dense_config()), ("moe", _tiny_moe_config())):
             with self.subTest(variant=name):

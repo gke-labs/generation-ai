@@ -288,6 +288,13 @@ class Gemma4Config:
         softcap_val = tc.get("final_logit_softcapping")
         pad_val = tc["pad_token_id"] if "pad_token_id" in tc else raw.get("pad_token_id", cls.pad_token_id)
 
+        full_rope_type = str(f_rope.get("rope_type", f_rope.get("type", tc.get("full_rope_type", cls.full_rope_type))))
+        default_full_partial = cls.full_partial_rotary_factor if full_rope_type == "proportional" else 1.0
+        full_partial_val = f_rope.get("partial_rotary_factor")
+        if full_partial_val is None:
+            full_partial_val = tc.get("full_partial_rotary_factor")
+        full_partial_rotary_factor = float(full_partial_val) if full_partial_val is not None else default_full_partial
+
         return cls(
             vocab_size=int(tc.get("vocab_size", cls.vocab_size)),
             hidden_size=int(tc.get("hidden_size", cls.hidden_size)),
@@ -306,10 +313,8 @@ class Gemma4Config:
             sliding_rope_type=str(s_rope.get("rope_type", s_rope.get("type", tc.get("sliding_rope_type", cls.sliding_rope_type)))),
             sliding_rope_factor=float(s_rope.get("factor", tc.get("sliding_rope_factor", cls.sliding_rope_factor))),
             full_rope_theta=float(f_rope.get("rope_theta", tc.get("full_rope_theta", cls.full_rope_theta))),
-            full_rope_type=str(f_rope.get("rope_type", f_rope.get("type", tc.get("full_rope_type", cls.full_rope_type)))),
-            full_partial_rotary_factor=float(
-                f_rope.get("partial_rotary_factor", tc.get("full_partial_rotary_factor", cls.full_partial_rotary_factor))
-            ),
+            full_rope_type=full_rope_type,
+            full_partial_rotary_factor=full_partial_rotary_factor,
             full_rope_factor=float(f_rope.get("factor", tc.get("full_rope_factor", cls.full_rope_factor))),
             attention_bias=bool(tc.get("attention_bias", cls.attention_bias)),
             attention_k_eq_v=bool(tc.get("attention_k_eq_v", cls.attention_k_eq_v)),
