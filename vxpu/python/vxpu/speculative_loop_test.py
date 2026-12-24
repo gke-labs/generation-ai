@@ -22,7 +22,7 @@ import unittest
 
 import torch
 
-from vxpu import speculative_loop, worker_memory, worker_pb2
+from vxpu import speculative_loop, worker_memory, worker_pb2, worker_server, worker_stats
 
 
 class _FakeSubgraph:
@@ -342,6 +342,155 @@ class SpeculativeLoopTest(unittest.TestCase):
         self.assertEqual(dst.verify_step_count, 5)
         self.assertAlmostEqual(dst.verify_step_total_ms, 3.5)
         self.assertEqual(dst.active_depth, 3)
+
+    def test_passthrough_done_preserved_without_eos_and_snapshots_recorded(self) -> None:
+        # Incoming done=[True, False] with has_done=True and has_eos=False must stay [True, False].
+        def run_body(
+            inputs: Sequence[worker_memory.ResidentTensor],
+        ) -> list[worker_memory.ResidentTensor]:
+            step, cur_tok, out_tokens, done = (x.tensor for x in inputs)
+            nxt = cur_tok + 1
+            out_next = out_tokens.index_copy(1, step.unsqueeze(0), nxt.unsqueeze(1))
+            return [_rt(step + 1), _rt(nxt), _rt(out_next), _rt(done.clone())]
+
+        def run_verify(
+            inputs: Sequence[worker_memory.ResidentTensor],
+        ) -> list[worker_memory.ResidentTensor]:
+            return [_rt(inputs[0].tensor + 1)]
+
+        body_sub = _FakeSubgraph(run_body)
+        verify_sub = _FakeSubgraph(run_verify)
+        spec: speculative_loop.CompiledWhileLoopSpeculation[object] = (
+            speculative_loop.CompiledWhileLoopSpeculation(
+                verify_body=verify_sub,
+                sample_guard=None,
+                max_draft_depth=2,
+                initial_draft_depth=2,
+                max_ngram_order=3,
+                step_idx=0,
+                tok_idx=1,
+                out_tokens_idx=2,
+                has_done=True,
+                done_idx=3,
+                position_offset=0,
+                max_steps=5,
+                max_cache_len=16,
+                pad_token_id=0,
+                has_eos=False,
+                eos_inv_idx=0,
+                prompt_outer_slot=0,
+                verify_carried_indices=(),
+                verify_invariant_indices=(),
+                output_tokens_inplace=False,
+                pos_dtype=torch.int64,
+            )
+        )
+        # Prompt seeds drafts on step 1 (verify), then step 4 hits remaining_steps=1 (base fallback).
+        prompt = torch.tensor([[3, 4, 5, 6], [10, 11, 12, 13]], dtype=torch.int64)
+        carried = [
+            _rt(torch.tensor(1, dtype=torch.int64)),
+            _rt(torch.tensor([3, 10], dtype=torch.int64)),
+            _rt(torch.zeros((2, 5), dtype=torch.int64)),
+            _rt(torch.tensor([True, False], dtype=torch.bool)),
+        ]
+        recorded: list[
+            tuple[
+                Sequence[worker_memory.ResidentTensor] | None,
+                Sequence[worker_memory.ResidentTensor] | None,
+            ]
+        ] = []
+
+        got, _ = speculative_loop.execute_speculative_while_loop(
+            spec,
+            body_sub,
+            carried,
+            (),
+            prompt,
+            0,
+            None,
+            None,
+            None,
+            lambda: carried,
+            record_snapshots=lambda b_in, v_in: recorded.append((b_in, v_in)),
+        )
+        self.assertTrue(torch.equal(got[3].tensor, torch.tensor([True, False], dtype=torch.bool)))
+        self.assertEqual(len(recorded), 1)
+        self.assertIsNotNone(recorded[0][0])
+        self.assertIsNotNone(recorded[0][1])
+
+    def test_while_loop_compile_outcome_includes_verify_body(self) -> None:
+        def _empty_fn(name: str) -> worker_server._CompiledFunction:  # pyright: ignore[reportPrivateUsage]
+            return worker_server._CompiledFunction(  # pyright: ignore[reportPrivateUsage]
+                name=name,
+                num_inputs=1,
+                ops=(),
+                output_slots=(0,),
+                num_slots=1,
+                device=torch.device("cpu"),
+            )
+
+        cond_fn = _empty_fn("cond")
+        body_fn = _empty_fn("body")
+        verify_fn = _empty_fn("verify")
+        cond_fn._record_compiled("inductor")  # pyright: ignore[reportPrivateUsage]
+        body_fn._record_compiled("inductor")  # pyright: ignore[reportPrivateUsage]
+        verify_fn._compile_outcome = worker_stats.CompileOutcome(  # pyright: ignore[reportPrivateUsage]
+            worker_stats.CompileStatus.UNCOMPILED, "inductor"
+        )
+
+        spec = speculative_loop.CompiledWhileLoopSpeculation(
+            verify_body=verify_fn,
+            sample_guard=None,
+            max_draft_depth=2,
+            initial_draft_depth=2,
+            max_ngram_order=3,
+            step_idx=0,
+            tok_idx=0,
+            out_tokens_idx=0,
+            has_done=False,
+            done_idx=0,
+            position_offset=0,
+            max_steps=4,
+            max_cache_len=8,
+            pad_token_id=0,
+            has_eos=False,
+            eos_inv_idx=0,
+            prompt_outer_slot=None,
+            verify_carried_indices=(),
+            verify_invariant_indices=(),
+            output_tokens_inplace=False,
+            pos_dtype=torch.int64,
+        )
+        wl_op = worker_server._CompiledOp(  # pyright: ignore[reportPrivateUsage]
+            op_name="",
+            fn=None,
+            args=(),
+            kwargs=(),
+            output_start=1,
+            unpack_outputs=1,
+            while_loop=worker_server._CompiledWhileLoop(  # pyright: ignore[reportPrivateUsage]
+                cond=cond_fn,
+                body=body_fn,
+                carried_slots=(0,),
+                invariant_slots=(),
+                max_iterations=0,
+                speculation=spec,
+            ),
+        )
+        parent = worker_server._CompiledFunction(  # pyright: ignore[reportPrivateUsage]
+            name="parent",
+            num_inputs=1,
+            ops=(wl_op,),
+            output_slots=(1,),
+            num_slots=2,
+            device=torch.device("cpu"),
+        )
+        parent._compiled_while_subgraphs = True  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(parent.compile_outcome.status, worker_stats.CompileStatus.UNCOMPILED)
+
+        verify_fn.record_eager_fallback("inductor", "verify boom")
+        self.assertEqual(parent.compile_outcome.status, worker_stats.CompileStatus.EAGER_FALLBACK)
+        self.assertIn("verify boom", parent.compile_outcome.error)
 
 
 if __name__ == "__main__":

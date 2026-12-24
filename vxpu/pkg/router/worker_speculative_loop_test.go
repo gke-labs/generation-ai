@@ -291,6 +291,22 @@ func TestSpeculativeWhileLoop_RecognizesAndSynthesizesVerifyBody(t *testing.T) {
 			t.Fatalf("batch2 max_draft_depth = %d, want 3 (W=4)", plan.GetMaxDraftDepth())
 		}
 	})
+
+	t.Run("view_with_kwarg_size_widens_without_panic", func(t *testing.T) {
+		req := autoregressiveWhileLoopReq(1, 10, 32, false, false, false)
+		wl := req.Ops[5].WhileLoop
+		for _, op := range wl.Body.Ops {
+			if op.GetOp() == "aten.view.default" && len(op.GetArgs()) == 2 {
+				op.Kwargs = append(op.Kwargs, &pb.NamedOpArg{Name: "size", Value: op.Args[1]})
+				op.Args = op.Args[:1]
+				break
+			}
+		}
+		out, _ := rewriteDefineFunctionForDevice(req, "cpu")
+		if firstSpeculativePlan(out.GetOps()) == nil {
+			t.Fatalf("expected view with kwarg size to widen cleanly")
+		}
+	})
 }
 
 func TestSpeculativeWhileLoop_FailsClosed(t *testing.T) {
@@ -336,6 +352,119 @@ func TestSpeculativeWhileLoop_FailsClosed(t *testing.T) {
 		out, _ := rewriteDefineFunctionForDevice(req, "cpu")
 		if firstSpeculativePlan(out.GetOps()) != nil {
 			t.Fatalf("expected is_causal=True over static KV cache to fail closed")
+		}
+	})
+
+	t.Run("bitwise_or_non_causal_mask_fails_closed", func(t *testing.T) {
+		req := autoregressiveWhileLoopReq(1, 10, 32, false, false, false)
+		wl := req.Ops[5].WhileLoop
+		// Insert an unguarded causal_mask | ones_mask before SDPA.
+		var sdpaIdx int
+		var oldMask uint32
+		for i, op := range wl.Body.Ops {
+			if op.GetOp() == "aten.scaled_dot_product_attention.default" {
+				sdpaIdx = i
+				oldMask = op.Kwargs[0].Value.GetValueSlot()
+				break
+			}
+		}
+		insertAt := sdpaIdx
+		newOps := make([]*pb.FunctionOp, 0, len(wl.Body.Ops)+2)
+		newOps = append(newOps, wl.Body.Ops[:insertAt]...)
+		allTrueSlot := wl.Body.NumInputs + uint32(insertAt)
+		orSlot := allTrueSlot + 1
+		newOps = append(newOps,
+			&pb.FunctionOp{Op: "aten.full.default", Args: []*pb.OpArg{intSeqOpArg([]int64{1, 1, 1, 32}), {Kind: &pb.OpArg_BoolVal{BoolVal: true}}}},
+			&pb.FunctionOp{Op: "aten.bitwise_or.Tensor", Args: []*pb.OpArg{opSlotArg(oldMask), opSlotArg(allTrueSlot)}},
+		)
+		// Shift value slots >= allTrueSlot by +2 in remaining ops and outputs.
+		shiftMap := make(map[uint32]uint32)
+		for s := uint32(0); s < uint32(len(wl.Body.SlotMeta)); s++ {
+			if s < allTrueSlot {
+				shiftMap[s] = s
+			} else {
+				shiftMap[s] = s + 2
+			}
+		}
+		for _, op := range wl.Body.Ops[insertAt:] {
+			shifted, ok := remapFunctionOp(op, shiftMap)
+			if !ok {
+				t.Fatalf("failed to shift op %s", op.GetOp())
+			}
+			if shifted.GetOp() == "aten.scaled_dot_product_attention.default" {
+				shifted.Kwargs[0].Value = opSlotArg(orSlot)
+			}
+			newOps = append(newOps, shifted)
+		}
+		newMeta := make([]*pb.SlotMeta, 0, len(wl.Body.SlotMeta)+2)
+		newMeta = append(newMeta, wl.Body.SlotMeta[:allTrueSlot]...)
+		newMeta = append(newMeta,
+			&pb.SlotMeta{Shape: []int64{1, 1, 1, 32}, Dtype: "bool"},
+			&pb.SlotMeta{Shape: []int64{1, 1, 1, 32}, Dtype: "bool"},
+		)
+		newMeta = append(newMeta, wl.Body.SlotMeta[allTrueSlot:]...)
+		for i, outS := range wl.Body.OutputSlots {
+			wl.Body.OutputSlots[i] = shiftMap[outS]
+		}
+		wl.Body.Ops = newOps
+		wl.Body.SlotMeta = newMeta
+
+		out, _ := rewriteDefineFunctionForDevice(req, "cpu")
+		if firstSpeculativePlan(out.GetOps()) != nil {
+			t.Fatalf("expected arbitrary bitwise_or attention mask to fail closed")
+		}
+	})
+
+	t.Run("argmax_with_dim_none_fails_closed", func(t *testing.T) {
+		req := autoregressiveWhileLoopReq(2, 10, 32, true, true, false)
+		wl := req.Ops[5].WhileLoop
+		for i, op := range wl.Body.Ops {
+			if op.GetOp() == "aten.argmax.default" {
+				op.Args = op.Args[:1]
+				wl.Body.SlotMeta[wl.Body.NumInputs+uint32(i)] = &pb.SlotMeta{Dtype: "int64"}
+				break
+			}
+		}
+		out, _ := rewriteDefineFunctionForDevice(req, "cpu")
+		if firstSpeculativePlan(out.GetOps()) != nil {
+			t.Fatalf("expected argmax with dim=None to fail closed")
+		}
+	})
+
+	t.Run("forward_reading_carried_done_fails_closed", func(t *testing.T) {
+		req := autoregressiveWhileLoopReq(1, 10, 32, true, false, false)
+		wl := req.Ops[5].WhileLoop
+		// Make aten.linear.default's input depend on carried done (slot 3) via add.
+		for i, op := range wl.Body.Ops {
+			if op.GetOp() == "aten.linear.default" {
+				// Replace logits3d consumer input with a dummy op reading slot 3 (done).
+				op.Args = append(op.Args, opSlotArg(3))
+				_ = i
+				break
+			}
+		}
+		out, _ := rewriteDefineFunctionForDevice(req, "cpu")
+		if firstSpeculativePlan(out.GetOps()) != nil {
+			t.Fatalf("expected forward slice reading carried done slot to fail closed")
+		}
+	})
+
+	t.Run("empty_reduction_dim_fails_closed", func(t *testing.T) {
+		op := &pb.FunctionOp{
+			Op:   "aten.amax.default",
+			Args: []*pb.OpArg{opSlotArg(0), intSeqOpArg(nil)},
+		}
+		symShapes := map[uint32]symShape{
+			0: {{symConst, 1}, {symM, 1}, {symConst, 16}},
+		}
+		if _, _, ok := widenReductionOp(op, op, symShapes); ok {
+			t.Fatalf("expected widenReductionOp with empty dim=[] to fail closed")
+		}
+	})
+
+	t.Run("remap_op_arg_rejects_unmapped_slot", func(t *testing.T) {
+		if _, ok := remapOpArg(opSlotArg(99), map[uint32]uint32{0: 0}); ok {
+			t.Fatalf("expected remapOpArg to reject unmapped ValueSlot")
 		}
 	})
 }
@@ -393,7 +522,7 @@ func TestSpeculativeLoopController_AdaptiveDepthAndBackoff(t *testing.T) {
 		t.Fatalf("chooseDepth after probe interval = (%d, %v), want (3, true)", d, ok)
 	}
 
-	// Cleanup via forgetFunctions and forgetSession.
+	// Cleanup via forgetFunctions, forgetSession, and forgetSessionPrefix.
 	ctrl.forgetFunctions("s1", []uint64{42})
 	if _, ok := ctrl.chooseDepth("s1", 42); ok {
 		t.Fatalf("expected handle 42 forgotten")
@@ -401,6 +530,32 @@ func TestSpeculativeLoopController_AdaptiveDepthAndBackoff(t *testing.T) {
 	ctrl.forgetSession("s1")
 	if _, ok := ctrl.chooseDepth("s1", 43); ok {
 		t.Fatalf("expected session s1 forgotten")
+	}
+	ctrl.register("modelA:sess1", 1, 3, 3)
+	ctrl.register("modelA:sess2", 2, 3, 3)
+	ctrl.register("modelB:sess1", 3, 3, 3)
+	ctrl.forgetSessionPrefix("modelA:")
+	if _, ok := ctrl.chooseDepth("modelA:sess1", 1); ok {
+		t.Fatalf("expected modelA:sess1 forgotten by prefix")
+	}
+	if _, ok := ctrl.chooseDepth("modelA:sess2", 2); ok {
+		t.Fatalf("expected modelA:sess2 forgotten by prefix")
+	}
+	if _, ok := ctrl.chooseDepth("modelB:sess1", 3); !ok {
+		t.Fatalf("expected modelB:sess1 preserved")
+	}
+
+	// Server-level eviction/reset paths release speculativeLoops entries.
+	srv := &Server{instanceMetrics: make(map[string]instanceLiveMetrics)}
+	srv.speculativeLoops.register("modelX:s1", 7, 3, 3)
+	srv.speculativeLoops.register("modelX:s2", 8, 3, 3)
+	srv.removeInstanceSession("modelX", "s1")
+	if _, ok := srv.speculativeLoops.chooseDepth("modelX:s1", 7); ok {
+		t.Fatalf("expected removeInstanceSession to release modelX:s1")
+	}
+	srv.resetInstanceMetrics("modelX")
+	if _, ok := srv.speculativeLoops.chooseDepth("modelX:s2", 8); ok {
+		t.Fatalf("expected resetInstanceMetrics to release modelX:s2")
 	}
 }
 
