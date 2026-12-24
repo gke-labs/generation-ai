@@ -454,7 +454,10 @@
             <td class="mono">
               {{if .StatsUnavailable}}<span class="badge phase-refused">stats unavailable</span>{{else}}<div>{{.LiveTensors}} tensors &middot; {{.LiveFunctions}} functions</div>{{if sessionTiers .Tiers}}<div class="muted">{{sessionTiers .Tiers}}</div>{{end}}{{end}}
             </td>
-            <td class="mono">{{if .StatsUnavailable}}<span class="muted">&mdash;</span>{{else if sessionFunctions .Functions}}{{sessionFunctions .Functions}}{{else}}<span class="muted">no functions called</span>{{end}}</td>
+            <td class="mono">
+              {{if .StatsUnavailable}}<span class="muted">&mdash;</span>{{else if sessionFunctions .Functions}}{{sessionFunctions .Functions}}{{else}}<span class="muted">no functions called</span>{{end}}
+              {{if $.SessionBadPlans}}{{range index $.SessionBadPlans .SessionId}}<div style="margin-top:4px;"><a class="badge phase-refused" href="{{.IssueURL}}" target="_blank" rel="noopener">Report BADPLAN{{if .Name}}: {{.Name}}{{end}}</a></div>{{end}}{{end}}
+            </td>
           </tr>
           {{end}}
         </tbody>

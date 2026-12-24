@@ -654,6 +654,7 @@ func (r resolvedWorkerSession) touch(s *Server) {
 
 func (r resolvedWorkerSession) onNotFound(ctx context.Context, s *Server, sessionID string) {
 	s.speculativeLoops.forgetSession(sessionID)
+	s.functionPlans.forgetSession(sessionID)
 	if r.isServingSession {
 		s.removeInstanceSession(r.servingModelKey, r.backendSessionID)
 		return
@@ -1033,6 +1034,7 @@ func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionReque
 		return nil, err
 	}
 	rs.touch(s)
+	s.recordDefinedFunctionPlan(sessionID, rs, fwd, rewrites, resp.GetHandle())
 	if plan := firstSpeculativePlan(fwd.GetOps()); plan != nil {
 		s.speculativeLoops.register(
 			sessionID,
@@ -1144,6 +1146,7 @@ func (s *Server) FreeFunctions(ctx context.Context, req *pb.FreeFunctionsRequest
 		return nil, err
 	}
 	s.speculativeLoops.forgetFunctions(req.GetSessionId(), req.GetHandles())
+	s.functionPlans.forgetFunctions(req.GetSessionId(), req.GetHandles())
 	return resp, nil
 }
 
