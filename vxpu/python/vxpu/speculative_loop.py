@@ -74,6 +74,10 @@ class OnlineMarkovDrafter:
     def __len__(self) -> int:
         return len(self._table)
 
+    @property
+    def max_order(self) -> int:
+        return self._max_order
+
     def clear(self) -> None:
         """Removes all learned token transitions."""
         self._table.clear()
@@ -139,7 +143,7 @@ class OnlineMarkovDrafter:
         return drafts
 
 
-@dataclass(frozen=True)
+@dataclass
 class CompiledWhileLoopSpeculation(Generic[_TSnapshots_contra]):
     """Compiled verify subgraph and planner-verified slot bindings for a WhileLoopOp."""
 
@@ -165,6 +169,7 @@ class CompiledWhileLoopSpeculation(Generic[_TSnapshots_contra]):
     output_tokens_inplace: bool
     pos_dtype: torch.dtype
     drafter: int = worker_pb2.SPECULATION_DRAFTER_NGRAM
+    markov_max_order: int = DEFAULT_MARKOV_MAX_ORDER
     markov: OnlineMarkovDrafter | None = None
 
 
@@ -178,6 +183,7 @@ class _SpecLoopState:
     histories: list[list[int]]
     drafted_by_pos: list[int]
     accepted_by_pos: list[int]
+    markov: OnlineMarkovDrafter | None = None
     decode_steps: int = 0
     base_step_count: int = 0
     base_step_total_ms: float = 0.0
@@ -224,6 +230,7 @@ def merge_speculation_stats(
     dst.verify_step_total_ms += src.verify_step_total_ms
     dst.draft_step_total_ms += src.draft_step_total_ms
     dst.active_depth = src.active_depth
+    dst.active_drafter = src.active_drafter
     max_pos = max(len(dst.drafted_by_position), len(src.drafted_by_position))
     while len(dst.drafted_by_position) < max_pos:
         dst.drafted_by_position.append(0)
@@ -313,23 +320,31 @@ def _should_skip_speculation(
     return False
 
 
-def _active_markov(
-    spec: CompiledWhileLoopSpeculation[_TSnapshots_contra],
-) -> OnlineMarkovDrafter | None:
-    if spec.drafter == worker_pb2.SPECULATION_DRAFTER_MARKOV:
-        return spec.markov
-    return None
+def _resolve_active_drafter(
+    plan_drafter: int, requested_drafter: int | None
+) -> worker_pb2.SpeculationDrafter:
+    if requested_drafter is not None and requested_drafter not in VALID_SPECULATION_DRAFTERS:
+        raise ValueError(f"unsupported speculation_drafter value {requested_drafter}")
+    chosen = (
+        plan_drafter
+        if requested_drafter is None
+        or requested_drafter == worker_pb2.SPECULATION_DRAFTER_UNSPECIFIED
+        else requested_drafter
+    )
+    if chosen == worker_pb2.SPECULATION_DRAFTER_MARKOV:
+        return worker_pb2.SPECULATION_DRAFTER_MARKOV
+    return worker_pb2.SPECULATION_DRAFTER_NGRAM
 
 
 def _propose_row_drafts(
     spec: CompiledWhileLoopSpeculation[_TSnapshots_contra],
+    markov: OnlineMarkovDrafter | None,
     history: Sequence[int],
     cap_depth: int,
 ) -> list[int]:
     drafts = propose_ngram_drafts(history, cap_depth, spec.max_ngram_order)
     if drafts:
         return drafts
-    markov = _active_markov(spec)
     if markov is None:
         return []
     return markov.propose(history, cap_depth)
@@ -353,7 +368,9 @@ def _propose_batch_drafts(
         if spec.has_eos and state.done_flags[b]:
             draft_rows.append([spec.pad_token_id] * cap_depth)
         else:
-            draft_rows.append(_propose_row_drafts(spec, state.histories[b], cap_depth))
+            draft_rows.append(
+                _propose_row_drafts(spec, state.markov, state.histories[b], cap_depth)
+            )
     active_lens = [
         len(draft_rows[b])
         for b in range(batch_size)
@@ -397,7 +414,7 @@ def _run_base_step(
         state.base_step_count += 1
     state.decode_steps += 1
     state.emitted_iters += 1
-    markov = _active_markov(spec)
+    markov = state.markov
     for b in range(batch_size):
         if not (spec.has_eos and prev_done[b]):
             tok = state.cur_tokens[b]
@@ -470,7 +487,7 @@ def _match_and_commit_verified_tokens(
         state.carried[spec.out_tokens_idx] = worker_memory.ResidentTensor(
             tensor=out_buf, read_only=False
         )
-    markov = _active_markov(spec)
+    markov = state.markov
     for j in range(num_emitted):
         for b in range(batch_size):
             if not (spec.has_eos and was_done_cols[j][b]):
@@ -573,12 +590,20 @@ def execute_speculative_while_loop(
     compiled_flag: list[bool] | None,
     deferred_snapshots: _TSnapshots_contra | None,
     run_unspeculated: Callable[[], list[worker_memory.ResidentTensor]],
+    requested_drafter: int | None = None,
 ) -> tuple[list[worker_memory.ResidentTensor], worker_pb2.SpeculationRunStats]:
     """Runs a planner-verified speculative while_loop or fails closed to run_unspeculated."""
+    active_drafter = _resolve_active_drafter(spec.drafter, requested_drafter)
     active_depth = spec.initial_draft_depth if requested_depth is None else requested_depth
     active_depth = max(0, min(active_depth, spec.max_draft_depth))
     if active_depth <= 0 or _should_skip_speculation(spec, carried, invariants, deferred_snapshots):
         return run_unspeculated(), worker_pb2.SpeculationRunStats(active_depth=0)
+
+    active_markov: OnlineMarkovDrafter | None = None
+    if active_drafter == worker_pb2.SPECULATION_DRAFTER_MARKOV:
+        if spec.markov is None:
+            spec.markov = OnlineMarkovDrafter(max_order=spec.markov_max_order)
+        active_markov = spec.markov
 
     step_t = carried[spec.step_idx].tensor
     tok_t = carried[spec.tok_idx].tensor
@@ -605,6 +630,7 @@ def execute_speculative_while_loop(
         histories=_init_histories(batch_size, step_val, cur_tokens, out_t, prompt_tensor),
         drafted_by_pos=[0] * spec.max_draft_depth,
         accepted_by_pos=[0] * spec.max_draft_depth,
+        markov=active_markov,
     )
 
     while state.step_val < spec.max_steps:
@@ -658,5 +684,6 @@ def execute_speculative_while_loop(
         verify_step_total_ms=state.verify_step_total_ms,
         draft_step_total_ms=state.draft_step_total_ms,
         active_depth=active_depth,
+        active_drafter=active_drafter,
     )
     return state.carried, stats

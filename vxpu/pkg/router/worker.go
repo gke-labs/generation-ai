@@ -1103,16 +1103,23 @@ func (s *Server) LoadCompiledFunction(ctx context.Context, req *pb.LoadCompiledF
 }
 
 // CallFunction forwards a function invocation to the session's backend worker,
-// applying the Go-selected speculation depth when the function has an active
-// speculative WhileLoopOp plan and updating acceptance tracking from returned
-// raw counts.
+// applying the Go-selected speculation depth and drafter when the function has
+// an active speculative WhileLoopOp plan and updating acceptance tracking from
+// returned raw counts.
 func (s *Server) CallFunction(ctx context.Context, req *pb.CallFunctionRequest) (*pb.CallFunctionResponse, error) {
 	sessionID := req.GetSessionId()
 	fwdReq := req
-	if req.SpeculationDepth == nil {
-		if depth, ok := s.speculativeLoops.chooseDepth(sessionID, req.GetHandle()); ok {
+	needDepth := req.SpeculationDepth == nil
+	needDrafter := req.SpeculationDrafter == nil && (needDepth || req.GetSpeculationDepth() > 0)
+	if needDepth || needDrafter {
+		if depth, drafter, ok := s.speculativeLoops.choose(sessionID, req.GetHandle()); ok {
 			fwdReq = proto.CloneOf(req)
-			fwdReq.SpeculationDepth = proto.Uint32(depth)
+			if needDepth {
+				fwdReq.SpeculationDepth = proto.Uint32(depth)
+			}
+			if needDrafter && fwdReq.GetSpeculationDepth() > 0 {
+				fwdReq.SpeculationDrafter = drafter.Enum()
+			}
 		}
 	}
 	resp, err := forwardSessionRPC(ctx, s, sessionID, fwdReq, func(r *pb.CallFunctionRequest, sid string) { r.SessionId = sid }, false, func(c pb.TensorWorkerClient, r *pb.CallFunctionRequest) (*pb.CallFunctionResponse, error) {
@@ -1124,7 +1131,7 @@ func (s *Server) CallFunction(ctx context.Context, req *pb.CallFunctionRequest) 
 	if stats := resp.GetSpeculation(); stats != nil {
 		if decision, updated := s.speculativeLoops.observe(sessionID, req.GetHandle(), stats); updated {
 			klog.FromContext(ctx).V(2).Info(
-				"Updated speculative while_loop draft depth",
+				"Updated speculative while_loop plan",
 				"session_id", sessionID,
 				"handle", req.GetHandle(),
 				"depth", decision.Depth,
@@ -1328,10 +1335,20 @@ func (s *Server) TensorStream(stream grpc.BidiStreamingServer[pb.StreamRequest, 
 				return
 			}
 			opened.rs.touch(s)
-			if call := req.GetCallFunction(); call != nil && call.SpeculationDepth == nil {
-				if depth, ok := s.speculativeLoops.chooseDepth(opened.sessionID, call.GetFunctionHandle()); ok {
-					req = proto.CloneOf(req)
-					req.GetCallFunction().SpeculationDepth = proto.Uint32(depth)
+			if call := req.GetCallFunction(); call != nil {
+				needDepth := call.SpeculationDepth == nil
+				needDrafter := call.SpeculationDrafter == nil && (needDepth || call.GetSpeculationDepth() > 0)
+				if needDepth || needDrafter {
+					if depth, drafter, ok := s.speculativeLoops.choose(opened.sessionID, call.GetFunctionHandle()); ok {
+						req = proto.CloneOf(req)
+						fwdCall := req.GetCallFunction()
+						if needDepth {
+							fwdCall.SpeculationDepth = proto.Uint32(depth)
+						}
+						if needDrafter && fwdCall.GetSpeculationDepth() > 0 {
+							fwdCall.SpeculationDrafter = drafter.Enum()
+						}
+					}
 				}
 			}
 			if sendErr := opened.backendStream.Send(req); sendErr != nil {

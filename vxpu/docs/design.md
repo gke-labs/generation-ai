@@ -1254,13 +1254,16 @@ the function. The worker verifies `K + 1` tokens in one forward pass, commits
 the longest exact greedy match while stopping cleanly on early EOS, and falls
 back to the original single-token body when `sample_guard` reports active
 sampling, when the drafter finds no match, or when `speculation_depth` is `0`.
-The worker reports only raw per-position draft counts, acceptance counts, and
-step timings in `CallFunctionResponse`, `GetSessionStats`, and `TensorStream`
-reply frames.
+The worker reports only raw per-position draft counts, acceptance counts,
+active depth and drafter, and step timings in `CallFunctionResponse`,
+`GetSessionStats`, and `TensorStream` reply frames.
 `vxpu-router` feeds those raw counts into `kernelplan.ChooseSpeculationDepth`
-in Go and injects the updated `speculation_depth` on subsequent calls so
-workloads with low acceptance automatically back off to depth `0` while
-retaining periodic probes for workload shifts.
+in Go and injects the updated `speculation_depth` and `speculation_drafter` on
+subsequent `CallFunction` and `StreamCallFunction` calls. The router starts on
+`SPECULATION_DRAFTER_NGRAM`, probes `SPECULATION_DRAFTER_MARKOV` when n-gram
+acceptance or suffix coverage is low, keeps whichever drafter delivers higher
+net throughput, and backs off to depth `0` when neither drafter beats baseline
+while retaining periodic probes for workload shifts.
 
 `TensorWorker` also loads compiled `.pt2` graph packages into the same session
 function table through `LoadCompiledFunction`. `vxpu-agent` passes its staged

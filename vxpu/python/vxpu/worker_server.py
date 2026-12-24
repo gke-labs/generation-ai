@@ -1294,6 +1294,7 @@ class _SessionFunction(Protocol):
         bound_entries: Sequence[worker_memory.ResidentTensor] = (),
         *,
         speculation_depth: int | None = None,
+        speculation_drafter: int | None = None,
         speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
     ) -> tuple[list[worker_memory.ResidentTensor], bool]: ...
 
@@ -2207,6 +2208,7 @@ class _CompiledFunction:
         update_cudagraph_snapshot: bool = True,
         deferred_snapshots: _DeferredCudagraphSnapshots | None = None,
         speculation_depth: int | None = None,
+        speculation_drafter: int | None = None,
         speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
         if (fold_plan := self.fold_plan) is not None:
@@ -2227,6 +2229,7 @@ class _CompiledFunction:
                         update_cudagraph_snapshot=update_cudagraph_snapshot,
                         deferred_snapshots=deferred_snapshots,
                         speculation_depth=speculation_depth,
+                        speculation_drafter=speculation_drafter,
                         speculation_stats=speculation_stats,
                     )
                 return execute_function(self, inputs), False
@@ -2236,6 +2239,7 @@ class _CompiledFunction:
                 update_cudagraph_snapshot=update_cudagraph_snapshot,
                 deferred_snapshots=deferred_snapshots,
                 speculation_depth=speculation_depth,
+                speculation_drafter=speculation_drafter,
                 speculation_stats=speculation_stats,
             )
         entry = self._compiled_entry
@@ -2248,6 +2252,7 @@ class _CompiledFunction:
                     update_cudagraph_snapshot=update_cudagraph_snapshot,
                     deferred_snapshots=deferred_snapshots,
                     speculation_depth=speculation_depth,
+                    speculation_drafter=speculation_drafter,
                     speculation_stats=speculation_stats,
                 )
             return execute_function(self, inputs), False
@@ -2655,6 +2660,7 @@ class _CompiledFunction:
         bound_entries: Sequence[worker_memory.ResidentTensor],
         *,
         speculation_depth: int | None = None,
+        speculation_drafter: int | None = None,
         speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
         has_bound = bool(bound_entries)
@@ -2684,6 +2690,7 @@ class _CompiledFunction:
                         self,
                         xs,
                         speculation_depth=speculation_depth,
+                        speculation_drafter=speculation_drafter,
                         speculation_stats=speculation_stats,
                     )
                 return execute_function(self, xs), False
@@ -2701,6 +2708,7 @@ class _CompiledFunction:
             input_skeys,
             res_bound,
             speculation_depth=speculation_depth,
+            speculation_drafter=speculation_drafter,
             speculation_stats=speculation_stats,
         )
 
@@ -2713,6 +2721,7 @@ class _CompiledFunction:
         bound_entries: Sequence[worker_memory.ResidentTensor] = (),
         *,
         speculation_depth: int | None = None,
+        speculation_drafter: int | None = None,
         speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
         if (fold_plan := self.fold_plan) is not None:
@@ -2724,6 +2733,7 @@ class _CompiledFunction:
                 input_skeys,
                 bound_entries,
                 speculation_depth=speculation_depth,
+                speculation_drafter=speculation_drafter,
                 speculation_stats=speculation_stats,
             )
         has_bound_cache = bool(bound_entries)
@@ -2799,6 +2809,7 @@ class _CompiledFunction:
                     before_op,
                     after_ops,
                     speculation_depth=speculation_depth,
+                    speculation_drafter=speculation_drafter,
                     speculation_stats=speculation_stats,
                 )
             return _run_function_ops(self, slots, before_op, after_ops), False
@@ -3382,9 +3393,10 @@ class _AOTIPackageFunction:
         bound_entries: Sequence[worker_memory.ResidentTensor] = (),
         *,
         speculation_depth: int | None = None,
+        speculation_drafter: int | None = None,
         speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
-        del lookahead, bound_entries, speculation_depth, speculation_stats
+        del lookahead, bound_entries, speculation_depth, speculation_drafter, speculation_stats
         return (
             _execute_all_inputs_with_prefetch(self.execute, input_handles, prefetcher, input_skeys),
             False,
@@ -3505,9 +3517,10 @@ class _XLAPackageFunction:
         bound_entries: Sequence[worker_memory.ResidentTensor] = (),
         *,
         speculation_depth: int | None = None,
+        speculation_drafter: int | None = None,
         speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
-        del lookahead, bound_entries, speculation_depth, speculation_stats
+        del lookahead, bound_entries, speculation_depth, speculation_drafter, speculation_stats
         return _execute_all_inputs_with_prefetch(
             self._execute_with_compile_info, input_handles, prefetcher, input_skeys
         )
@@ -3579,9 +3592,10 @@ class _ServingStepFunction:
         bound_entries: Sequence[worker_memory.ResidentTensor] = (),
         *,
         speculation_depth: int | None = None,
+        speculation_drafter: int | None = None,
         speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
-        del lookahead, bound_entries, speculation_depth, speculation_stats
+        del lookahead, bound_entries, speculation_depth, speculation_drafter, speculation_stats
         return (
             _execute_all_inputs_with_prefetch(self.execute, input_handles, prefetcher, input_skeys),
             False,
@@ -4873,6 +4887,7 @@ def _execute_call_function(
     build_meta: bool = True,
     bound_entries: Sequence[worker_memory.ResidentTensor] = (),
     speculation_depth: int | None = None,
+    speculation_drafter: int | None = None,
     speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
 ) -> tuple[list[worker_pb2.TensorMeta], worker_stats.OpTimer, bool]:
     """Runs one session function with lookahead prefetching, returning outputs, timer, and cold-compile flag."""
@@ -4913,6 +4928,7 @@ def _execute_call_function(
             input_skeys if can_record else None,
             bound_entries,
             speculation_depth=speculation_depth,
+            speculation_drafter=speculation_drafter,
             speculation_stats=speculation_stats,
         )
         timer.stop()
@@ -5554,6 +5570,7 @@ def _compile_while_loop_op(
             output_tokens_inplace=bool(sp.output_tokens_inplace),
             pos_dtype=pos_dtype,
             drafter=drafter,
+            markov_max_order=markov_order,
             markov=markov_drafter,
         )
 
@@ -7421,6 +7438,7 @@ def _run_while_loop_op(
     *,
     deferred_snapshots: _DeferredCudagraphSnapshots | None = None,
     speculation_depth: int | None = None,
+    speculation_drafter: int | None = None,
     speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
 ) -> list[worker_memory.ResidentTensor]:
     carried = [
@@ -7496,6 +7514,7 @@ def _run_while_loop_op(
             compiled_flag,
             deferred_snapshots,
             _run_unspeculated,
+            requested_drafter=speculation_drafter,
         )
         if deferred_snapshots is not None:
             # Always register weakref snapshots for body and verify_body from
@@ -7536,6 +7555,7 @@ def _run_function_ops_with_compile_info(
     update_cudagraph_snapshot: bool = True,
     deferred_snapshots: _DeferredCudagraphSnapshots | None = None,
     speculation_depth: int | None = None,
+    speculation_drafter: int | None = None,
     speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
 ) -> tuple[list[worker_memory.ResidentTensor], bool]:
     compiled_flag = [False]
@@ -7555,6 +7575,7 @@ def _run_function_ops_with_compile_info(
                     compiled_flag,
                     deferred_snapshots=active_deferred,
                     speculation_depth=speculation_depth,
+                    speculation_drafter=speculation_drafter,
                     speculation_stats=speculation_stats,
                 )
                 for offset, carried_entry in enumerate(final_carried):
@@ -7677,6 +7698,7 @@ def _execute_function_with_compile_info(
     update_cudagraph_snapshot: bool = True,
     deferred_snapshots: _DeferredCudagraphSnapshots | None = None,
     speculation_depth: int | None = None,
+    speculation_drafter: int | None = None,
     speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
 ) -> tuple[list[worker_memory.ResidentTensor], bool]:
     return _run_function_ops_with_compile_info(
@@ -7685,6 +7707,7 @@ def _execute_function_with_compile_info(
         update_cudagraph_snapshot=update_cudagraph_snapshot,
         deferred_snapshots=deferred_snapshots,
         speculation_depth=speculation_depth,
+        speculation_drafter=speculation_drafter,
         speculation_stats=speculation_stats,
     )
 
@@ -8899,7 +8922,16 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         output_handles: Sequence[int] = (),
         build_meta: bool = True,
         speculation_depth: int | None = None,
+        speculation_drafter: int | None = None,
     ) -> tuple[list[worker_pb2.TensorMeta], worker_pb2.SpeculationRunStats | None]:
+        if (
+            speculation_drafter is not None
+            and speculation_drafter not in speculative_loop.VALID_SPECULATION_DRAFTERS
+        ):
+            raise _RPCError(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"unsupported speculation_drafter value {speculation_drafter}",
+            )
         fn = session.functions.get(function_handle)
         if fn is None:
             raise _RPCError(
@@ -8976,6 +9008,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                         build_meta=build_meta,
                         bound_entries=bound_entries,
                         speculation_depth=speculation_depth,
+                        speculation_drafter=speculation_drafter,
                         speculation_stats=spec_stats_list,
                     )
                 session.stats.set_compile_outcome(function_handle, fn.compile_outcome)
@@ -9020,6 +9053,11 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     if request.HasField("speculation_depth")
                     else None
                 )
+                spec_drafter = (
+                    int(request.speculation_drafter)
+                    if request.HasField("speculation_drafter")
+                    else None
+                )
                 with _abort_on_rpc_error(context):
                     outputs, spec_stats = self._call_function_core(
                         session,
@@ -9027,6 +9065,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                         request.input_handles,
                         request.free_handles,
                         speculation_depth=spec_depth,
+                        speculation_drafter=spec_drafter,
                     )
                 if spec_stats is not None:
                     return worker_pb2.CallFunctionResponse(outputs=outputs, speculation=spec_stats)
@@ -9756,6 +9795,9 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         spec_depth = (
             int(cf.speculation_depth) if cf.HasField("speculation_depth") else None
         )
+        spec_drafter = (
+            int(cf.speculation_drafter) if cf.HasField("speculation_drafter") else None
+        )
         with self._use_session_core(session.session_id, expected_session=session, lock_session=True):
             _, spec_stats = self._call_function_core(
                 session,
@@ -9765,6 +9807,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 output_handles=output_handles,
                 build_meta=False,
                 speculation_depth=spec_depth,
+                speculation_drafter=spec_drafter,
             )
         return spec_stats
 

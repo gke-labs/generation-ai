@@ -48,6 +48,7 @@ if TYPE_CHECKING:
         modelstore,
         ops,
         rehydrate,
+        speculative_loop,
         stream_exec,
         testutil,
         worker_memory,
@@ -73,6 +74,7 @@ if _has_torch:
         modelstore,
         ops,
         rehydrate,
+        speculative_loop,
         stream_exec,
         testutil,
         worker_memory,
@@ -10333,6 +10335,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         h_sample = int(self._put_tensor(sid, torch.tensor(False, dtype=torch.bool)).handle)
         h_kv = int(self._put_tensor(sid, torch.zeros((1, 4), dtype=torch.float32)).handle)
         req = make_spec_req(max_steps=4)
+        req.ops[0].while_loop.speculation.max_ngram_order = 0
         req.session_id = sid
         req.bound_input_handles[0] = h_eos
         fn_handle = int(self.stub.DefineFunction(req).handle)
@@ -10359,9 +10362,88 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         )
         self.assertEqual(resp.speculation.verify_step_count, 0)
         self.assertGreater(resp.speculation.base_step_count, 0)
+        self.assertEqual(resp.speculation.active_drafter, worker_pb2.SPECULATION_DRAFTER_NGRAM)
         st = _status(fn_handle)
         self.assertEqual(st.compile_status, worker_pb2.FUNCTION_COMPILE_STATUS_COMPILED)
         self.assertEqual(st.compile_backend, "inductor")
+
+        # Per-call speculation_drafter override: MARKOV learns on Call 2, drafts via
+        # StreamCallFunction on Call 3, NGRAM override bypasses Markov on Call 4, and
+        # unknown enum values fail with INVALID_ARGUMENT.
+        h_out2 = int(self._put_tensor(sid, torch.zeros((1, 4), dtype=torch.int64)).handle)
+        resp_m1 = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(
+                session_id=sid,
+                handle=fn_handle,
+                input_handles=[h_prompt, h_step, h_tok, h_out2, h_done, h_sample, h_kv],
+                speculation_drafter=worker_pb2.SPECULATION_DRAFTER_MARKOV,
+            )
+        )
+        self.assertEqual(resp_m1.speculation.active_drafter, worker_pb2.SPECULATION_DRAFTER_MARKOV)
+        rpc_fn = self.servicer._sessions[sid].functions[fn_handle]  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(rpc_fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        rpc_wl = rpc_fn.ops[0].while_loop
+        assert rpc_wl is not None and rpc_wl.speculation is not None and rpc_wl.speculation.markov is not None
+        self.assertEqual(rpc_wl.speculation.markov.max_order, speculative_loop.DEFAULT_MARKOV_MAX_ORDER)
+
+        h_out3 = int(self._put_tensor(sid, torch.zeros((1, 4), dtype=torch.int64)).handle)
+        stream_replies = list(
+            self.stub.TensorStream(
+                iter(
+                    [
+                        worker_pb2.StreamRequest(open_stream=worker_pb2.StreamOpen(session_id=sid)),
+                        worker_pb2.StreamRequest(
+                            call_function=worker_pb2.StreamCallFunction(
+                                function_handle=fn_handle,
+                                input_handles=[
+                                    h_prompt,
+                                    h_step,
+                                    h_tok,
+                                    h_out3,
+                                    h_done,
+                                    h_sample,
+                                    h_kv,
+                                ],
+                                output_handles=[(1 << 63) | 91],
+                                speculation_drafter=worker_pb2.SPECULATION_DRAFTER_MARKOV,
+                            )
+                        ),
+                        worker_pb2.StreamRequest(sync=worker_pb2.StreamSync(request_id=1)),
+                    ]
+                )
+            )
+        )
+        spec_updates = stream_replies[1].sync_reply.speculation_updates
+        self.assertEqual(len(spec_updates), 1)
+        self.assertEqual(
+            spec_updates[0].stats.active_drafter, worker_pb2.SPECULATION_DRAFTER_MARKOV
+        )
+        self.assertEqual(spec_updates[0].stats.base_step_count, 0)
+        self.assertGreater(sum(spec_updates[0].stats.drafted_by_position), 0)
+        self.assertGreater(sum(spec_updates[0].stats.accepted_by_position), 0)
+
+        h_out4 = int(self._put_tensor(sid, torch.zeros((1, 4), dtype=torch.int64)).handle)
+        resp_ng = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(
+                session_id=sid,
+                handle=fn_handle,
+                input_handles=[h_prompt, h_step, h_tok, h_out4, h_done, h_sample, h_kv],
+                speculation_drafter=worker_pb2.SPECULATION_DRAFTER_NGRAM,
+            )
+        )
+        self.assertEqual(resp_ng.speculation.active_drafter, worker_pb2.SPECULATION_DRAFTER_NGRAM)
+        self.assertEqual(sum(resp_ng.speculation.drafted_by_position), 0)
+        self.assertGreater(resp_ng.speculation.base_step_count, 0)
+
+        bad_req = worker_pb2.CallFunctionRequest(
+            session_id=sid,
+            handle=fn_handle,
+            input_handles=[h_prompt, h_step, h_tok, h_out4, h_done, h_sample, h_kv],
+        )
+        bad_req.MergeFromString(b"\x38\x63")  # field 7 (speculation_drafter) = 99
+        with self.assertRaises(grpc.RpcError) as bad_ctx:
+            self.stub.CallFunction(bad_req)
+        self.assertEqual(bad_ctx.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
 
         # Under reduce-overhead, Call 1 taking 100% verify steps (0 base steps) must still
         # commit wl.body._prev_cudagraph_inputs so Call 2 with depth=0 compiles body immediately.
