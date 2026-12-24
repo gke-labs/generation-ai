@@ -9755,6 +9755,57 @@ class TestWorkerServicerGRPC(unittest.TestCase):
             x1 @ torch.cat([w_q2, w_k2, w_v2], dim=0).t(),
         )
 
+    def test_constant_fold_bound_addmm_folds_1d_bias_cat_and_2d_weight_cat(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        w_q = torch.tensor([[1.0, 2.0], [3.0, 4.0], [-1.0, 0.5]], dtype=torch.float32)
+        w_k = torch.tensor([[5.0, 6.0], [7.0, 8.0]], dtype=torch.float32)
+        b_q = torch.tensor([0.25, -0.5, 1.5], dtype=torch.float32)
+        b_k = torch.tensor([-2.0, 0.75], dtype=torch.float32)
+        bound = [self._put_tensor(sid, t).handle for t in (w_q, w_k, b_q, b_k)]
+
+        def slot(i: int) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(value_slot=i)
+
+        def seq(items: Sequence[worker_pb2.OpArg]) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(sequence_val=worker_pb2.OpArgList(items=list(items)))
+
+        resp = self.stub.DefineFunction(
+            worker_pb2.DefineFunctionRequest(
+                session_id=sid, name="packed_qk_addmm", num_inputs=1, bound_input_handles=bound,
+                ops=[
+                    worker_pb2.FunctionOp(op="aten.cat.default", args=[seq([slot(1), slot(2)]), worker_pb2.OpArg(int_val=0)]),  # 5
+                    worker_pb2.FunctionOp(op="aten.t.default", args=[slot(5)]),  # 6
+                    worker_pb2.FunctionOp(op="aten.cat.default", args=[seq([slot(3), slot(4)]), worker_pb2.OpArg(int_val=0)]),  # 7
+                    worker_pb2.FunctionOp(op="aten.addmm.default", args=[slot(7), slot(0), slot(6)]),  # 8
+                    worker_pb2.FunctionOp(
+                        op="aten.split_with_sizes.default", unpack_outputs=2,
+                        args=[slot(8), seq([worker_pb2.OpArg(int_val=3), worker_pb2.OpArg(int_val=2)]), worker_pb2.OpArg(int_val=1)],
+                    ),  # 9, 10
+                ],
+                output_slots=[9, 10], compile=True,
+            )
+        )
+        fn = self.servicer._sessions[sid].functions[resp.handle]  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        plan = fn.fold_plan
+        assert plan is not None
+        self.assertEqual([op.op_name for op in plan.fold_fn.ops], ["aten.cat.default", "aten.t.default", "aten.cat.default"])
+        self.assertEqual([op.op_name for op in plan.residual_fn.ops], ["aten.addmm.default", "aten.split_with_sizes.default"])
+        self.assertEqual(plan.kept_bound_slots, ())
+        x1 = torch.tensor([[1.0, -1.0], [0.5, 2.0]], dtype=torch.float32)
+        x2 = torch.tensor([[-0.5, 1.5], [2.0, -1.0]], dtype=torch.float32)
+        out1 = self.stub.CallFunction(worker_pb2.CallFunctionRequest(session_id=sid, handle=resp.handle, input_handles=[self._put_tensor(sid, x1).handle]))
+        assert plan.cached_folded is not None
+        self.assertEqual(len(plan.cached_folded), 2)
+        folded_first = tuple(e.tensor for e in plan.cached_folded)
+        out2 = self.stub.CallFunction(worker_pb2.CallFunctionRequest(session_id=sid, handle=resp.handle, input_handles=[self._put_tensor(sid, x2).handle]))
+        assert plan.cached_folded is not None
+        for cur, prev in zip(plan.cached_folded, folded_first, strict=True):
+            self.assertIs(cur.tensor, prev)
+        for out, x in ((out1, x1), (out2, x2)):
+            torch.testing.assert_close(self._get_tensor(sid, out.outputs[0].handle), torch.addmm(b_q, x, w_q.t()))
+            torch.testing.assert_close(self._get_tensor(sid, out.outputs[1].handle), torch.addmm(b_k, x, w_k.t()))
+
     def test_constant_fold_invalidates_on_out_of_band_weight_mutation_and_spill(self) -> None:
         sid = self.stub.CreateSession(
             worker_pb2.CreateSessionRequest(device="cpu")
