@@ -15,7 +15,7 @@
 
 """Unit tests for the prototype TorchTPU (torch_tpu) executor backend."""
 
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent import futures
 import contextlib
 from dataclasses import dataclass
@@ -29,6 +29,7 @@ from unittest import mock
 
 import grpc
 import torch
+import torch._higher_order_ops as _higher_order_ops
 import torch.fx
 
 from . import (
@@ -1492,6 +1493,87 @@ class TorchTPURuntimeTest(unittest.TestCase):
             ])
             self._assert_nansum_parity(outs_fb[0].tensor.to("cpu"), torch.nansum(sample))
             self._assert_nansum_parity(outs_fb[1].tensor.to("cpu"), torch.nansum(sample, dim=[1]))
+
+    @unittest.skipUnless(torchtpu_runtime.is_torch_tpu_available(), "torch_tpu is not installed")
+    def test_higher_order_while_loop_unsupported_canary(self) -> None:
+        """Canary that fails when a torch_tpu upgrade adds higher_order.while_loop support."""
+        _assert_torchtpu_while_loop_unsupported()
+
+    def test_higher_order_while_loop_canary_detects_simulated_support(self) -> None:
+        """Verifies the while_loop canary fails with planner guidance when support is simulated."""
+        fake_mod = types.ModuleType("torch_tpu")
+        py_kernels = cast(dict[object, object], getattr(torch.ops.higher_order.while_loop, "py_kernels"))
+        dispatch_key: Any = getattr(torch._C, "DispatchKey")  # pyright: ignore[reportPrivateUsage]
+        expected_msg = r"higher_order\.while_loop.*vxpu/pkg/router/.*native while_loop.*scan"
+        orig_compile: Callable[..., Any] = torch.compile
+        seen_backends: list[object] = []
+
+        def fake_compile(fn: Callable[..., Any], **kwargs: Any) -> Callable[..., Any]:
+            seen_backends.append(kwargs.get("backend"))
+            if kwargs.get("backend") == "tpu":
+                return cast(Callable[..., Any], orig_compile(fn, backend="eager", fullgraph=True))
+            return cast(Callable[..., Any], orig_compile(fn, **kwargs))
+
+        def fail_on_call(*_args: object) -> Any:
+            raise RuntimeError("example_value")
+
+        with mock.patch.object(torchtpu_runtime, "_import_torch_tpu", return_value=fake_mod):
+            with mock.patch.object(torchtpu_runtime, "try_default_tpu_device", return_value=None):
+                _assert_torchtpu_while_loop_unsupported()
+            with mock.patch.dict(py_kernels, {dispatch_key.PrivateUse1: object()}):
+                with self.assertRaisesRegex(AssertionError, expected_msg):
+                    _assert_torchtpu_while_loop_unsupported()
+            with mock.patch.object(torchtpu_runtime, "try_default_tpu_device", return_value=torch.device("cpu")):
+                with mock.patch.object(torch, "compile", return_value=fail_on_call):
+                    _assert_torchtpu_while_loop_unsupported()
+                with mock.patch.object(torch, "compile", side_effect=fake_compile):
+                    with self.assertRaisesRegex(AssertionError, expected_msg):
+                        _assert_torchtpu_while_loop_unsupported()
+        self.assertIn("tpu", seen_backends)
+
+
+_WHILE_LOOP_CANARY_MSG = (
+    "torch_tpu now supports torch.ops.higher_order.while_loop ({reason}). "
+    "Update the Go planner in vxpu/pkg/router/ to emit native while_loop on TPU "
+    "and benchmark native while_loop against scan."
+)
+
+
+def _assert_torchtpu_while_loop_unsupported() -> None:
+    """Asserts that torch_tpu does not yet support torch.ops.higher_order.while_loop."""
+    torchtpu_runtime._import_torch_tpu()  # pyright: ignore[reportPrivateUsage]
+    py_kernels = cast(Mapping[object, object], getattr(torch.ops.higher_order.while_loop, "py_kernels", {}))
+    dispatch_key: Any = getattr(torch._C, "DispatchKey")  # pyright: ignore[reportPrivateUsage]
+    for key_name in ("PrivateUse1", "TPU"):
+        key: object = getattr(dispatch_key, key_name, None)
+        if key is not None and key in py_kernels:
+            raise AssertionError(_WHILE_LOOP_CANARY_MSG.format(reason=f"DispatchKey.{key_name} kernel registered"))
+
+    tpu_dev = torchtpu_runtime.try_default_tpu_device()
+    if tpu_dev is None:
+        return
+    while_loop_fn: Callable[..., Any] = getattr(_higher_order_ops, "while_loop")
+
+    def two_step(step: torch.Tensor, acc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        def cond_fn(s: torch.Tensor, _a: torch.Tensor) -> torch.Tensor:
+            return s < 2
+
+        def body_fn(s: torch.Tensor, a: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return s + 1, a + 1
+
+        return cast(tuple[torch.Tensor, torch.Tensor], while_loop_fn(cond_fn, body_fn, (step, acc)))
+
+    step = torch.zeros((), dtype=torch.int64, device=tpu_dev)
+    acc = torch.ones((2,), dtype=torch.float32, device=tpu_dev)
+    try:
+        out_step, out_acc = torch.compile(two_step, backend="tpu", fullgraph=True)(step, acc)
+        ok = torch.equal(out_step.cpu(), torch.tensor(2, dtype=torch.int64)) and torch.equal(
+            out_acc.cpu(), torch.tensor([3.0, 3.0], dtype=torch.float32)
+        )
+    except (RuntimeError, NotImplementedError):
+        return
+    if ok:
+        raise AssertionError(_WHILE_LOOP_CANARY_MSG.format(reason='torch.compile(..., backend="tpu") succeeded'))
 
 
 @dataclass
