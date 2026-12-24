@@ -6123,6 +6123,112 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 self.assertEqual(xla_fn._compiled_entry.backend, "openxla")  # pyright: ignore[reportPrivateUsage]
                 self.assertEqual(xla_fn._compiled_entry.define_aoti_dir, "")  # pyright: ignore[reportPrivateUsage]
 
+    def test_define_function_aoti_aliasing_guard(self) -> None:
+        mut_ops = [
+            worker_pb2.FunctionOp(
+                op="aten.add_.Tensor",
+                args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(value_slot=1)],
+            ),
+            worker_pb2.FunctionOp(
+                op="aten.add.Tensor",
+                args=[worker_pb2.OpArg(value_slot=3), worker_pb2.OpArg(value_slot=2)],
+            ),
+        ]
+        dual_mut_ops = [
+            worker_pb2.FunctionOp(
+                op="aten.add_.Scalar",
+                args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=1.0)],
+            ),
+            worker_pb2.FunctionOp(
+                op="aten.mul_.Scalar",
+                args=[worker_pb2.OpArg(value_slot=1), worker_pb2.OpArg(float_val=2.0)],
+            ),
+        ]
+        with tempfile.TemporaryDirectory(prefix="vxpu-aoti-alias-") as aoti_dir:
+            # 1. Read-only input aliasing proceeds via AOTI when another slot mutates in-place.
+            fn_ro = worker_server.compile_function(
+                worker_pb2.DefineFunctionRequest(
+                    name="mut_ro_alias", num_inputs=3, ops=mut_ops, output_slots=[4], compile=True
+                ),
+                torch.device("cpu"),
+                define_aoti_dir=aoti_dir,
+            )
+            self.assertEqual(fn_ro.mutates_input_slots, (0,))
+            with (
+                mock.patch.object(aoti, "compile_package", wraps=aoti.compile_package) as comp_spy,
+                mock.patch.object(worker_server, "_compile_op_graph", wraps=worker_server._compile_op_graph) as ind_spy,  # pyright: ignore[reportPrivateUsage]
+            ):
+                cache_tied = torch.tensor([1.0, 2.0, 3.0, 4.0])
+                w_tied = torch.tensor([0.5, -1.0, 2.0, 0.25])
+                out_tied = fn_ro.execute([
+                    worker_memory.ResidentTensor(cache_tied),
+                    worker_memory.ResidentTensor(w_tied, read_only=True),
+                    worker_memory.ResidentTensor(w_tied, read_only=True),
+                ])
+                torch.testing.assert_close(cache_tied, torch.tensor([1.5, 1.0, 5.0, 4.25]))
+                torch.testing.assert_close(out_tied[0].tensor, torch.tensor([2.0, 0.0, 7.0, 4.5]))
+
+                cache_views = torch.tensor([10.0, 20.0, 30.0, 40.0])
+                w_buf = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+                out_views = fn_ro.execute([
+                    worker_memory.ResidentTensor(cache_views),
+                    worker_memory.ResidentTensor(w_buf[:4], read_only=True),
+                    worker_memory.ResidentTensor(w_buf[4:], read_only=True),
+                ])
+                torch.testing.assert_close(cache_views, torch.tensor([11.0, 22.0, 33.0, 44.0]))
+                torch.testing.assert_close(out_views[0].tensor, torch.tensor([16.0, 28.0, 40.0, 52.0]))
+                self.assertEqual((comp_spy.call_count, ind_spy.call_count), (1, 0))
+                self.assertEqual(fn_ro.compile_outcome.backend, "aoti")
+            fn_ro.close()
+
+            # 2. Mutated input aliasing a non-mutated input skips AOTI and falls back to Inductor.
+            fn_mut_ro = worker_server.compile_function(
+                worker_pb2.DefineFunctionRequest(
+                    name="mut_dyn_alias", num_inputs=3, ops=mut_ops, output_slots=[4], compile=True
+                ),
+                torch.device("cpu"),
+                define_aoti_dir=aoti_dir,
+            )
+            with (
+                mock.patch.object(aoti, "compile_package", wraps=aoti.compile_package) as comp_spy,
+                mock.patch.object(worker_server, "_compile_op_graph", wraps=worker_server._compile_op_graph) as ind_spy,  # pyright: ignore[reportPrivateUsage]
+            ):
+                shared_mut = torch.tensor([1.0, 2.0, 3.0, 4.0])
+                w_other = torch.tensor([10.0, 10.0, 10.0, 10.0])
+                out_mut = fn_mut_ro.execute([
+                    worker_memory.ResidentTensor(shared_mut),
+                    worker_memory.ResidentTensor(shared_mut.view(4)),
+                    worker_memory.ResidentTensor(w_other, read_only=True),
+                ])
+                torch.testing.assert_close(shared_mut, torch.tensor([2.0, 4.0, 6.0, 8.0]))
+                torch.testing.assert_close(out_mut[0].tensor, torch.tensor([12.0, 14.0, 16.0, 18.0]))
+                self.assertEqual((comp_spy.call_count, ind_spy.call_count), (0, 1))
+            fn_mut_ro.close()
+
+            # 3. Two mutated inputs sharing storage skip AOTI and fall back to Inductor.
+            fn_dual = worker_server.compile_function(
+                worker_pb2.DefineFunctionRequest(
+                    name="dual_mut_alias", num_inputs=2, ops=dual_mut_ops, output_slots=[2, 3], compile=True
+                ),
+                torch.device("cpu"),
+                define_aoti_dir=aoti_dir,
+            )
+            self.assertEqual(fn_dual.mutates_input_slots, (0, 1))
+            with (
+                mock.patch.object(aoti, "compile_package", wraps=aoti.compile_package) as comp_spy,
+                mock.patch.object(worker_server, "_compile_op_graph", wraps=worker_server._compile_op_graph) as ind_spy,  # pyright: ignore[reportPrivateUsage]
+            ):
+                dual_buf = torch.tensor([1.0, 2.0, 3.0, 4.0])
+                out_dual = fn_dual.execute([
+                    worker_memory.ResidentTensor(dual_buf[:2]),
+                    worker_memory.ResidentTensor(dual_buf[2:]),
+                ])
+                torch.testing.assert_close(dual_buf, torch.tensor([2.0, 3.0, 6.0, 8.0]))
+                torch.testing.assert_close(out_dual[0].tensor, torch.tensor([2.0, 3.0]))
+                torch.testing.assert_close(out_dual[1].tensor, torch.tensor([6.0, 8.0]))
+                self.assertEqual((comp_spy.call_count, ind_spy.call_count), (0, 1))
+            fn_dual.close()
+
     class _LocalModelstoreStub:
         """Minimal local OCI/resolve HTTP stub for modelstore artifact cache tests."""
 

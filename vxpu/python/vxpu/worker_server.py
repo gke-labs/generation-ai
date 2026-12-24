@@ -2182,7 +2182,9 @@ class _CompiledFunction:
         if not define_aoti_dir or entry.aoti_disabled:
             return None, False
         input_tensors = [e.tensor for e in inputs]
-        if self.mutates_input_slots and _has_aliased_tensors(input_tensors):
+        if self.mutates_input_slots and _has_aliased_mutated_inputs(
+            input_tensors, self.mutates_input_slots
+        ):
             return None, False
         pkg: CompiledPackageFunction | None = None
         package_key = ""
@@ -6135,15 +6137,27 @@ def _define_aoti_package_key(
     return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()[:32]
 
 
-def _has_aliased_tensors(tensors: Sequence[torch.Tensor]) -> bool:
-    """Reports whether any two tensors in tensors share underlying storage."""
-    seen: set[worker_memory.StorageKey] = set()
-    for t in tensors:
+def _has_aliased_mutated_inputs(
+    tensors: Sequence[torch.Tensor],
+    mutated_slots: Sequence[int],
+) -> bool:
+    """Reports whether any mutated input slot shares storage with another input slot."""
+    mutated_keys: dict[worker_memory.StorageKey, int] = {}
+    for idx in mutated_slots:
+        skey = worker_memory.storage_key(tensors[idx])
+        if skey is not None:
+            prev = mutated_keys.get(skey)
+            if prev is not None and prev != idx:
+                return True
+            mutated_keys[skey] = idx
+    if not mutated_keys:
+        return False
+    for idx, t in enumerate(tensors):
         skey = worker_memory.storage_key(t)
         if skey is not None:
-            if skey in seen:
+            owner = mutated_keys.get(skey)
+            if owner is not None and owner != idx:
                 return True
-            seen.add(skey)
     return False
 
 
