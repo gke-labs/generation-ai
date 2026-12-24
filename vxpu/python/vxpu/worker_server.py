@@ -77,6 +77,7 @@ from . import (
     mtls,
     plan,
     rehydrate,
+    speculative_loop,
     stream_exec,
     torchtpu_runtime,
     worker_memory,
@@ -1196,6 +1197,7 @@ class _CompiledWhileLoop:
     max_iterations: int
     fixed_iterations: int = 0
     lowering: int = worker_pb2.WHILE_LOOP_LOWERING_UNSPECIFIED
+    speculation: speculative_loop.CompiledWhileLoopSpeculation[_DeferredCudagraphSnapshots] | None = None
 
     @property
     def uses_fixed_host_loop(self) -> bool:
@@ -1208,7 +1210,14 @@ class _CompiledWhileLoop:
     @property
     def host_subgraphs(self) -> tuple[_CompiledFunction, ...]:
         """Returns the subgraphs executed during host-driven loop execution."""
-        return (self.body,) if self.uses_fixed_host_loop else (self.cond, self.body)
+        base: tuple[_CompiledFunction, ...] = (
+            (self.body,) if self.uses_fixed_host_loop else (self.cond, self.body)
+        )
+        if self.speculation is not None and isinstance(
+            self.speculation.verify_body, _CompiledFunction
+        ):
+            return (*base, self.speculation.verify_body)
+        return base
 
 
 @dataclass(frozen=True)
@@ -1283,6 +1292,9 @@ class _SessionFunction(Protocol):
         lookahead: int,
         input_skeys: set[worker_memory.StorageKey] | None,
         bound_entries: Sequence[worker_memory.ResidentTensor] = (),
+        *,
+        speculation_depth: int | None = None,
+        speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
     ) -> tuple[list[worker_memory.ResidentTensor], bool]: ...
 
     def close(self) -> None: ...
@@ -2187,6 +2199,8 @@ class _CompiledFunction:
         *,
         update_cudagraph_snapshot: bool = True,
         deferred_snapshots: _DeferredCudagraphSnapshots | None = None,
+        speculation_depth: int | None = None,
+        speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
         if (fold_plan := self.fold_plan) is not None:
             if len(inputs) != self.total_inputs:
@@ -2205,6 +2219,8 @@ class _CompiledFunction:
                 residual_inputs,
                 update_cudagraph_snapshot=update_cudagraph_snapshot,
                 deferred_snapshots=deferred_snapshots,
+                speculation_depth=speculation_depth,
+                speculation_stats=speculation_stats,
             )
         entry = self._compiled_entry
         if entry is None or not entry.is_active:
@@ -2215,6 +2231,8 @@ class _CompiledFunction:
                     inputs,
                     update_cudagraph_snapshot=update_cudagraph_snapshot,
                     deferred_snapshots=deferred_snapshots,
+                    speculation_depth=speculation_depth,
+                    speculation_stats=speculation_stats,
                 )
             return execute_function(self, inputs), False
         self.validate_inputs(inputs)
@@ -2659,6 +2677,9 @@ class _CompiledFunction:
         lookahead: int,
         input_skeys: set[worker_memory.StorageKey] | None,
         bound_entries: Sequence[worker_memory.ResidentTensor] = (),
+        *,
+        speculation_depth: int | None = None,
+        speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
         if (fold_plan := self.fold_plan) is not None:
             return self._execute_folded_with_prefetch(
@@ -2731,7 +2752,14 @@ class _CompiledFunction:
                 load_input_slots(self.passthrough_input_slots)
 
             if self.has_while_loop:
-                return _run_function_ops_with_compile_info(self, slots, before_op, after_ops)
+                return _run_function_ops_with_compile_info(
+                    self,
+                    slots,
+                    before_op,
+                    after_ops,
+                    speculation_depth=speculation_depth,
+                    speculation_stats=speculation_stats,
+                )
             return _run_function_ops(self, slots, before_op, after_ops), False
         finally:
             slots.clear()
@@ -2745,6 +2773,10 @@ class _CompiledFunction:
             if op.while_loop is not None:
                 op.while_loop.cond.close()
                 op.while_loop.body.close()
+                if op.while_loop.speculation is not None:
+                    op.while_loop.speculation.verify_body.close()
+                    if op.while_loop.speculation.sample_guard is not None:
+                        op.while_loop.speculation.sample_guard.close()
 
 
 def _abort_if_protected(
@@ -3305,8 +3337,11 @@ class _AOTIPackageFunction:
         lookahead: int,
         input_skeys: set[worker_memory.StorageKey] | None,
         bound_entries: Sequence[worker_memory.ResidentTensor] = (),
+        *,
+        speculation_depth: int | None = None,
+        speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
-        del lookahead, bound_entries
+        del lookahead, bound_entries, speculation_depth, speculation_stats
         return (
             _execute_all_inputs_with_prefetch(self.execute, input_handles, prefetcher, input_skeys),
             False,
@@ -3425,8 +3460,11 @@ class _XLAPackageFunction:
         lookahead: int,
         input_skeys: set[worker_memory.StorageKey] | None,
         bound_entries: Sequence[worker_memory.ResidentTensor] = (),
+        *,
+        speculation_depth: int | None = None,
+        speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
-        del lookahead, bound_entries
+        del lookahead, bound_entries, speculation_depth, speculation_stats
         return _execute_all_inputs_with_prefetch(
             self._execute_with_compile_info, input_handles, prefetcher, input_skeys
         )
@@ -3496,8 +3534,11 @@ class _ServingStepFunction:
         lookahead: int,
         input_skeys: set[worker_memory.StorageKey] | None,
         bound_entries: Sequence[worker_memory.ResidentTensor] = (),
+        *,
+        speculation_depth: int | None = None,
+        speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
-        del lookahead, bound_entries
+        del lookahead, bound_entries, speculation_depth, speculation_stats
         return (
             _execute_all_inputs_with_prefetch(self.execute, input_handles, prefetcher, input_skeys),
             False,
@@ -4788,6 +4829,8 @@ def _execute_call_function(
     output_handles: Sequence[int] = (),
     build_meta: bool = True,
     bound_entries: Sequence[worker_memory.ResidentTensor] = (),
+    speculation_depth: int | None = None,
+    speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
 ) -> tuple[list[worker_pb2.TensorMeta], worker_stats.OpTimer, bool]:
     """Runs one session function with lookahead prefetching, returning outputs, timer, and cold-compile flag."""
     input_skeys: set[worker_memory.StorageKey] = set()
@@ -4826,6 +4869,8 @@ def _execute_call_function(
             session.memory.config.prefetch_ops,
             input_skeys if can_record else None,
             bound_entries,
+            speculation_depth=speculation_depth,
+            speculation_stats=speculation_stats,
         )
         timer.stop()
         if not build_meta and len(output_handles) != len(out_entries):
@@ -5140,6 +5185,22 @@ def _validate_op_provenance_ids(
                 _validate_op_provenance_ids(
                     wl.body.ops, num_entries, f"{prefix}[{op_idx}].while_loop.body.ops", depth + 1
                 )
+            if wl.HasField("speculation"):
+                sp = wl.speculation
+                if sp.HasField("verify_body"):
+                    _validate_op_provenance_ids(
+                        sp.verify_body.ops,
+                        num_entries,
+                        f"{prefix}[{op_idx}].while_loop.speculation.verify_body.ops",
+                        depth + 1,
+                    )
+                if sp.HasField("sample_guard"):
+                    _validate_op_provenance_ids(
+                        sp.sample_guard.ops,
+                        num_entries,
+                        f"{prefix}[{op_idx}].while_loop.speculation.sample_guard.ops",
+                        depth + 1,
+                    )
 
 
 def _validate_provenance(
@@ -5290,6 +5351,149 @@ def _compile_while_loop_op(
     body_fn.dynamic_input_slots = frozenset(dynamic_slots) - frozenset(body_fn.mutates_input_slots)
     body_fn.static_input_slots = frozenset(static_slots)
 
+    compiled_spec: speculative_loop.CompiledWhileLoopSpeculation[_DeferredCudagraphSnapshots] | None = None
+    if wl.HasField("speculation"):
+        sp = wl.speculation
+        if int(sp.max_draft_depth) < 1:
+            raise ValueError(
+                f"op[{op_idx}] (while_loop.speculation): max_draft_depth must be >= 1"
+            )
+        if not sp.HasField("verify_body"):
+            raise ValueError(f"op[{op_idx}] (while_loop.speculation): verify_body is required")
+        verify_carried = tuple(int(i) for i in sp.verify_carried_indices)
+        verify_invs = tuple(int(i) for i in sp.verify_invariant_indices)
+        for c_idx in verify_carried:
+            if c_idx < 0 or c_idx >= num_carried:
+                raise ValueError(
+                    f"op[{op_idx}] (while_loop.speculation): verify_carried_index {c_idx} out of range"
+                )
+        for i_idx in verify_invs:
+            if i_idx < 0 or i_idx >= len(invariant_slots):
+                raise ValueError(
+                    f"op[{op_idx}] (while_loop.speculation): verify_invariant_index {i_idx} out of range"
+                )
+        for role_name, idx_val in (
+            ("step_carried_index", int(sp.step_carried_index)),
+            ("token_carried_index", int(sp.token_carried_index)),
+            ("output_tokens_carried_index", int(sp.output_tokens_carried_index)),
+        ):
+            if idx_val < 0 or idx_val >= num_carried:
+                raise ValueError(
+                    f"op[{op_idx}] (while_loop.speculation): {role_name}={idx_val} out of range"
+                )
+        if sp.has_done_carried and (
+            int(sp.done_carried_index) < 0 or int(sp.done_carried_index) >= num_carried
+        ):
+            raise ValueError(
+                f"op[{op_idx}] (while_loop.speculation): done_carried_index={sp.done_carried_index} out of range"
+            )
+        if sp.has_eos and (
+            int(sp.eos_invariant_index) < 0 or int(sp.eos_invariant_index) >= len(invariant_slots)
+        ):
+            raise ValueError(
+                f"op[{op_idx}] (while_loop.speculation): eos_invariant_index={sp.eos_invariant_index} out of range"
+            )
+        prompt_outer_slot: int | None = None
+        if sp.has_prompt_slot:
+            ps = int(sp.prompt_outer_slot)
+            if ps < 0 or ps >= num_slots:
+                raise ValueError(
+                    f"op[{op_idx}] (while_loop.speculation): prompt_outer_slot={ps} out of range"
+                )
+            prompt_outer_slot = ps
+        vb = sp.verify_body
+        expected_verify_inputs = 2 + len(verify_carried) + len(verify_invs)
+        expected_verify_outputs = 1 + len(verify_carried)
+        if int(vb.num_inputs) != expected_verify_inputs:
+            raise ValueError(
+                f"op[{op_idx}] (while_loop.speculation.verify_body): num_inputs={vb.num_inputs} "
+                f"does not match expected {expected_verify_inputs}"
+            )
+        if len(vb.output_slots) != expected_verify_outputs:
+            raise ValueError(
+                f"op[{op_idx}] (while_loop.speculation.verify_body): expected "
+                f"{expected_verify_outputs} output_slots, got {len(vb.output_slots)}"
+            )
+        try:
+            verify_fn = _compile_subgraph(
+                name=f"{label}.while_verify_{op_idx}",
+                num_inputs=int(vb.num_inputs),
+                op_protos=vb.ops,
+                output_slot_protos=vb.output_slots,
+                slot_meta_protos=vb.slot_meta,
+                device=device,
+                compile_mode=compile_mode,
+                depth=depth + 1,
+            )
+        except ValueError as e:
+            raise ValueError(f"op[{op_idx}] (while_loop.speculation.verify_body): {e}") from e
+        v_dyn = set(range(2 + len(verify_carried)))
+        v_static: set[int] = set()
+        for v_offset, inv_idx in enumerate(verify_invs):
+            v_slot = 2 + len(verify_carried) + v_offset
+            outer_slot = invariant_slots[inv_idx]
+            if outer_slot >= outer_total_inputs:
+                v_dyn.add(v_slot)
+            elif outer_slot >= outer_num_inputs:
+                v_static.add(v_slot)
+        verify_fn.dynamic_input_slots = frozenset(v_dyn) - frozenset(verify_fn.mutates_input_slots)
+        verify_fn.static_input_slots = frozenset(v_static)
+
+        guard_fn: _CompiledFunction | None = None
+        if sp.HasField("sample_guard") and sp.sample_guard.output_slots:
+            sg = sp.sample_guard
+            if int(sg.num_inputs) != len(invariant_slots) or len(sg.output_slots) != 1:
+                raise ValueError(
+                    f"op[{op_idx}] (while_loop.speculation.sample_guard): invalid signature"
+                )
+            try:
+                guard_fn = _compile_subgraph(
+                    name=f"{label}.while_guard_{op_idx}",
+                    num_inputs=int(sg.num_inputs),
+                    op_protos=sg.ops,
+                    output_slot_protos=sg.output_slots,
+                    slot_meta_protos=sg.slot_meta,
+                    device=device,
+                    compile_mode=_COMPILE_MODE_DEFAULT,
+                    depth=depth + 1,
+                )
+            except ValueError as e:
+                raise ValueError(
+                    f"op[{op_idx}] (while_loop.speculation.sample_guard): {e}"
+                ) from e
+            if guard_fn.mutates_input_slots:
+                raise ValueError(
+                    f"op[{op_idx}] (while_loop.speculation.sample_guard): must not mutate inputs"
+                )
+
+        pos_dtype = torch.int64
+        if len(vb.slot_meta) > 1 and vb.slot_meta[1].dtype:
+            pos_dtype = resolve_dtype(vb.slot_meta[1].dtype)
+
+        compiled_spec = speculative_loop.CompiledWhileLoopSpeculation(
+            verify_body=verify_fn,
+            sample_guard=guard_fn,
+            max_draft_depth=int(sp.max_draft_depth),
+            initial_draft_depth=int(sp.initial_draft_depth),
+            max_ngram_order=max(int(sp.max_ngram_order), 1),
+            step_idx=int(sp.step_carried_index),
+            tok_idx=int(sp.token_carried_index),
+            out_tokens_idx=int(sp.output_tokens_carried_index),
+            has_done=bool(sp.has_done_carried),
+            done_idx=int(sp.done_carried_index),
+            position_offset=int(sp.position_offset),
+            max_steps=int(sp.max_steps),
+            max_cache_len=int(sp.max_cache_len),
+            pad_token_id=int(sp.pad_token_id),
+            has_eos=bool(sp.has_eos),
+            eos_inv_idx=int(sp.eos_invariant_index),
+            prompt_outer_slot=prompt_outer_slot,
+            verify_carried_indices=verify_carried,
+            verify_invariant_indices=verify_invs,
+            output_tokens_inplace=bool(sp.output_tokens_inplace),
+            pos_dtype=pos_dtype,
+        )
+
     return _CompiledOp(
         op_name="",
         fn=None,
@@ -5306,6 +5510,7 @@ def _compile_while_loop_op(
             max_iterations=int(wl.max_iterations),
             fixed_iterations=fixed_iterations,
             lowering=lowering,
+            speculation=compiled_spec,
         ),
     )
 
@@ -5326,6 +5531,8 @@ def _apply_while_loop_dataflow(
     wl = op.while_loop
     assert wl is not None
     used_slots = [*wl.carried_slots, *wl.invariant_slots]
+    if wl.speculation is not None and wl.speculation.prompt_outer_slot is not None:
+        used_slots.append(wl.speculation.prompt_outer_slot)
     op = replace(
         op,
         input_slots=tuple(dict.fromkeys(slot for slot in used_slots if slot < total_inputs)),
@@ -7132,6 +7339,8 @@ def _run_while_loop_op(
     compiled_flag: list[bool] | None,
     *,
     deferred_snapshots: _DeferredCudagraphSnapshots | None = None,
+    speculation_depth: int | None = None,
+    speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
 ) -> list[worker_memory.ResidentTensor]:
     carried = [
         _slot_to_resident(s, slots[s], f"op[{op_idx}] (while_loop) carried")
@@ -7141,49 +7350,76 @@ def _run_while_loop_op(
         _slot_to_resident(s, slots[s], f"op[{op_idx}] (while_loop) invariant")
         for s in wl.invariant_slots
     ]
-    iterations = 0
-    last_body_inputs: list[worker_memory.ResidentTensor] | None = None
-    if wl.uses_fixed_host_loop:
-        for _ in range(wl.fixed_iterations):
-            loop_inputs = [*carried, *invariants]
-            last_body_inputs = loop_inputs
-            next_carried, body_cold = wl.body.execute_with_compile_info(
-                loop_inputs,
-                update_cudagraph_snapshot=False,
-                deferred_snapshots=deferred_snapshots,
-            )
-            if body_cold and compiled_flag is not None:
-                compiled_flag[0] = True
-            carried = next_carried
-    else:
-        while True:
-            if wl.max_iterations > 0 and iterations >= wl.max_iterations:
-                break
-            loop_inputs = [*carried, *invariants]
-            cond_out, cond_cold = wl.cond.execute_with_compile_info(
-                loop_inputs,
-                update_cudagraph_snapshot=False,
-                deferred_snapshots=deferred_snapshots,
-            )
-            if cond_cold and compiled_flag is not None:
-                compiled_flag[0] = True
-            if not _validate_cond_output(cond_out, op_idx):
-                break
-            last_body_inputs = loop_inputs
-            next_carried, body_cold = wl.body.execute_with_compile_info(
-                loop_inputs,
-                update_cudagraph_snapshot=False,
-                deferred_snapshots=deferred_snapshots,
-            )
-            if body_cold and compiled_flag is not None:
-                compiled_flag[0] = True
-            carried = next_carried
-            iterations += 1
-    if last_body_inputs is not None and deferred_snapshots is not None:
-        snapshot = wl.body.snapshot_cudagraph_inputs(last_body_inputs)
-        if snapshot is not None:
-            deferred_snapshots[id(wl.body)] = (wl.body, snapshot)
-    return carried
+    def _run_unspeculated() -> list[worker_memory.ResidentTensor]:
+        cur_carried = list(carried)
+        iterations = 0
+        last_body_inputs: list[worker_memory.ResidentTensor] | None = None
+        if wl.uses_fixed_host_loop:
+            for _ in range(wl.fixed_iterations):
+                loop_inputs = [*cur_carried, *invariants]
+                last_body_inputs = loop_inputs
+                next_carried, body_cold = wl.body.execute_with_compile_info(
+                    loop_inputs,
+                    update_cudagraph_snapshot=False,
+                    deferred_snapshots=deferred_snapshots,
+                )
+                if body_cold and compiled_flag is not None:
+                    compiled_flag[0] = True
+                cur_carried = next_carried
+        else:
+            while True:
+                if wl.max_iterations > 0 and iterations >= wl.max_iterations:
+                    break
+                loop_inputs = [*cur_carried, *invariants]
+                cond_out, cond_cold = wl.cond.execute_with_compile_info(
+                    loop_inputs,
+                    update_cudagraph_snapshot=False,
+                    deferred_snapshots=deferred_snapshots,
+                )
+                if cond_cold and compiled_flag is not None:
+                    compiled_flag[0] = True
+                if not _validate_cond_output(cond_out, op_idx):
+                    break
+                last_body_inputs = loop_inputs
+                next_carried, body_cold = wl.body.execute_with_compile_info(
+                    loop_inputs,
+                    update_cudagraph_snapshot=False,
+                    deferred_snapshots=deferred_snapshots,
+                )
+                if body_cold and compiled_flag is not None:
+                    compiled_flag[0] = True
+                cur_carried = next_carried
+                iterations += 1
+        if last_body_inputs is not None and deferred_snapshots is not None:
+            snapshot = wl.body.snapshot_cudagraph_inputs(last_body_inputs)
+            if snapshot is not None:
+                deferred_snapshots[id(wl.body)] = (wl.body, snapshot)
+        return cur_carried
+
+    if wl.speculation is not None:
+        prompt_tensor: torch.Tensor | None = None
+        if wl.speculation.prompt_outer_slot is not None:
+            ps = wl.speculation.prompt_outer_slot
+            prompt_val = slots[ps].value
+            if isinstance(prompt_val, torch.Tensor):
+                prompt_tensor = prompt_val
+        final_carried, run_stats = speculative_loop.execute_speculative_while_loop(
+            wl.speculation,
+            wl.body,
+            carried,
+            invariants,
+            prompt_tensor,
+            wl.max_iterations,
+            speculation_depth,
+            compiled_flag,
+            deferred_snapshots,
+            _run_unspeculated,
+        )
+        if speculation_stats is not None:
+            speculation_stats.append(run_stats)
+        return final_carried
+
+    return _run_unspeculated()
 
 
 def _run_function_ops_with_compile_info(
@@ -7194,6 +7430,8 @@ def _run_function_ops_with_compile_info(
     *,
     update_cudagraph_snapshot: bool = True,
     deferred_snapshots: _DeferredCudagraphSnapshots | None = None,
+    speculation_depth: int | None = None,
+    speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
 ) -> tuple[list[worker_memory.ResidentTensor], bool]:
     compiled_flag = [False]
     own_deferred: _DeferredCudagraphSnapshots | None = (
@@ -7211,6 +7449,8 @@ def _run_function_ops_with_compile_info(
                     slots,
                     compiled_flag,
                     deferred_snapshots=active_deferred,
+                    speculation_depth=speculation_depth,
+                    speculation_stats=speculation_stats,
                 )
                 for offset, carried_entry in enumerate(final_carried):
                     slots[op.output_start + offset] = _SlotValue(
@@ -7331,12 +7571,16 @@ def _execute_function_with_compile_info(
     *,
     update_cudagraph_snapshot: bool = True,
     deferred_snapshots: _DeferredCudagraphSnapshots | None = None,
+    speculation_depth: int | None = None,
+    speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
 ) -> tuple[list[worker_memory.ResidentTensor], bool]:
     return _run_function_ops_with_compile_info(
         fn,
         _init_function_slots(fn, inputs),
         update_cudagraph_snapshot=update_cudagraph_snapshot,
         deferred_snapshots=deferred_snapshots,
+        speculation_depth=speculation_depth,
+        speculation_stats=speculation_stats,
     )
 
 
@@ -8549,7 +8793,8 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         *,
         output_handles: Sequence[int] = (),
         build_meta: bool = True,
-    ) -> list[worker_pb2.TensorMeta]:
+        speculation_depth: int | None = None,
+    ) -> tuple[list[worker_pb2.TensorMeta], worker_pb2.SpeculationRunStats | None]:
         fn = session.functions.get(function_handle)
         if fn is None:
             raise _RPCError(
@@ -8610,6 +8855,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     prefetch_handles = (
                         [*dynamic_handles, *mutated_bound] if mutated_bound else dynamic_handles
                     )
+            spec_stats_list: list[worker_pb2.SpeculationRunStats] = []
             with _rollback_handles(session) as created:
                 with session.call_prefetcher(prefetch_handles) as prefetcher:
                     outputs, timer, ran_cold = _execute_call_function(
@@ -8624,9 +8870,17 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                         output_handles=output_handles,
                         build_meta=build_meta,
                         bound_entries=bound_entries,
+                        speculation_depth=speculation_depth,
+                        speculation_stats=spec_stats_list,
                     )
                 session.stats.set_compile_outcome(function_handle, fn.compile_outcome)
                 session.stats.commit_call(function_handle, fn.name, timer, compiled=ran_cold)
+                merged_spec: worker_pb2.SpeculationRunStats | None = None
+                if spec_stats_list:
+                    merged_spec = worker_pb2.SpeculationRunStats()
+                    for part in spec_stats_list:
+                        speculative_loop.merge_speculation_stats(merged_spec, part)
+                    session.stats.record_speculation(function_handle, fn.name, merged_spec)
         except KeyError as e:
             raise _RPCError(grpc.StatusCode.NOT_FOUND, str(e)) from e
         except _ReadOnlyTensorError as e:
@@ -8635,7 +8889,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             raise _RPCError(grpc.StatusCode.INVALID_ARGUMENT, f"function {label}: {e}") from e
         except (OSError, RuntimeError) as e:
             raise _RPCError(grpc.StatusCode.INTERNAL, f"function {label}: {e}") from e
-        return outputs
+        return outputs, merged_spec
 
     def CallFunction(
         self,
@@ -8656,13 +8910,21 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     context.abort(grpc.StatusCode.NOT_FOUND, f"session {session.session_id!r} not found")
                 if prepared_prefix:
                     _run_prepared_ops(session, prepared_prefix, context, label_prefix="prefix_op")
+                spec_depth = (
+                    int(request.speculation_depth)
+                    if request.HasField("speculation_depth")
+                    else None
+                )
                 with _abort_on_rpc_error(context):
-                    outputs = self._call_function_core(
+                    outputs, spec_stats = self._call_function_core(
                         session,
                         int(request.handle),
                         request.input_handles,
                         request.free_handles,
+                        speculation_depth=spec_depth,
                     )
+                if spec_stats is not None:
+                    return worker_pb2.CallFunctionResponse(outputs=outputs, speculation=spec_stats)
                 return worker_pb2.CallFunctionResponse(outputs=outputs)
 
     def FreeFunctions(
@@ -8787,6 +9049,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     compile_status=_COMPILE_STATUS_TO_PROTO[entry.compile_status],
                     compile_backend=entry.compile_backend,
                     compile_error=entry.compile_error,
+                    speculation=entry.speculation,
                 )
                 for entry in fn_stats
             ],
@@ -9380,20 +9643,25 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
 
     def _stream_call_function(
         self, session: _Session, cf: worker_pb2.StreamCallFunction
-    ) -> None:
+    ) -> worker_pb2.SpeculationRunStats | None:
         try:
             output_handles = _validate_client_handles(cf.output_handles, label="output handle")
         except ValueError as e:
             raise _RPCError(grpc.StatusCode.INVALID_ARGUMENT, str(e)) from e
+        spec_depth = (
+            int(cf.speculation_depth) if cf.HasField("speculation_depth") else None
+        )
         with self._use_session_core(session.session_id, expected_session=session, lock_session=True):
-            self._call_function_core(
+            _, spec_stats = self._call_function_core(
                 session,
                 int(cf.function_handle),
                 cf.input_handles,
                 cf.free_handles,
                 output_handles=output_handles,
                 build_meta=False,
+                speculation_depth=spec_depth,
             )
+        return spec_stats
 
     def _dispatch_stream_frame(
         self,
@@ -9401,6 +9669,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         req: worker_pb2.StreamRequest,
         interned_ops: dict[int, _InternedOp],
         cpp_op_table_box: list[stream_exec.StreamOpTable | None],
+        pending_spec_updates: list[worker_pb2.FunctionSpeculationUpdate],
         *,
         try_cpp: bool = True,
     ) -> worker_pb2.StreamResponse | None:
@@ -9446,7 +9715,14 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 self._free_tensors_core(session, req.free_handles.handles)
             return None
         if kind == "call_function":
-            self._stream_call_function(session, req.call_function)
+            spec_stats = self._stream_call_function(session, req.call_function)
+            if spec_stats is not None:
+                pending_spec_updates.append(
+                    worker_pb2.FunctionSpeculationUpdate(
+                        function_handle=int(req.call_function.function_handle),
+                        stats=spec_stats,
+                    )
+                )
             return None
         if kind == "get_tensor":
             with self._use_session_core(
@@ -9455,9 +9731,11 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 meta, data = self._get_tensor_core(
                     session, int(req.get_tensor.handle), request_id=req_id
                 )
+            updates = list(pending_spec_updates)
+            pending_spec_updates.clear()
             return worker_pb2.StreamResponse(
                 get_tensor_reply=worker_pb2.StreamGetTensorReply(
-                    request_id=req_id, tensor=meta, data=data
+                    request_id=req_id, tensor=meta, data=data, speculation_updates=updates
                 )
             )
         if kind == "sync":
@@ -9466,8 +9744,12 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 session.session_id, expected_session=session, lock_session=True, request_id=req_id
             ):
                 self._sync_core(session, wait, request_id=req_id)
+            updates = list(pending_spec_updates)
+            pending_spec_updates.clear()
             return worker_pb2.StreamResponse(
-                sync_reply=worker_pb2.StreamSyncReply(request_id=req_id)
+                sync_reply=worker_pb2.StreamSyncReply(
+                    request_id=req_id, speculation_updates=updates
+                )
             )
         raise _RPCError(grpc.StatusCode.INVALID_ARGUMENT, "StreamRequest frame is required")
 
@@ -9498,11 +9780,12 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         )
         interned_ops: dict[int, _InternedOp] = {}
         cpp_op_table_box: list[stream_exec.StreamOpTable | None] = [None]
+        pending_spec_updates: list[worker_pb2.FunctionSpeculationUpdate] = []
         try:
             for frame_index, req in enumerate(request_iterator, start=1):
                 try:
                     reply = self._dispatch_stream_frame(
-                        session, req, interned_ops, cpp_op_table_box
+                        session, req, interned_ops, cpp_op_table_box, pending_spec_updates
                     )
                 except _RPCError as err:
                     yield _stream_error_response(
@@ -9545,6 +9828,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         )
         interned_ops: dict[int, _InternedOp] = {}
         cpp_op_table_box: list[stream_exec.StreamOpTable | None] = [None]
+        pending_spec_updates: list[worker_pb2.FunctionSpeculationUpdate] = []
         try:
             for frame_index, raw in enumerate(request_iterator, start=1):
                 try:
@@ -9563,7 +9847,12 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                             f"invalid StreamRequest wire payload: {e}",
                         ) from e
                     reply = self._dispatch_stream_frame(
-                        session, req, interned_ops, cpp_op_table_box, try_cpp=False
+                        session,
+                        req,
+                        interned_ops,
+                        cpp_op_table_box,
+                        pending_spec_updates,
+                        try_cpp=False,
                     )
                 except _RPCError as err:
                     yield _stream_error_response(

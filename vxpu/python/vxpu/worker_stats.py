@@ -25,6 +25,8 @@ import time
 
 import torch
 
+from vxpu import speculative_loop, worker_pb2
+
 # Number of pending CUDA timers before attempting a non-blocking drain.
 DRAIN_EVERY: int = 8
 # Hard cap on pending CUDA timers to bound event memory when CPU outruns GPU.
@@ -150,6 +152,7 @@ class FunctionStats:
     compile_status: CompileStatus = CompileStatus.UNSPECIFIED
     compile_backend: str = ""
     compile_error: str = ""
+    speculation: worker_pb2.SpeculationRunStats | None = None
 
     @property
     def mean_ms(self) -> float:
@@ -185,6 +188,18 @@ class SessionStatsTracker:
         if outcome.backend:
             rec.compile_backend = outcome.backend
         rec.compile_error = format_compile_error(outcome.error) if outcome.error else ""
+
+    def record_speculation(
+        self, handle: int, name: str, stats: worker_pb2.SpeculationRunStats
+    ) -> None:
+        """Accumulates raw speculative decoding stats for one function invocation."""
+        rec = self._records.get(handle)
+        if rec is None:
+            rec = FunctionStats(handle=handle, name=name)
+            self._records[handle] = rec
+        if rec.speculation is None:
+            rec.speculation = worker_pb2.SpeculationRunStats()
+        speculative_loop.merge_speculation_stats(rec.speculation, stats)
 
     def mark_freed(self, handle: int) -> None:
         """Marks a freed function while keeping stats for called or pending work."""
@@ -265,7 +280,15 @@ class SessionStatsTracker:
     def snapshot(self) -> list[FunctionStats]:
         """Drains pending timers and returns per-function stats ordered by handle."""
         self.drain(wait=True)
-        return [replace(self._records[h]) for h in sorted(self._records)]
+        out: list[FunctionStats] = []
+        for h in sorted(self._records):
+            rec = self._records[h]
+            spec_copy: worker_pb2.SpeculationRunStats | None = None
+            if rec.speculation is not None:
+                spec_copy = worker_pb2.SpeculationRunStats()
+                spec_copy.CopyFrom(rec.speculation)
+            out.append(replace(rec, speculation=spec_copy))
+        return out
 
     def clear(self) -> None:
         self._pending.clear()
