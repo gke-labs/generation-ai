@@ -10927,6 +10927,180 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         assert isinstance(got_inductor, tuple) and isinstance(got_inductor[0], torch.Tensor)
         self.assertTrue(torch.equal(got_inductor[0], expected))
 
+    def test_paged_kv_op_traits_and_run_op_mutation_tracking(self) -> None:
+        write_op = worker_server.resolve_op("vxpu.paged_kv_write.default")
+        attn_op = worker_server.resolve_op("vxpu.paged_gqa_attention.default")
+        write_traits = worker_server._inspect_op("vxpu.paged_kv_write.default", write_op)  # pyright: ignore[reportPrivateUsage]
+        attn_traits = worker_server._inspect_op("vxpu.paged_gqa_attention.default", attn_op)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(write_traits.write_arg_indices, frozenset({2, 3}))
+        self.assertEqual(write_traits.write_kwarg_names, frozenset({"k_pool", "v_pool"}))
+        self.assertTrue(write_traits.always_mutating)
+        self.assertFalse(write_traits.mutates_all_inputs)
+        self.assertFalse(write_traits.may_alias)
+        self.assertEqual(attn_traits.write_arg_indices, frozenset())
+        self.assertFalse(attn_traits.always_mutating)
+        self.assertFalse(attn_traits.may_alias)
+
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        gen = torch.Generator(device="cpu").manual_seed(17)
+        k = torch.randn((1, 2, 2, 32), generator=gen, dtype=torch.float32)
+        v = torch.randn((1, 2, 2, 32), generator=gen, dtype=torch.float32)
+        k_pool = torch.zeros((4, 2, 8, 32), dtype=torch.float32)
+        v_pool = torch.zeros((4, 2, 8, 32), dtype=torch.float32)
+        bt = torch.tensor([[3, 1]], dtype=torch.int32)
+        pos = torch.tensor([0, 1], dtype=torch.int32)
+
+        with session.lock:
+            h_k = int(session.store_tensor(k.clone(), read_only=True).handle)
+            h_v = int(session.store_tensor(v.clone(), read_only=True).handle)
+            h_bt = int(session.store_tensor(bt.clone(), read_only=True).handle)
+            h_pos = int(session.store_tensor(pos.clone(), read_only=True).handle)
+            h_kp_ro = int(session.store_tensor(k_pool.clone(), read_only=True).handle)
+            h_vp_ro = int(session.store_tensor(v_pool.clone(), read_only=True).handle)
+        h_kp = int(self._put_tensor(sid, k_pool).handle)
+        h_vp = int(self._put_tensor(sid, v_pool).handle)
+
+        # Read-only k/v/block_table/cache_position are allowed; pools mutate in place and return None.
+        resp = self.stub.RunOp(
+            worker_pb2.RunOpRequest(
+                session_id=sid,
+                op="vxpu.paged_kv_write.default",
+                args=[worker_pb2.OpArg(tensor_handle=h) for h in (h_k, h_v, h_kp, h_vp, h_bt, h_pos)],
+            )
+        )
+        self.assertTrue(resp.result.none_val)
+        torch.testing.assert_close(self._get_tensor(sid, h_kp)[3, :, :2, :], k[0])
+        torch.testing.assert_close(self._get_tensor(sid, h_vp)[3, :, :2, :], v[0])
+
+        # Mutating either read-only pool handle must fail closed before writing.
+        for bad_kp, bad_vp in ((h_kp_ro, h_vp), (h_kp, h_vp_ro)):
+            with self.assertRaises(grpc.RpcError) as err_ctx:
+                self.stub.RunOp(
+                    worker_pb2.RunOpRequest(
+                        session_id=sid,
+                        op="vxpu.paged_kv_write.default",
+                        args=[worker_pb2.OpArg(tensor_handle=h) for h in (h_k, h_v, bad_kp, bad_vp, h_bt, h_pos)],
+                    )
+                )
+            self.assertEqual(err_ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+
+    def test_paged_kv_define_function_eager_compile_aoti_and_parity(self) -> None:
+        bsz, hq, hkv, head_dim, page_size, num_pages, max_blocks = 2, 8, 2, 64, 16, 16, 4
+        s_max = max_blocks * page_size
+        scale = float(head_dim**-0.5)
+        gen = torch.Generator(device="cpu").manual_seed(29)
+        block_table = torch.randperm(num_pages, generator=gen, dtype=torch.int32)[: bsz * max_blocks].reshape(
+            bsz, max_blocks
+        )
+
+        def _make_req(name: str, q_len: int, compile_fn: bool) -> worker_pb2.DefineFunctionRequest:
+            return worker_pb2.DefineFunctionRequest(
+                name=name,
+                num_inputs=7,
+                compile=compile_fn,
+                ops=[
+                    worker_pb2.FunctionOp(
+                        op="vxpu.paged_kv_write.default",
+                        args=[worker_pb2.OpArg(value_slot=s) for s in (1, 2, 3, 4, 6, 5)],
+                    ),
+                    worker_pb2.FunctionOp(
+                        op="vxpu.paged_gqa_attention.default",
+                        args=[
+                            worker_pb2.OpArg(value_slot=0),
+                            worker_pb2.OpArg(value_slot=3),
+                            worker_pb2.OpArg(value_slot=4),
+                            worker_pb2.OpArg(value_slot=6),
+                            worker_pb2.OpArg(value_slot=5),
+                            worker_pb2.OpArg(float_val=scale),
+                        ],
+                    ),
+                ],
+                output_slots=[8, 3, 4],
+                slot_meta=[
+                    worker_pb2.SlotMeta(shape=[bsz, hq, q_len, head_dim], dtype="float32"),
+                    worker_pb2.SlotMeta(shape=[bsz, hkv, q_len, head_dim], dtype="float32"),
+                    worker_pb2.SlotMeta(shape=[bsz, hkv, q_len, head_dim], dtype="float32"),
+                    worker_pb2.SlotMeta(shape=[num_pages, hkv, page_size, head_dim], dtype="float32"),
+                    worker_pb2.SlotMeta(shape=[num_pages, hkv, page_size, head_dim], dtype="float32"),
+                    worker_pb2.SlotMeta(shape=[q_len], dtype="int32"),
+                    worker_pb2.SlotMeta(shape=[bsz, max_blocks], dtype="int32"),
+                    worker_pb2.SlotMeta(),
+                    worker_pb2.SlotMeta(shape=[bsz, hq, q_len, head_dim], dtype="float32"),
+                ],
+            )
+
+        steps: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        k_contig = torch.zeros((bsz, hkv, s_max, head_dim), dtype=torch.float32)
+        v_contig = torch.zeros_like(k_contig)
+        want_outs: list[torch.Tensor] = []
+        pos_cursor = 0
+        for q_len in (4, 1):
+            q = torch.randn((bsz, hq, q_len, head_dim), generator=gen, dtype=torch.float32) * 0.5
+            k = torch.randn((bsz, hkv, q_len, head_dim), generator=gen, dtype=torch.float32) * 0.5
+            v = torch.randn((bsz, hkv, q_len, head_dim), generator=gen, dtype=torch.float32) * 0.5
+            pos = torch.arange(pos_cursor, pos_cursor + q_len, dtype=torch.int32)
+            pos_cursor += q_len
+            k_contig.index_copy_(2, pos.to(torch.int64), k)
+            v_contig.index_copy_(2, pos.to(torch.int64), v)
+            want_outs.append(ops.gqa_attention(q, k_contig, v_contig, pos, scale))
+            steps.append((q, k, v, pos))
+
+        with tempfile.TemporaryDirectory(prefix="vxpu-paged-aoti-") as td:
+            modes: tuple[tuple[str, bool, worker_server.DefineAOTIMode, str], ...] = (
+                ("eager", False, "off", ""),
+                ("inductor", True, "off", "inductor"),
+                ("aoti", True, "sync", "aoti"),
+            )
+            for mode, compile_fn, aoti_mode, want_backend in modes:
+                k_pool = torch.zeros((num_pages, hkv, page_size, head_dim), dtype=torch.float32)
+                v_pool = torch.zeros_like(k_pool)
+                for step_idx, ((q, k, v, pos), want_out) in enumerate(zip(steps, want_outs, strict=True)):
+                    fn = worker_server.compile_function(
+                        _make_req(f"paged_{mode}_{step_idx}", int(q.shape[2]), compile_fn),
+                        torch.device("cpu"),
+                        define_aoti_dir=td if aoti_mode != "off" else "",
+                        define_aoti_mode=aoti_mode,
+                    )
+                    self.assertEqual(fn.mutates_input_slots, (3, 4))
+                    self.assertFalse(fn.deterministic)
+                    outs = fn.execute(
+                        [
+                            worker_memory.ResidentTensor(q, read_only=True),
+                            worker_memory.ResidentTensor(k, read_only=True),
+                            worker_memory.ResidentTensor(v, read_only=True),
+                            worker_memory.ResidentTensor(k_pool),
+                            worker_memory.ResidentTensor(v_pool),
+                            worker_memory.ResidentTensor(pos, read_only=True),
+                            worker_memory.ResidentTensor(block_table, read_only=True),
+                        ]
+                    )
+                    self.assertEqual(fn.compile_outcome.backend, want_backend)
+                    self.assertEqual(len(outs), 3)
+                    torch.testing.assert_close(outs[0].tensor, want_out, rtol=1e-5, atol=1e-5)
+                    self.assertEqual(outs[1].tensor.data_ptr(), k_pool.data_ptr())
+                    self.assertEqual(outs[2].tensor.data_ptr(), v_pool.data_ptr())
+
+                    with self.assertRaises(worker_server._ReadOnlyTensorError):  # pyright: ignore[reportPrivateUsage]
+                        fn.execute(
+                            [
+                                worker_memory.ResidentTensor(q, read_only=True),
+                                worker_memory.ResidentTensor(k, read_only=True),
+                                worker_memory.ResidentTensor(v, read_only=True),
+                                worker_memory.ResidentTensor(k_pool.clone(), read_only=True),
+                                worker_memory.ResidentTensor(v_pool.clone()),
+                                worker_memory.ResidentTensor(pos, read_only=True),
+                                worker_memory.ResidentTensor(block_table, read_only=True),
+                            ]
+                        )
+
+                for b in range(bsz):
+                    for p in range(pos_cursor):
+                        phys = int(block_table[b, p // page_size].item())
+                        slot = p % page_size
+                        torch.testing.assert_close(k_pool[phys, :, slot, :], k_contig[b, :, p, :])
+                        torch.testing.assert_close(v_pool[phys, :, slot, :], v_contig[b, :, p, :])
+
 
 @unittest.skipUnless(_has_torch, "requires torch")
 class TestWorkerServicerXLA(unittest.TestCase):
