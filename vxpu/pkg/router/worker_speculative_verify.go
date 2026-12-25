@@ -378,7 +378,7 @@ func widenOpForVerify(
 	switch name {
 	case "aten.where.self":
 		return widenWhereOp(op, remapped, symShapes)
-	case "aten.embedding.default", "aten.t.default", "aten.mm.default", "aten.addmm.default", "aten.linear.default":
+	case "aten.embedding.default", hostEmbeddingWorkerOp, "aten.t.default", "aten.mm.default", "aten.addmm.default", "aten.linear.default":
 		return widenLinearOrEmbedOp(op, remapped, symShapes, origOutMetas[0])
 	case "aten.unsqueeze.default", "aten.squeeze.dim", "aten.transpose.int", "aten.permute.default":
 		return widenAxisOp(op, remapped, symShapes)
@@ -449,7 +449,7 @@ func widenWhereOp(op, remapped *pb.FunctionOp, symShapes map[uint32]symShape) (*
 
 func widenLinearOrEmbedOp(op, remapped *pb.FunctionOp, symShapes map[uint32]symShape, outMeta *pb.SlotMeta) (*pb.FunctionOp, []symShape, bool) {
 	switch op.GetOp() {
-	case "aten.embedding.default":
+	case "aten.embedding.default", hostEmbeddingWorkerOp:
 		wSlot, okW := argAtSlot(op, 0)
 		iSlot, okI := argAtSlot(op, 1)
 		if !okW || !okI || len(symShapes[wSlot]) != 2 || symShapes[wSlot].hasDynamic() {

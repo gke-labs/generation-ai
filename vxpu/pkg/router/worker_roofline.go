@@ -297,7 +297,7 @@ func indexedBoundSlices(op *pb.FunctionOp, slotMeta []*pb.SlotMeta, bound map[ui
 		if args := op.GetArgs(); len(args) >= 4 {
 			wArgs, idxArg = args[1:3], args[3]
 		}
-	case "aten.embedding.default":
+	case "aten.embedding.default", hostEmbeddingWorkerOp:
 		if a, ok := bindOp(op, name, 0, "weight", "indices", "padding_idx", "scale_grad_by_freq", "sparse"); ok {
 			wArgs, idxArg = a[:1], a[1]
 		}
