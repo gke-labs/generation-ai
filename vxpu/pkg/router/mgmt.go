@@ -220,6 +220,8 @@ type mgmtIndexView struct {
 	StatusJSONHref string
 	// SnapshotJSONHref is the relative static link to snapshot.json in static export mode.
 	SnapshotJSONHref string
+	// SessionBadPlans maps each active session ID to flagged BADPLAN diagnostics for its functions.
+	SessionBadPlans map[string][]FunctionPlanHealth
 }
 
 func renderMgmtIndexHTML(view mgmtIndexView) ([]byte, error) {
@@ -329,7 +331,9 @@ func (s *Server) handleMgmtIndex(w http.ResponseWriter, r *http.Request) {
 		writeProtoJSON(w, r, st)
 		return
 	}
-	htmlBytes, err := renderMgmtIndexHTML(liveMgmtIndexView(st))
+	view := liveMgmtIndexView(st)
+	view.SessionBadPlans = s.collectSessionBadPlans(st.GetSessions())
+	htmlBytes, err := renderMgmtIndexHTML(view)
 	if err != nil {
 		klog.FromContext(r.Context()).Error(err, "Failed to render management index page")
 		http.Error(w, "failed to render management page", http.StatusInternalServerError)
@@ -339,6 +343,18 @@ func (s *Server) handleMgmtIndex(w http.ResponseWriter, r *http.Request) {
 	if _, err := w.Write(htmlBytes); err != nil {
 		klog.FromContext(r.Context()).V(2).Info("Failed to write management index response", "error", err)
 	}
+}
+
+func (s *Server) collectSessionBadPlans(sessions []*pb.SessionFunctionStats) map[string][]FunctionPlanHealth {
+	out := make(map[string][]FunctionPlanHealth)
+	for _, sess := range sessions {
+		if sess != nil && !sess.GetStatsUnavailable() {
+			if bad := s.EvaluateSessionPlanHealth(sess.GetSessionId(), sess.GetFunctions()); len(bad) > 0 {
+				out[sess.GetSessionId()] = bad
+			}
+		}
+	}
+	return out
 }
 
 func (s *Server) handleMgmtInstancePlan(w http.ResponseWriter, r *http.Request) {

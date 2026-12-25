@@ -1,0 +1,173 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package router
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+)
+
+func TestEvaluateFunctionPlanHealth(t *testing.T) {
+	basePlan := DefinedFunctionPlan{
+		Name:        "decode_step",
+		Accelerator: "NVIDIA RTX PRO 6000",
+		Hardware:    mustRooflineHardware(t, "g4-standard-48"),
+		Roofline: FunctionRoofline{
+			WeightBytes: 8_000_000_000, HBMBytes: 8_000_000_000, FLOPs: 1.6e10,
+			MemoryTimeMs: 5.0, PredictedMinMs: 5.0, Bottleneck: RooflineBottleneckMemory,
+		},
+		Rewrites:     []*pb.FunctionRewriteRuleInfo{{Rule: "fused_add_rmsnorm", AppliedCount: 32}},
+		ShapeSummary: "inputs=[bfloat16[1,4096]]; bound_weights=64; ops=96 (aten.mm.default x64)",
+	}
+
+	// Healthy plan (>= 70% roofline) and clamped >100% plan are not flagged.
+	if got := EvaluateFunctionPlanHealth(basePlan, &pb.FunctionStatsInfo{
+		Handle: 1, WarmCallCount: 10, WarmMeanMs: 6.5, CompileStatus: pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_COMPILED,
+	}); got.BadPlan || got.IssueURL != "" {
+		t.Fatalf("healthy plan flagged: %+v", got)
+	}
+	if got := EvaluateFunctionPlanHealth(basePlan, &pb.FunctionStatsInfo{
+		Handle: 1, WarmCallCount: 8, WarmMeanMs: 4.0, CompileStatus: pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_COMPILED,
+	}); got.BadPlan || got.Utilization != 1.0 {
+		t.Fatalf("expected healthy clamped utilization=1.0, got %+v", got)
+	}
+
+	// EAGER_FALLBACK is flagged with compile error and redacts private tokens even across the truncation boundary.
+	longErr := strings.Repeat("x", maxCompileErrorRunes-15) + " secret-pod.default.svc.cluster.local 10.128.0.4:50052 projects/private-proj"
+	fb := EvaluateFunctionPlanHealth(basePlan, &pb.FunctionStatsInfo{
+		Handle: 2, WarmCallCount: 1, WarmMeanMs: 8.0,
+		CompileStatus:  pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_EAGER_FALLBACK,
+		CompileBackend: "tpu", CompileError: longErr,
+	})
+	if !fb.BadPlan || fb.Reason != "eager_fallback" || !strings.Contains(fb.IssueBody, "EAGER_FALLBACK") || !strings.Contains(fb.IssueBody, "<redacted>") {
+		t.Fatalf("unexpected fallback health: %+v", fb)
+	}
+	for _, secret := range []string{"secret-pod", "cluster.local", "10.128.0.4", "private-proj"} {
+		if strings.Contains(fb.IssueBody, secret) || strings.Contains(fb.IssueURL, secret) {
+			t.Errorf("fallback report leaked %q", secret)
+		}
+	}
+
+	// Compiled but severely underperforming plan (20% roofline on 5 ms predicted) produces a valid GitHub issue URL.
+	slow := EvaluateFunctionPlanHealth(basePlan, &pb.FunctionStatsInfo{
+		Handle: 3, WarmCallCount: 12, WarmMeanMs: 25.0,
+		CompileStatus: pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_COMPILED, CompileBackend: "inductor",
+	})
+	if !slow.BadPlan || slow.Reason != "low_roofline_utilization" {
+		t.Fatalf("expected low_roofline_utilization BADPLAN, got %+v", slow)
+	}
+	assertNear(t, "utilization", slow.Utilization, 0.20, 1e-6)
+	u, err := url.Parse(slow.IssueURL)
+	if err != nil || u.Host != "github.com" || u.Path != "/gke-labs/generation-ai/issues/new" || u.Query().Get("labels") != "BADPLAN" || u.Query().Get("body") != slow.IssueBody {
+		t.Fatalf("unexpected issue URL %q (err=%v)", slow.IssueURL, err)
+	}
+	for _, want := range []string{"predicted_min_ms", "actual_warm_ms", "roofline_utilization_pct", "20.0%", "fused_add_rmsnorm", "bfloat16[1,4096]"} {
+		if !strings.Contains(slow.IssueBody, want) {
+			t.Errorf("IssueBody missing %q", want)
+		}
+	}
+
+	// Tiny sub-ms op, too few warm calls, and dynamic loops are not falsely flagged.
+	tiny := basePlan
+	tiny.Roofline.PredictedMinMs = 0.2
+	dyn := basePlan
+	dyn.Roofline.HasDynamicLoop = true
+	for _, tc := range []struct {
+		plan  DefinedFunctionPlan
+		calls uint64
+	}{{tiny, 50}, {basePlan, 4}, {dyn, 20}} {
+		if got := EvaluateFunctionPlanHealth(tc.plan, &pb.FunctionStatsInfo{
+			Handle: 4, WarmCallCount: tc.calls, WarmMeanMs: 200.0, CompileStatus: pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_COMPILED,
+		}); got.BadPlan {
+			t.Fatalf("unexpected BADPLAN for %+v", tc)
+		}
+	}
+}
+
+func TestRouterDefineFunctionRooflineCacheAndBadPlanReport(t *testing.T) {
+	ctx := t.Context()
+	worker := newFakeTensorWorker()
+	worker.deviceProps = &pb.DeviceProperties{Name: "NVIDIA L4", TotalMemoryBytes: 24 << 30}
+	workerAddr := startFakeWorkerServer(t, worker)
+	agentAddr := startAgent(t, &fakeAgent{endpoint: workerAddr})
+	srv := NewServer(nil, "", "", "nvidia-l4")
+	srv.UseLocalAgent(agentAddr)
+	client := startRouterGRPC(t, srv)
+
+	sess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:0"})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	sid := sess.GetSessionId()
+
+	defResp, err := client.DefineFunction(ctx, &pb.DefineFunctionRequest{
+		SessionId: sid, Name: "decode_proj", NumInputs: 1, BoundInputHandles: []uint64{101}, OutputSlots: []uint32{2},
+		SlotMeta: []*pb.SlotMeta{testSlotMeta("bfloat16", 1, 16384), testSlotMeta("bfloat16", 16384, 16384), testSlotMeta("bfloat16", 1, 16384)},
+		Ops:      []*pb.FunctionOp{{Op: "aten.mm.default", Args: []*pb.OpArg{slotArg(0), slotArg(1)}}},
+	})
+	if err != nil {
+		t.Fatalf("DefineFunction: %v", err)
+	}
+	fnHandle := defResp.GetHandle()
+	if plan, ok := srv.functionPlans.Get(functionPlanKey{sessionID: sid, handle: fnHandle}); !ok || plan.Accelerator != "NVIDIA L4" || plan.Roofline.PredictedMinMs < 1.5 {
+		t.Fatalf("unexpected cached plan: ok=%v plan=%+v", ok, plan)
+	}
+
+	worker.statsResp[sid] = &pb.GetSessionStatsResponse{
+		SessionId: sid, Device: "cuda:0", LiveFunctions: 1,
+		Functions: []*pb.FunctionStatsInfo{{
+			Handle: fnHandle, Name: "decode_proj", CallCount: 10, WarmCallCount: 10, WarmMeanMs: 15.0,
+			CompileStatus: pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_COMPILED, CompileBackend: "inductor",
+		}},
+	}
+	bad := srv.EvaluateSessionPlanHealth(sid, worker.statsResp[sid].GetFunctions())
+	if len(bad) != 1 || bad[0].Reason != "low_roofline_utilization" {
+		t.Fatalf("EvaluateSessionPlanHealth = %+v, want 1 low_roofline_utilization", bad)
+	}
+	for _, secret := range []string{sid, workerAddr, agentAddr, "127.0.0.1"} {
+		if strings.Contains(bad[0].IssueURL, secret) || strings.Contains(bad[0].IssueBody, secret) {
+			t.Errorf("report leaked %q", secret)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	srv.ManagementHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Report BADPLAN: decode_proj") {
+		t.Fatalf("management page missing Report BADPLAN link (status=%d)", rec.Code)
+	}
+
+	if _, err := client.FreeFunctions(ctx, &pb.FreeFunctionsRequest{SessionId: sid, Handles: []uint64{fnHandle}}); err != nil {
+		t.Fatalf("FreeFunctions: %v", err)
+	}
+	if _, ok := srv.functionPlans.Get(functionPlanKey{sessionID: sid, handle: fnHandle}); ok {
+		t.Fatalf("plan not evicted on FreeFunctions")
+	}
+
+	defResp2, err := client.DefineFunction(ctx, &pb.DefineFunctionRequest{SessionId: sid, Name: "decode_proj_2"})
+	if err != nil {
+		t.Fatalf("DefineFunction(2): %v", err)
+	}
+	if _, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sid}); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	if _, ok := srv.functionPlans.Get(functionPlanKey{sessionID: sid, handle: defResp2.GetHandle()}); ok {
+		t.Fatalf("plan not evicted on CloseSession")
+	}
+}

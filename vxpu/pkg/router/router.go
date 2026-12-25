@@ -187,6 +187,8 @@ type Server struct {
 	workerSessionLoop reconcileLoop
 	// functionTracer captures opt-in DefineFunction opstreams and session stats when non-nil.
 	functionTracer atomic.Pointer[functionTraceCapture]
+	// functionPlans caches analytical roofline estimates and rewrite summaries for active DefineFunction handles.
+	functionPlans functionPlanCache
 	// speculativeLoops tracks live acceptance counts and chooses draft depths in Go for speculative WhileLoopOp functions.
 	speculativeLoops speculativeLoopController
 	// pricingOptions holds the default owned-hardware pricing assumptions used in hardware estimates.
