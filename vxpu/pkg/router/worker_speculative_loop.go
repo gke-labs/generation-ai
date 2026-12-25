@@ -1213,7 +1213,8 @@ func matchNotAnyLastKeepdim(notSlot, expectedRawMask uint32, idx *bodySlotIndex)
 	src, okS := argSlot(ba[0])
 	dim, okD := argInt(ba[1])
 	kd, okK := argBool(ba[2])
-	return hvSlot, okS && okD && okK && src == expectedRawMask && dim == -1 && kd
+	rawMeta := idx.meta[src]
+	return hvSlot, okS && okD && okK && src == expectedRawMask && rawMeta != nil && isLastDim(dim, len(rawMeta.GetShape())) && kd
 }
 
 func sdpaOutputGuardedByHasValid(sdpaOutSlot, hasValidSlot uint32, idx *bodySlotIndex) bool {
@@ -1271,7 +1272,7 @@ func containsCausalMaskExpr(slot, pos1dSlot uint32, maxCacheLen int64, idx *body
 		lhs, ok0 := argSlot(b[0])
 		rhs, ok1 := argSlot(b[1])
 		return ok0 && ok1 && tracesToSlotThroughShapes(lhs, pos1dSlot, idx) && tracesToArange(rhs, maxCacheLen, idx)
-	case "aten.unsqueeze.default", "aten.view.default", "aten._unsafe_view.default", "aten.expand.default", "aten._to_copy.default", "aten.to.dtype":
+	case "aten.alias.default", "aten.unsqueeze.default", "aten.view.default", "aten._unsafe_view.default", "aten.expand.default", "aten._to_copy.default", "aten.to.dtype":
 		s, okS := argAtSlot(op, 0)
 		return okS && containsCausalMaskExpr(s, pos1dSlot, maxCacheLen, idx, seen)
 	case "aten.bitwise_and.Tensor", "aten.logical_and.default":
@@ -1303,7 +1304,7 @@ func tracesToArange(slot uint32, maxCacheLen int64, idx *bodySlotIndex) bool {
 				return ok0 && ok1 && start == 0 && (maxCacheLen == 0 || end == maxCacheLen)
 			}
 			return false
-		case "aten.unsqueeze.default", "aten.view.default", "aten._unsafe_view.default", "aten._to_copy.default", "aten.to.dtype":
+		case "aten.alias.default", "aten.unsqueeze.default", "aten.view.default", "aten._unsafe_view.default", "aten._to_copy.default", "aten.to.dtype":
 			s, okS := argAtSlot(op, 0)
 			if !okS {
 				return false
@@ -1326,7 +1327,7 @@ func tracesToSlotThroughShapes(slot, target uint32, idx *bodySlotIndex) bool {
 			return false
 		}
 		switch op.GetOp() {
-		case "aten.unsqueeze.default", "aten.view.default", "aten._unsafe_view.default", "aten._to_copy.default", "aten.to.dtype":
+		case "aten.alias.default", "aten.unsqueeze.default", "aten.view.default", "aten._unsafe_view.default", "aten._to_copy.default", "aten.to.dtype":
 			s, okS := argAtSlot(op, 0)
 			if !okS {
 				return false

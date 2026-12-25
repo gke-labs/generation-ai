@@ -17,6 +17,7 @@ package router
 import (
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
@@ -29,6 +30,14 @@ import (
 // WhileLoopDecoder + single-layer transformer decode with explicit KV cache
 // index_copy_ and causal SDPA, parameterized by batch size, EOS, and sampling guard.
 func autoregressiveWhileLoopReq(batchSize, maxSteps, maxCacheLen int64, withEOS, withSampleGuard, functionalKV bool) *pb.DefineFunctionRequest {
+	return buildAutoregressiveWhileLoopReq(batchSize, maxSteps, maxCacheLen, withEOS, withSampleGuard, functionalKV, 0)
+}
+
+func maskedCausalWhileLoopReq(batchSize, maxSteps, maskLen, maxCacheLen int64) *pb.DefineFunctionRequest {
+	return buildAutoregressiveWhileLoopReq(batchSize, maxSteps, maxCacheLen, true, true, false, maskLen)
+}
+
+func buildAutoregressiveWhileLoopReq(batchSize, maxSteps, maxCacheLen int64, withEOS, withSampleGuard, functionalKV bool, maskLen int64) *pb.DefineFunctionRequest {
 	// Outer inputs (dynamic):
 	//   0: prompt_ids [B, 4] int64
 	//   1: do_sample [] bool
@@ -46,6 +55,7 @@ func autoregressiveWhileLoopReq(batchSize, maxSteps, maxCacheLen int64, withEOS,
 	//   11: first_tok = full([B], 3) -> [B] int64
 	//   12: out_tokens = full([B, maxSteps], 2) -> [B, maxSteps] int64
 	//   13: done0 = full([B], false) -> [B] bool
+	//   14 (optional when maskLen > 0): decode_mask = full([B, maskLen], true) -> [B, maskLen] bool
 	outerMeta := []*pb.SlotMeta{
 		{Shape: []int64{batchSize, 4}, Dtype: "int64"},
 		{Shape: nil, Dtype: "bool"},
@@ -62,6 +72,20 @@ func autoregressiveWhileLoopReq(batchSize, maxSteps, maxCacheLen int64, withEOS,
 		{Shape: []int64{batchSize, maxSteps}, Dtype: "int64"},
 		{Shape: []int64{batchSize}, Dtype: "bool"},
 	}
+	preOps := []*pb.FunctionOp{
+		{Op: "aten.embedding.default", Args: []*pb.OpArg{opSlotArg(3), opSlotArg(0)}},
+		{Op: "aten.scalar_tensor.default", Args: []*pb.OpArg{{Kind: &pb.OpArg_IntVal{IntVal: 1}}}},
+		{Op: "aten.full.default", Args: []*pb.OpArg{intSeqOpArg([]int64{batchSize}), {Kind: &pb.OpArg_IntVal{IntVal: 3}}}},
+		{Op: "aten.full.default", Args: []*pb.OpArg{intSeqOpArg([]int64{batchSize, maxSteps}), {Kind: &pb.OpArg_IntVal{IntVal: 2}}}},
+		{Op: "aten.full.default", Args: []*pb.OpArg{intSeqOpArg([]int64{batchSize}), {Kind: &pb.OpArg_BoolVal{BoolVal: false}}}},
+	}
+	if maskLen > 0 {
+		preOps = append(preOps, &pb.FunctionOp{
+			Op:   "aten.full.default",
+			Args: []*pb.OpArg{intSeqOpArg([]int64{batchSize, maskLen}), {Kind: &pb.OpArg_BoolVal{BoolVal: true}}},
+		})
+		outerMeta = append(outerMeta, &pb.SlotMeta{Shape: []int64{batchSize, maskLen}, Dtype: "bool"})
+	}
 
 	carried := []uint32{10, 11, 12, 13}
 	invariants := []uint32{1, 2, 3, 4, 5, 8}
@@ -69,6 +93,11 @@ func autoregressiveWhileLoopReq(batchSize, maxSteps, maxCacheLen int64, withEOS,
 		carried = append(carried, 6, 7)
 	} else {
 		invariants = append(invariants, 6, 7)
+	}
+	var invDecodeMask uint32
+	if maskLen > 0 {
+		invDecodeMask = uint32(len(carried) + len(invariants))
+		invariants = append(invariants, 14)
 	}
 	numCarried := uint32(len(carried))
 	numInputs := numCarried + uint32(len(invariants))
@@ -133,6 +162,29 @@ func autoregressiveWhileLoopReq(batchSize, maxSteps, maxCacheLen int64, withEOS,
 	leMask := emit(&pb.FunctionOp{Op: "aten.le.Tensor", Args: []*pb.OpArg{opSlotArg(arangeRow), opSlotArg(posCol)}}, []int64{1, maxCacheLen}, "bool")
 	m3 := emit(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(leMask), {Kind: &pb.OpArg_IntVal{IntVal: 0}}}}, []int64{1, 1, maxCacheLen}, "bool")
 	attnMask := emit(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(m3), {Kind: &pb.OpArg_IntVal{IntVal: 1}}}}, []int64{1, 1, 1, maxCacheLen}, "bool")
+	var hasValid uint32
+	if maskLen > 0 {
+		var fullMask uint32
+		if maskLen < maxCacheLen {
+			fullMask = emit(&pb.FunctionOp{Op: "aten.constant_pad_nd.default", Args: []*pb.OpArg{opSlotArg(invDecodeMask), intSeqOpArg([]int64{0, maxCacheLen - maskLen}), {Kind: &pb.OpArg_FloatVal{FloatVal: 0}}}}, []int64{batchSize, maxCacheLen}, "bool")
+		} else {
+			fullMask = emit(&pb.FunctionOp{Op: "aten.alias.default", Args: []*pb.OpArg{opSlotArg(invDecodeMask)}}, []int64{batchSize, maxCacheLen}, "bool")
+		}
+		fm3 := emit(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(fullMask), {Kind: &pb.OpArg_IntVal{IntVal: 1}}}}, []int64{batchSize, 1, maxCacheLen}, "bool")
+		fm4 := emit(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(fm3), {Kind: &pb.OpArg_IntVal{IntVal: 2}}}}, []int64{batchSize, 1, 1, maxCacheLen}, "bool")
+		rawMask := emit(&pb.FunctionOp{Op: "aten.bitwise_and.Tensor", Args: []*pb.OpArg{opSlotArg(attnMask), opSlotArg(fm4)}}, []int64{batchSize, 1, 1, maxCacheLen}, "bool")
+		hasValid = emit(&pb.FunctionOp{Op: "aten.any.dim", Args: []*pb.OpArg{opSlotArg(rawMask), {Kind: &pb.OpArg_IntVal{IntVal: -1}}, {Kind: &pb.OpArg_BoolVal{BoolVal: true}}}}, []int64{batchSize, 1, 1, 1}, "bool")
+		notHV := emit(&pb.FunctionOp{Op: "aten.bitwise_not.default", Args: []*pb.OpArg{opSlotArg(hasValid)}}, []int64{batchSize, 1, 1, 1}, "bool")
+		attnMask = emit(&pb.FunctionOp{Op: "aten.bitwise_or.Tensor", Args: []*pb.OpArg{opSlotArg(rawMask), opSlotArg(notHV)}}, []int64{batchSize, 1, 1, maxCacheLen}, "bool")
+		fmLong := emit(&pb.FunctionOp{Op: "aten._to_copy.default", Args: []*pb.OpArg{opSlotArg(fullMask)}, Kwargs: []*pb.NamedOpArg{{Name: "dtype", Value: &pb.OpArg{Kind: &pb.OpArg_DtypeVal{DtypeVal: "int64"}}}}}, []int64{batchSize, maxCacheLen}, "int64")
+		cs := emit(&pb.FunctionOp{Op: "aten.cumsum.default", Args: []*pb.OpArg{opSlotArg(fmLong), {Kind: &pb.OpArg_IntVal{IntVal: -1}}}}, []int64{batchSize, maxCacheLen}, "int64")
+		sub := emit(&pb.FunctionOp{Op: "aten.sub.Tensor", Args: []*pb.OpArg{opSlotArg(cs), {Kind: &pb.OpArg_IntVal{IntVal: 1}}}}, []int64{batchSize, maxCacheLen}, "int64")
+		clamped := emit(&pb.FunctionOp{Op: "aten.clamp.default", Args: []*pb.OpArg{opSlotArg(sub), {Kind: &pb.OpArg_IntVal{IntVal: 0}}}}, []int64{batchSize, maxCacheLen}, "int64")
+		curPos := emit(&pb.FunctionOp{Op: "aten.index.Tensor", Args: []*pb.OpArg{opSlotArg(clamped), {Kind: &pb.OpArg_SequenceVal{SequenceVal: &pb.OpArgList{Items: []*pb.OpArg{{Kind: &pb.OpArg_NoneVal{NoneVal: true}}, opSlotArg(pos1d)}}}}}}, []int64{batchSize, 1}, "int64")
+		curPosF := emit(&pb.FunctionOp{Op: "aten._to_copy.default", Args: []*pb.OpArg{opSlotArg(curPos)}, Kwargs: []*pb.NamedOpArg{{Name: "dtype", Value: &pb.OpArg{Kind: &pb.OpArg_DtypeVal{DtypeVal: "float32"}}}}}, []int64{batchSize, 1}, "float32")
+		curPos3d := emit(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(curPosF), {Kind: &pb.OpArg_IntVal{IntVal: -1}}}}, []int64{batchSize, 1, 1}, "float32")
+		emb = emit(&pb.FunctionOp{Op: "aten.add.Tensor", Args: []*pb.OpArg{opSlotArg(emb), opSlotArg(curPos3d)}}, []int64{batchSize, 1, 16}, "float32")
+	}
 
 	flat := emit(&pb.FunctionOp{Op: "aten.view.default", Args: []*pb.OpArg{opSlotArg(emb), intSeqOpArg([]int64{batchSize, 16})}}, []int64{batchSize, 16}, "float32")
 	proj2d := emit(&pb.FunctionOp{Op: "aten.mm.default", Args: []*pb.OpArg{opSlotArg(flat), opSlotArg(invQKVW)}}, []int64{batchSize, 16}, "float32")
@@ -153,6 +205,10 @@ func autoregressiveWhileLoopReq(batchSize, maxSteps, maxCacheLen int64, withEOS,
 			{Name: "attn_mask", Value: opSlotArg(attnMask)},
 		},
 	}, []int64{batchSize, 2, 1, 8}, "float32")
+	if maskLen > 0 {
+		zeros := emit(&pb.FunctionOp{Op: "aten.zeros_like.default", Args: []*pb.OpArg{opSlotArg(attn)}}, []int64{batchSize, 2, 1, 8}, "float32")
+		attn = emit(&pb.FunctionOp{Op: "aten.where.self", Args: []*pb.OpArg{opSlotArg(hasValid), opSlotArg(attn), opSlotArg(zeros)}}, []int64{batchSize, 2, 1, 8}, "float32")
+	}
 	attnT := emit(&pb.FunctionOp{Op: "aten.transpose.int", Args: []*pb.OpArg{opSlotArg(attn), {Kind: &pb.OpArg_IntVal{IntVal: 1}}, {Kind: &pb.OpArg_IntVal{IntVal: 2}}}}, []int64{batchSize, 1, 2, 8}, "float32")
 	attnM := emit(&pb.FunctionOp{Op: "aten.view.default", Args: []*pb.OpArg{opSlotArg(attnT), intSeqOpArg([]int64{batchSize, 1, 16})}}, []int64{batchSize, 1, 16}, "float32")
 	logits3d := emit(&pb.FunctionOp{Op: "aten.linear.default", Args: []*pb.OpArg{opSlotArg(attnM), opSlotArg(invLMW)}}, []int64{batchSize, 1, 32}, "float32")
@@ -192,41 +248,36 @@ func autoregressiveWhileLoopReq(batchSize, maxSteps, maxCacheLen int64, withEOS,
 		bodyOutputs = append(bodyOutputs, kNext, vNext)
 	}
 
+	outTokensResultSlot := uint32(len(outerMeta)) + 2
 	for _, s := range carried {
 		outerMeta = append(outerMeta, proto.CloneOf(outerMeta[s]))
 	}
+	ops := append(preOps, &pb.FunctionOp{
+		UnpackOutputs: numCarried,
+		WhileLoop: &pb.WhileLoopOp{
+			CarriedSlots:   carried,
+			InvariantSlots: invariants,
+			Cond: &pb.FunctionSubgraph{
+				NumInputs:   numInputs,
+				Ops:         condOps,
+				OutputSlots: []uint32{condOut},
+				SlotMeta:    condMeta,
+			},
+			Body: &pb.FunctionSubgraph{
+				NumInputs:   numInputs,
+				Ops:         bodyOps,
+				OutputSlots: bodyOutputs,
+				SlotMeta:    bodyMeta,
+			},
+		},
+	})
 	return &pb.DefineFunctionRequest{
 		Name:              "test_autoregressive_while_loop",
 		NumInputs:         3,
 		BoundInputHandles: []uint64{101, 102, 103, 104, 105, 106},
-		Ops: []*pb.FunctionOp{
-			{Op: "aten.embedding.default", Args: []*pb.OpArg{opSlotArg(3), opSlotArg(0)}},
-			{Op: "aten.scalar_tensor.default", Args: []*pb.OpArg{{Kind: &pb.OpArg_IntVal{IntVal: 1}}}},
-			{Op: "aten.full.default", Args: []*pb.OpArg{intSeqOpArg([]int64{batchSize}), {Kind: &pb.OpArg_IntVal{IntVal: 3}}}},
-			{Op: "aten.full.default", Args: []*pb.OpArg{intSeqOpArg([]int64{batchSize, maxSteps}), {Kind: &pb.OpArg_IntVal{IntVal: 2}}}},
-			{Op: "aten.full.default", Args: []*pb.OpArg{intSeqOpArg([]int64{batchSize}), {Kind: &pb.OpArg_BoolVal{BoolVal: false}}}},
-			{
-				UnpackOutputs: numCarried,
-				WhileLoop: &pb.WhileLoopOp{
-					CarriedSlots:   carried,
-					InvariantSlots: invariants,
-					Cond: &pb.FunctionSubgraph{
-						NumInputs:   numInputs,
-						Ops:         condOps,
-						OutputSlots: []uint32{condOut},
-						SlotMeta:    condMeta,
-					},
-					Body: &pb.FunctionSubgraph{
-						NumInputs:   numInputs,
-						Ops:         bodyOps,
-						OutputSlots: bodyOutputs,
-						SlotMeta:    bodyMeta,
-					},
-				},
-			},
-		},
-		OutputSlots: []uint32{16},
-		SlotMeta:    outerMeta,
+		Ops:               ops,
+		OutputSlots:       []uint32{outTokensResultSlot},
+		SlotMeta:          outerMeta,
 	}
 }
 
@@ -305,6 +356,54 @@ func TestSpeculativeWhileLoop_RecognizesAndSynthesizesVerifyBody(t *testing.T) {
 		out, _ := rewriteDefineFunctionForDevice(req, "cpu")
 		if firstSpeculativePlan(out.GetOps()) == nil {
 			t.Fatalf("expected view with kwarg size to widen cleanly")
+		}
+	})
+
+	t.Run("left_padded_attention_mask_attaches_and_widens_mask", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			device      string
+			batchSize   int64
+			maskLen     int64
+			maxCacheLen int64
+			wantWidth   int64
+		}{
+			{"batch1_constant_pad_nd_cuda", "cuda:0", 1, 11, 32, 5},
+			{"batch2_alias_exact_len_cpu", "cpu", 2, 11, 11, 4},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := maskedCausalWhileLoopReq(tc.batchSize, 8, tc.maskLen, tc.maxCacheLen)
+				out, summary := rewriteDefineFunctionForDevice(req, tc.device)
+				plan := firstSpeculativePlan(out.GetOps())
+				if plan == nil {
+					t.Fatalf("expected speculative plan for masked causal loop, summary=%v", summary)
+				}
+				vb := plan.GetVerifyBody()
+				var sawSDPAMask, sawCurPos bool
+				cur := vb.GetNumInputs()
+				for _, op := range vb.GetOps() {
+					switch op.GetOp() {
+					case "aten.scaled_dot_product_attention.default":
+						maskSlot := op.GetKwargs()[0].GetValue().GetValueSlot()
+						wantMask := []int64{tc.batchSize, 1, tc.wantWidth, tc.maxCacheLen}
+						if got := vb.GetSlotMeta()[maskSlot].GetShape(); !slices.Equal(got, wantMask) {
+							t.Fatalf("widened SDPA attn_mask shape = %v, want %v", got, wantMask)
+						}
+						sawSDPAMask = true
+					case "aten.index.Tensor":
+						wantPos := []int64{tc.batchSize, tc.wantWidth}
+						if got := vb.GetSlotMeta()[cur].GetShape(); !slices.Equal(got, wantPos) {
+							t.Fatalf("widened cur_pos shape = %v, want %v", got, wantPos)
+						}
+						sawCurPos = true
+					}
+					cur += max(op.GetUnpackOutputs(), 1)
+				}
+				if !sawSDPAMask || !sawCurPos {
+					t.Fatalf("expected widened SDPA mask and cur_pos in verify_body, got sdpa=%v curPos=%v", sawSDPAMask, sawCurPos)
+				}
+			})
 		}
 	})
 }
@@ -465,6 +564,79 @@ func TestSpeculativeWhileLoop_FailsClosed(t *testing.T) {
 	t.Run("remap_op_arg_rejects_unmapped_slot", func(t *testing.T) {
 		if _, ok := remapOpArg(opSlotArg(99), map[uint32]uint32{0: 0}); ok {
 			t.Fatalf("expected remapOpArg to reject unmapped ValueSlot")
+		}
+	})
+
+	t.Run("masked_nan_guard_without_where_fails_closed", func(t *testing.T) {
+		req := maskedCausalWhileLoopReq(1, 8, 11, 32)
+		wl := req.Ops[6].WhileLoop
+		var sdpaSlot, whereSlot uint32
+		cur := wl.Body.NumInputs
+		for _, op := range wl.Body.Ops {
+			switch op.GetOp() {
+			case "aten.scaled_dot_product_attention.default":
+				sdpaSlot = cur
+			case "aten.where.self":
+				if len(op.Args) == 3 && op.Args[1].GetValueSlot() == sdpaSlot {
+					whereSlot = cur
+				}
+			case "aten.transpose.int":
+				if len(op.Args) > 0 && op.Args[0].GetValueSlot() == whereSlot {
+					op.Args[0] = opSlotArg(sdpaSlot)
+				}
+			}
+			cur += max(op.GetUnpackOutputs(), 1)
+		}
+		out, _ := rewriteDefineFunctionForDevice(req, "cpu")
+		if firstSpeculativePlan(out.GetOps()) != nil {
+			t.Fatalf("expected masked NaN guard with unguarded SDPA consumer to fail closed")
+		}
+	})
+
+	t.Run("non_causal_padding_mask_with_nan_guard_fails_closed", func(t *testing.T) {
+		req := maskedCausalWhileLoopReq(1, 8, 11, 32)
+		wl := req.Ops[6].WhileLoop
+		for _, op := range wl.Body.Ops {
+			if op.GetOp() == "aten.bitwise_and.Tensor" && len(op.Args) == 2 {
+				// Replace causal_mask & full_mask_4d with full_mask_4d & full_mask_4d (non-causal).
+				op.Args[0] = proto.CloneOf(op.Args[1])
+				break
+			}
+		}
+		out, _ := rewriteDefineFunctionForDevice(req, "cpu")
+		if firstSpeculativePlan(out.GetOps()) != nil {
+			t.Fatalf("expected non-causal padding mask with NaN guard to fail closed")
+		}
+	})
+
+	t.Run("cumsum_pad_and_bool_index_on_dynamic_dims_fail_closed", func(t *testing.T) {
+		dynSym := map[uint32]symShape{
+			0: {{symConst, 1}, {symM, 1}, {symConst, 8}},
+			1: {{symConst, 1}, {symConst, 32}},
+			2: {{symM, 1}},
+		}
+		cumsumOp := &pb.FunctionOp{Op: "aten.cumsum.default", Args: []*pb.OpArg{opSlotArg(0), {Kind: &pb.OpArg_IntVal{IntVal: 1}}}}
+		if _, _, ok := widenCumsumOp(cumsumOp, cumsumOp, dynSym); ok {
+			t.Fatalf("expected cumsum along dynamic symM dim to fail closed")
+		}
+		padOp := &pb.FunctionOp{Op: "aten.constant_pad_nd.default", Args: []*pb.OpArg{opSlotArg(0), intSeqOpArg([]int64{0, 0, 0, 2})}}
+		if _, _, ok := widenConstantPadNdOp(padOp, padOp, dynSym, &pb.SlotMeta{Shape: []int64{1, 3, 8}}); ok {
+			t.Fatalf("expected constant_pad_nd on dynamic symM dim to fail closed")
+		}
+		boolIdxOp := &pb.FunctionOp{
+			Op: "aten.index.Tensor",
+			Args: []*pb.OpArg{
+				opSlotArg(1),
+				{Kind: &pb.OpArg_SequenceVal{SequenceVal: &pb.OpArgList{Items: []*pb.OpArg{{Kind: &pb.OpArg_NoneVal{NoneVal: true}}, opSlotArg(2)}}}},
+			},
+		}
+		origMeta := []*pb.SlotMeta{
+			{Shape: []int64{1, 1, 8}, Dtype: "float32"},
+			{Shape: []int64{1, 32}, Dtype: "int64"},
+			{Shape: []int64{1}, Dtype: "bool"},
+		}
+		if _, _, ok := widenIndexOp(boolIdxOp, boolIdxOp, dynSym, origMeta, &pb.SlotMeta{Shape: []int64{1, 1}}, 1); ok {
+			t.Fatalf("expected aten.index.Tensor with bool index tensor to fail closed")
 		}
 	})
 }
@@ -799,6 +971,7 @@ with torch_vxpu.connect(router_addr, device=target_device) as sess:
     cache_b2 = rem_rand.allocate_cache(2, 32)
     dec_b2 = generate.WhileLoopDecoder(rem_rand, cache_b2, max_new_tokens=8, eos_token_ids=())
     comp_b2 = torch.compile(dec_b2, backend=compile_backend, fullgraph=True, dynamic=False)
+    prev_spec_handles = {f.handle for f in st_after_sample.functions if f.HasField("speculation")}
     with torch.no_grad():
         got_b2 = comp_b2(
             prompt_b2.to("vxpu"),
@@ -807,6 +980,31 @@ with torch_vxpu.connect(router_addr, device=target_device) as sess:
             mask_b2.to("vxpu"),
         ).cpu()
     assert torch.equal(got_b2, want_b2), f"B=2 random Qwen2.5 parity mismatch: got={got_b2.tolist()} want={want_b2.tolist()}"
+    st_b2 = get_stats(sess)
+    spec_fns_b2 = [f for f in st_b2.functions if f.HasField("speculation") and f.handle not in prev_spec_handles]
+    assert spec_fns_b2, f"expected left-padded B=2 Qwen2.5 loop to attach speculation, stats={st_b2.functions}"
+
+    # 3b. Left-padded B=1 bucketed prompt on repeating cycle must accept speculative drafts.
+    prompt_pad1 = torch.tensor([[0, 0, 3, 4, 5, 6, 7, 8, 2, 9, 3]], dtype=torch.long)
+    mask_pad1 = torch.tensor([[0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1]], dtype=torch.long)
+    want_pad1 = run_local(ref_m1, prompt_pad1, max_new_tokens=10, eos_ids=(2,), attn_mask=mask_pad1)
+    rem_pad1 = build_transition_qwen(trans_eos).to("vxpu")
+    cache_pad1 = rem_pad1.allocate_cache(1, 32)
+    dec_pad1 = generate.WhileLoopDecoder(rem_pad1, cache_pad1, max_new_tokens=10, eos_token_ids=(2,))
+    comp_pad1 = torch.compile(dec_pad1, backend=compile_backend, fullgraph=True, dynamic=False)
+    prev_spec_handles = {f.handle for f in st_b2.functions if f.HasField("speculation")}
+    with torch.no_grad():
+        got_pad1 = comp_pad1(
+            prompt_pad1.to("vxpu"),
+            torch.tensor(False, device="vxpu"),
+            torch.tensor(1.0, device="vxpu"),
+            mask_pad1.to("vxpu"),
+        ).cpu()
+    assert torch.equal(got_pad1, want_pad1), f"left-padded B=1 parity mismatch: got={got_pad1.tolist()} want={want_pad1.tolist()}"
+    st_pad1 = get_stats(sess)
+    spec_fns_pad1 = [f for f in st_pad1.functions if f.HasField("speculation") and f.handle not in prev_spec_handles]
+    assert spec_fns_pad1 and spec_fns_pad1[-1].speculation.verify_step_count > 0, f"expected verify steps on left-padded B=1, stats={st_pad1.functions}"
+    assert spec_fns_pad1[-1].speculation.accepted_by_position[0] > 0, f"expected accepted drafts on left-padded B=1, got {spec_fns_pad1[-1].speculation}"
 
     # 4. Zero-acceptance workload triggers dynamic Go backoff to K=0 on Call 2.
     # Model cycles 10->11->12->13->14->15->16->17->18->19, while prompt repeats each token

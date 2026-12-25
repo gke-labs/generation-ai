@@ -84,6 +84,7 @@ var (
 		"aten._to_copy.default":    true,
 		"aten.abs.default":         true,
 		"aten.add.Scalar":          true,
+		"aten.alias.default":       true,
 		"aten.bitwise_not.default": true,
 		"aten.clamp.default":       true,
 		"aten.clamp_max.default":   true,
@@ -171,7 +172,7 @@ func synthesizeVerifyBody(
 		for k := range cnt {
 			origOutMetas[k] = idx.meta[idx.opStarts[opIdx]+k]
 		}
-		newOp, outSyms, ok := widenOpForVerify(op, slotMap, symShapes, origOutMetas, batchSize, verifyWidth)
+		newOp, outSyms, ok := widenOpForVerify(op, slotMap, symShapes, idx.meta, origOutMetas, batchSize, verifyWidth)
 		if !ok {
 			return nil, nil, false
 		}
@@ -355,6 +356,7 @@ func widenOpForVerify(
 	op *pb.FunctionOp,
 	slotMap map[uint32]uint32,
 	symShapes map[uint32]symShape,
+	origMeta []*pb.SlotMeta,
 	origOutMetas []*pb.SlotMeta,
 	batchSize, verifyWidth int64,
 ) (*pb.FunctionOp, []symShape, bool) {
@@ -384,6 +386,12 @@ func widenOpForVerify(
 		return widenAxisOp(op, remapped, symShapes)
 	case "aten.mean.dim", "aten.sum.dim_IntList", "aten.amax.default", "aten.any.dim":
 		return widenReductionOp(op, remapped, symShapes)
+	case "aten.cumsum.default":
+		return widenCumsumOp(op, remapped, symShapes)
+	case "aten.constant_pad_nd.default":
+		return widenConstantPadNdOp(op, remapped, symShapes, origOutMetas[0])
+	case "aten.index.Tensor", "aten.index_select.default":
+		return widenIndexOp(op, remapped, symShapes, origMeta, origOutMetas[0], batchSize)
 	case "aten.cat.default":
 		return widenCatOp(op, remapped, symShapes, origOutMetas[0])
 	case "aten.split.Tensor", "aten.split_with_sizes.default":
@@ -601,14 +609,22 @@ func widenAttentionOrKVOp(op, remapped *pb.FunctionOp, symShapes map[uint32]symS
 		}
 		return remapped, []symShape{slices.Clone(cSym)}, true
 	case "aten.scaled_dot_product_attention.default":
-		qSlot, okQ := argAtSlot(op, 0)
-		kSlot, okK := argAtSlot(op, 1)
-		vSlot, okV := argAtSlot(op, 2)
+		b, ok := bindOp(op, "aten.scaled_dot_product_attention.default", 0,
+			"query", "key", "value", "attn_mask", "dropout_p", "is_causal", "scale", "enable_gqa")
+		if !ok {
+			return nil, nil, false
+		}
+		qSlot, okQ := argSlot(b[0])
+		kSlot, okK := argSlot(b[1])
+		vSlot, okV := argSlot(b[2])
 		if !okQ || !okK || !okV {
 			return nil, nil, false
 		}
 		qSym, kSym, vSym := symShapes[qSlot], symShapes[kSlot], symShapes[vSlot]
 		if len(qSym) != 4 || qSym[2].kind != symM || kSym.hasDynamic() || vSym.hasDynamic() {
+			return nil, nil, false
+		}
+		if maskSlot, okM := argSlot(b[3]); okM && !verifySDPAMaskSymShape(symShapes[maskSlot], qSym, kSym) {
 			return nil, nil, false
 		}
 		return remapped, []symShape{slices.Clone(qSym)}, true
@@ -639,6 +655,148 @@ func widenAttentionOrKVOp(op, remapped *pb.FunctionOp, symShapes map[uint32]symS
 	default:
 		return nil, nil, false
 	}
+}
+
+func verifySDPAMaskSymShape(maskSym, qSym, kSym symShape) bool {
+	if len(maskSym) < 2 || len(maskSym) > 4 || len(kSym) != 4 {
+		return false
+	}
+	if maskSym[len(maskSym)-2].kind != symM || maskSym[len(maskSym)-1] != kSym[2] {
+		return false
+	}
+	offset := 4 - len(maskSym)
+	for i := range len(maskSym) - 2 {
+		d := maskSym[i]
+		if d.kind != symConst || (d.val != 1 && d != qSym[i+offset]) {
+			return false
+		}
+	}
+	return true
+}
+
+func widenCumsumOp(op, remapped *pb.FunctionOp, symShapes map[uint32]symShape) (*pb.FunctionOp, []symShape, bool) {
+	b, ok := bindOp(op, "aten.cumsum.default", 0, "self", "dim", "dtype")
+	if !ok {
+		return nil, nil, false
+	}
+	s, okS := argSlot(b[0])
+	if !okS {
+		return nil, nil, false
+	}
+	inSym := symShapes[s]
+	dim, okD := argNormDim(b[1], len(inSym))
+	if !okD || inSym[dim].kind != symConst {
+		return nil, nil, false
+	}
+	return remapped, []symShape{slices.Clone(inSym)}, true
+}
+
+func widenConstantPadNdOp(op, remapped *pb.FunctionOp, symShapes map[uint32]symShape, outMeta *pb.SlotMeta) (*pb.FunctionOp, []symShape, bool) {
+	b, ok := bindOp(op, "aten.constant_pad_nd.default", 0, "self", "pad", "value")
+	if !ok {
+		return nil, nil, false
+	}
+	s, okS := argSlot(b[0])
+	pad, okP := argIntSeq(b[1])
+	if !okS || !okP || len(pad)%2 != 0 {
+		return nil, nil, false
+	}
+	inSym := symShapes[s]
+	numPadDims := len(pad) / 2
+	if numPadDims > len(inSym) || len(outMeta.GetShape()) != len(inSym) {
+		return nil, nil, false
+	}
+	out := slices.Clone(inSym)
+	for i := range numPadDims {
+		padLeft, padRight := pad[2*i], pad[2*i+1]
+		if padLeft == 0 && padRight == 0 {
+			continue
+		}
+		d := len(inSym) - 1 - i
+		if inSym[d].kind != symConst {
+			return nil, nil, false
+		}
+		newSize := inSym[d].val + padLeft + padRight
+		if newSize < 0 || newSize != outMeta.GetShape()[d] {
+			return nil, nil, false
+		}
+		out[d] = symDim{kind: symConst, val: newSize}
+	}
+	return remapped, []symShape{out}, true
+}
+
+func widenIndexOp(
+	op, remapped *pb.FunctionOp,
+	symShapes map[uint32]symShape,
+	origMeta []*pb.SlotMeta,
+	outMeta *pb.SlotMeta,
+	batchSize int64,
+) (*pb.FunctionOp, []symShape, bool) {
+	var selfSlot, idxSlot uint32
+	idxDim := -1
+	require1DIdx := false
+	switch op.GetOp() {
+	case "aten.index.Tensor":
+		b, ok := bindOp(op, "aten.index.Tensor", 0, "self", "indices")
+		if !ok {
+			return nil, nil, false
+		}
+		var okS bool
+		if selfSlot, okS = argSlot(b[0]); !okS {
+			return nil, nil, false
+		}
+		sv, okSeq := b[1].GetKind().(*pb.OpArg_SequenceVal)
+		if !okSeq {
+			return nil, nil, false
+		}
+		items := sv.SequenceVal.GetItems()
+		if len(items) == 0 || len(items) > len(symShapes[selfSlot]) {
+			return nil, nil, false
+		}
+		for i, it := range items {
+			if isNoneArg(it) {
+				continue
+			}
+			s, okI := argSlot(it)
+			if !okI || idxDim >= 0 {
+				return nil, nil, false
+			}
+			idxDim, idxSlot = i, s
+		}
+	case "aten.index_select.default":
+		b, ok := bindOp(op, "aten.index_select.default", 0, "self", "dim", "index")
+		if !ok {
+			return nil, nil, false
+		}
+		var okS, okI, okD bool
+		if selfSlot, okS = argSlot(b[0]); !okS {
+			return nil, nil, false
+		}
+		if idxSlot, okI = argSlot(b[2]); !okI {
+			return nil, nil, false
+		}
+		if idxDim, okD = argNormDim(b[1], len(symShapes[selfSlot])); !okD {
+			return nil, nil, false
+		}
+		require1DIdx = true
+	default:
+		return nil, nil, false
+	}
+
+	selfSym, idxSym := symShapes[selfSlot], symShapes[idxSlot]
+	if idxDim < 0 || selfSym[idxDim].kind != symConst || (require1DIdx && len(idxSym) != 1) ||
+		int(idxSlot) >= len(origMeta) || origMeta[idxSlot] == nil || !isIntDtype(origMeta[idxSlot].GetDtype()) ||
+		(selfSym.hasDynamic() && idxSym.hasDynamic()) {
+		return nil, nil, false
+	}
+	out := make(symShape, 0, len(selfSym)-1+len(idxSym))
+	out = append(out, selfSym[:idxDim]...)
+	out = append(out, idxSym...)
+	out = append(out, selfSym[idxDim+1:]...)
+	if !slices.Equal(out.concrete(batchSize, 1), outMeta.GetShape()) {
+		return nil, nil, false
+	}
+	return remapped, []symShape{out}, true
 }
 
 func broadcastSymShapes(a, b symShape) (symShape, bool) {
