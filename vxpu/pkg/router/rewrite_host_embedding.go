@@ -16,6 +16,7 @@ package router
 
 import (
 	"math"
+	"slices"
 
 	"google.golang.org/protobuf/proto"
 
@@ -89,18 +90,32 @@ func rewriteHostEmbeddings(req *pb.DefineFunctionRequest, device string, hbmBudg
 }
 
 func collectHostEmbeddingInfo(req *pb.DefineFunctionRequest, bound map[uint32]uint64) (map[uint64]*hostEmbeddingInfo, int64) {
+	slots := make([]uint32, 0, len(bound))
+	for slot := range bound {
+		slots = append(slots, slot)
+	}
+	slices.Sort(slots)
+
 	info := make(map[uint64]*hostEmbeddingInfo, len(bound))
-	var totalBytes int64
-	for slot, handle := range bound {
+	for _, slot := range slots {
+		handle := bound[slot]
 		meta := slotMetaAt(req.GetSlotMeta(), slot)
 		nbytes, ok := slotMetaBytes(meta)
 		is2D := ok && len(meta.GetShape()) == 2 && meta.GetShape()[0] > 0 && meta.GetShape()[1] > 0
 		if cur, seen := info[handle]; !seen {
 			info[handle] = &hostEmbeddingInfo{bytes: nbytes, is2D: is2D}
-			totalBytes = satAddInt64(totalBytes, nbytes)
-		} else if cur.bytes != nbytes || !is2D {
-			cur.is2D = false
+		} else {
+			if cur.bytes != nbytes || !is2D {
+				cur.is2D = false
+			}
+			if nbytes > cur.bytes {
+				cur.bytes = nbytes
+			}
 		}
+	}
+	var totalBytes int64
+	for _, entry := range info {
+		totalBytes = satAddInt64(totalBytes, entry.bytes)
 	}
 	return info, totalBytes
 }

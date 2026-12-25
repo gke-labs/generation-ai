@@ -97,4 +97,39 @@ func TestRewriteHostEmbeddings(t *testing.T) {
 			t.Fatalf("sum=%v op=%q lowering=%v", sum, wl.GetBody().GetOps()[0].GetOp(), wl.GetLowering())
 		}
 	})
+
+	t.Run("deterministic_bound_bytes_with_duplicate_slots", func(t *testing.T) {
+		small := testSlotMeta("bfloat16", 128, 64)
+		large := testSlotMeta("bfloat16", 512, 64)
+		other := testSlotMeta("bfloat16", 64, 64)
+		wantLarge := int64(512 * 64 * 2)
+		wantOther := int64(64 * 64 * 2)
+		wantTotal := wantLarge + wantOther
+
+		cases := []struct {
+			name     string
+			slotMeta []*pb.SlotMeta
+		}{
+			{"valid_then_missing", []*pb.SlotMeta{testSlotMeta("int64", 1, 1), large, nil, other}},
+			{"missing_then_valid", []*pb.SlotMeta{testSlotMeta("int64", 1, 1), nil, large, other}},
+			{"small_then_large", []*pb.SlotMeta{testSlotMeta("int64", 1, 1), small, large, other}},
+			{"large_then_small", []*pb.SlotMeta{testSlotMeta("int64", 1, 1), large, small, other}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := &pb.DefineFunctionRequest{
+					NumInputs:         1,
+					BoundInputHandles: []uint64{301, 301, 302},
+					SlotMeta:          tc.slotMeta,
+				}
+				bound := rootBoundInputs(req)
+				for i := range 50 {
+					info, total := collectHostEmbeddingInfo(req, bound)
+					if total != wantTotal || info[301].bytes != wantLarge || info[301].is2D || info[302].bytes != wantOther || !info[302].is2D {
+						t.Fatalf("iter %d: total=%d (want %d), h301=%+v, h302=%+v", i, total, wantTotal, info[301], info[302])
+					}
+				}
+			})
+		}
+	})
 }
