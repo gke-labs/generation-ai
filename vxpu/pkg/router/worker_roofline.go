@@ -297,6 +297,10 @@ func indexedBoundSlices(op *pb.FunctionOp, slotMeta []*pb.SlotMeta, bound map[ui
 		if args := op.GetArgs(); len(args) >= 4 {
 			wArgs, idxArg = args[1:3], args[3]
 		}
+	case bf16IndexedMatvecWorkerOp, hostBF16IndexedMatvecWorkerOp:
+		if a, ok := bindOp(op, name, 0, "x", "weight", "expert_indices"); ok {
+			wArgs, idxArg = a[1:2], a[2]
+		}
 	case "aten.embedding.default", hostEmbeddingWorkerOp:
 		if a, ok := bindOp(op, name, 0, "weight", "indices", "padding_idx", "scale_grad_by_freq", "sparse"); ok {
 			wArgs, idxArg = a[:1], a[1]
@@ -352,6 +356,12 @@ func opRooflineCost(op *pb.FunctionOp, outSlot uint32, slotMeta []*pb.SlotMeta, 
 		}
 	} else if (name == fp8BlockLinearWorkerOp || name == fp8BlockIndexedMatvecWorkerOp || name == fp8BlockGroupedMMWorkerOp) && len(op.GetArgs()) >= 2 {
 		aArg, bArg, forceFP8 = op.GetArgs()[0], op.GetArgs()[1], true
+	} else if name == bf16IndexedMatvecWorkerOp || name == hostBF16IndexedMatvecWorkerOp {
+		a, okB := bindOp(op, name, 0, "x", "weight", "expert_indices")
+		if !okB {
+			return 0, false, 0
+		}
+		aArg, bArg = a[0], a[1]
 	} else {
 		return 0, false, 0
 	}
@@ -383,6 +393,8 @@ func gemmFLOPs(opName string, a, b, out []int64) float64 {
 		return mulFLOPs(a[0], b[2], a[1])
 	case opName == fp8BlockIndexedMatvecWorkerOp && len(a) == 2 && len(b) == 3:
 		return mulFLOPs(a[0], b[1], b[2])
+	case (opName == bf16IndexedMatvecWorkerOp || opName == hostBF16IndexedMatvecWorkerOp) && len(b) == 3 && len(out) == 3:
+		return mulFLOPs(out[0], out[1], out[2], b[2])
 	case opName == fp8BlockGroupedMMWorkerOp && len(a) == 2 && len(out) == 2:
 		return mulFLOPs(a[0], out[1], a[1])
 	case opName == "aten.matmul.default":

@@ -15,6 +15,7 @@
 package router
 
 import (
+	"cmp"
 	"math"
 	"slices"
 
@@ -27,86 +28,151 @@ import (
 const (
 	hostEmbeddingRuleName             = "host_embedding_offload"
 	hostEmbeddingWorkerOp             = "vxpu.host_embedding.default"
+	hostMoERuleName                   = "host_moe_offload"
+	hostBF16IndexedMatvecWorkerOp     = "vxpu.host_bf16_indexed_matvec.default"
 	defaultHostEmbeddingMinTableBytes = int64(256) << 20
 	defaultHostEmbeddingHBMFraction   = 0.50
+	defaultHostMoEHBMFraction         = 0.85
 )
 
 func init() {
 	pureOps[hostEmbeddingWorkerOp] = true
+	pureOps[hostBF16IndexedMatvecWorkerOp] = true
 }
 
-type hostEmbeddingInfo struct {
+type hostOffloadInfo struct {
 	bytes        int64
 	is2D         bool
+	isBF16Bank   bool
 	usedEmbed    bool
+	usedMoE      bool
 	disqualified bool
+	offloadEmbed bool
+	offloadMoE   bool
 }
 
-func (h *hostEmbeddingInfo) eligible() bool {
-	return h != nil && h.is2D && h.bytes >= defaultHostEmbeddingMinTableBytes && h.usedEmbed && !h.disqualified
+func (h *hostOffloadInfo) embedCandidate() bool {
+	return h != nil && h.is2D && h.bytes >= defaultHostEmbeddingMinTableBytes
 }
 
-// rewriteHostEmbeddings rewrites aten.embedding.default on large read-only
-// bound weight tables to vxpu.host_embedding.default when accelerator HBM is
-// constrained and the table has no non-embedding uses.
-func rewriteHostEmbeddings(req *pb.DefineFunctionRequest, device string, hbmBudgetBytes int64) (*pb.DefineFunctionRequest, int) {
+func (h *hostOffloadInfo) embedEligible() bool {
+	return h.embedCandidate() && h.usedEmbed && !h.disqualified
+}
+
+func (h *hostOffloadInfo) moeCandidate() bool {
+	return h != nil && h.isBF16Bank && h.bytes > 0
+}
+
+func (h *hostOffloadInfo) moeEligible() bool {
+	return h.moeCandidate() && h.usedMoE && !h.disqualified
+}
+
+// rewriteHostOffloads offloads eligible read-only bound weight tables to host
+// RAM under an accelerator HBM budget. Tier 1 offloads large pure-gather
+// embedding tables to vxpu.host_embedding.default. If remaining bound weights
+// still exceed the HBM budget, Tier 2 ranks eligible [E, N, K] BF16 routed MoE
+// expert banks by byte size and rewrites their vxpu.bf16_indexed_matvec.default
+// ops to vxpu.host_bf16_indexed_matvec.default until remaining resident weights
+// fit within budget.
+func rewriteHostOffloads(req *pb.DefineFunctionRequest, device string, hbmBudgetBytes int64) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
 	if req == nil || len(req.GetOps()) == 0 || len(req.GetBoundInputHandles()) == 0 || hbmBudgetBytes <= 0 {
-		return req, 0
+		return req, nil
 	}
 	if dev := kernelplan.NormalizeDeviceType(device); dev != "cuda" && dev != "tpu" {
-		return req, 0
+		return req, nil
 	}
 	bound := rootBoundInputs(req)
-	info, totalBoundBytes := collectHostEmbeddingInfo(req, bound)
-	if totalBoundBytes < int64(float64(hbmBudgetBytes)*defaultHostEmbeddingHBMFraction) {
-		return req, 0
+	info, totalBoundBytes := collectHostOffloadInfo(req, bound)
+	embedTrigger := int64(float64(hbmBudgetBytes) * defaultHostEmbeddingHBMFraction)
+	moeBudget := int64(float64(hbmBudgetBytes) * defaultHostMoEHBMFraction)
+	if totalBoundBytes < embedTrigger && totalBoundBytes <= moeBudget {
+		return req, nil
 	}
 	hasCandidate := false
 	for _, entry := range info {
-		if entry.is2D && entry.bytes >= defaultHostEmbeddingMinTableBytes {
+		if entry.embedCandidate() || (totalBoundBytes > moeBudget && entry.moeCandidate()) {
 			hasCandidate = true
 			break
 		}
 	}
 	if !hasCandidate {
-		return req, 0
+		return req, nil
 	}
 	rootInputs := req.GetNumInputs() + uint32(len(req.GetBoundInputHandles()))
-	if !scanHostEmbeddingSubgraph(rootInputs, req.GetOps(), req.GetOutputSlots(), bound, info, 0) {
-		return req, 0
+	if !scanHostOffloadSubgraph(rootInputs, req.GetOps(), req.GetOutputSlots(), bound, info, 0) {
+		return req, nil
 	}
-	hasEligible := false
-	for _, entry := range info {
-		if entry.eligible() {
-			hasEligible = true
-			break
+	var offloadedEmbedBytes int64
+	hasEmbedOffload := false
+	if totalBoundBytes >= embedTrigger {
+		for _, entry := range info {
+			if entry.embedEligible() {
+				entry.offloadEmbed = true
+				hasEmbedOffload = true
+				offloadedEmbedBytes = satAddInt64(offloadedEmbedBytes, entry.bytes)
+			}
 		}
 	}
-	if !hasEligible {
-		return req, 0
+	residentBytes := totalBoundBytes - offloadedEmbedBytes
+	hasMoEOffload := false
+	if residentBytes > moeBudget {
+		var moeHandles []uint64
+		for h, entry := range info {
+			if entry.moeEligible() {
+				moeHandles = append(moeHandles, h)
+			}
+		}
+		slices.SortFunc(moeHandles, func(a, b uint64) int {
+			return cmp.Or(cmp.Compare(info[b].bytes, info[a].bytes), cmp.Compare(a, b))
+		})
+		for _, h := range moeHandles {
+			if residentBytes <= moeBudget {
+				break
+			}
+			entry := info[h]
+			entry.offloadMoE = true
+			hasMoEOffload = true
+			residentBytes -= entry.bytes
+		}
+	}
+	if !hasEmbedOffload && !hasMoEOffload {
+		return req, nil
 	}
 	out := proto.CloneOf(req)
-	return out, rewriteHostEmbeddingOps(out.GetOps(), bound, info)
+	embedCount, moeCount := rewriteHostOffloadOps(out.GetOps(), bound, info)
+	var summary []*pb.FunctionRewriteRuleInfo
+	if embedCount > 0 {
+		summary = append(summary, &pb.FunctionRewriteRuleInfo{Rule: hostEmbeddingRuleName, AppliedCount: uint32(embedCount)})
+	}
+	if moeCount > 0 {
+		summary = append(summary, &pb.FunctionRewriteRuleInfo{Rule: hostMoERuleName, AppliedCount: uint32(moeCount)})
+	}
+	return out, summary
 }
 
-func collectHostEmbeddingInfo(req *pb.DefineFunctionRequest, bound map[uint32]uint64) (map[uint64]*hostEmbeddingInfo, int64) {
+func collectHostOffloadInfo(req *pb.DefineFunctionRequest, bound map[uint32]uint64) (map[uint64]*hostOffloadInfo, int64) {
 	slots := make([]uint32, 0, len(bound))
 	for slot := range bound {
 		slots = append(slots, slot)
 	}
 	slices.Sort(slots)
 
-	info := make(map[uint64]*hostEmbeddingInfo, len(bound))
+	info := make(map[uint64]*hostOffloadInfo, len(bound))
 	for _, slot := range slots {
 		handle := bound[slot]
 		meta := slotMetaAt(req.GetSlotMeta(), slot)
 		nbytes, ok := slotMetaBytes(meta)
-		is2D := ok && len(meta.GetShape()) == 2 && meta.GetShape()[0] > 0 && meta.GetShape()[1] > 0
+		sh := meta.GetShape()
+		is2D := ok && len(sh) == 2 && sh[0] > 0 && sh[1] > 0
+		isBF16Bank := ok && meta.GetDtype() == "bfloat16" && len(sh) == 3 && sh[0] > 0 && sh[1] > 0 && sh[2] > 0
 		if cur, seen := info[handle]; !seen {
-			info[handle] = &hostEmbeddingInfo{bytes: nbytes, is2D: is2D}
+			info[handle] = &hostOffloadInfo{bytes: nbytes, is2D: is2D, isBF16Bank: isBF16Bank}
 		} else {
 			if cur.bytes != nbytes || !is2D {
 				cur.is2D = false
+			}
+			if cur.bytes != nbytes || !isBF16Bank {
+				cur.isBF16Bank = false
 			}
 			if nbytes > cur.bytes {
 				cur.bytes = nbytes
@@ -120,12 +186,12 @@ func collectHostEmbeddingInfo(req *pb.DefineFunctionRequest, bound map[uint32]ui
 	return info, totalBytes
 }
 
-func scanHostEmbeddingSubgraph(
+func scanHostOffloadSubgraph(
 	numInputs uint32,
 	ops []*pb.FunctionOp,
 	outputSlots []uint32,
 	slotHandle map[uint32]uint64,
-	info map[uint64]*hostEmbeddingInfo,
+	info map[uint64]*hostOffloadInfo,
 	depth int,
 ) bool {
 	if depth > maxSubgraphDepth {
@@ -146,10 +212,10 @@ func scanHostEmbeddingSubgraph(
 			return false
 		}
 		if wl := op.GetWhileLoop(); wl != nil {
-			if !scanHostEmbeddingWhileLoop(wl, slotHandle, info, disqualify, depth) {
+			if !scanHostOffloadWhileLoop(wl, slotHandle, info, disqualify, depth) {
 				return false
 			}
-		} else if !scanHostEmbeddingOp(op, curSlot, slotHandle, info, disqualify) {
+		} else if !scanHostOffloadOp(op, curSlot, slotHandle, info, disqualify) {
 			return false
 		}
 		curSlot += uint32(outCount)
@@ -157,10 +223,10 @@ func scanHostEmbeddingSubgraph(
 	return true
 }
 
-func scanHostEmbeddingWhileLoop(
+func scanHostOffloadWhileLoop(
 	wl *pb.WhileLoopOp,
 	slotHandle map[uint32]uint64,
-	info map[uint64]*hostEmbeddingInfo,
+	info map[uint64]*hostOffloadInfo,
 	disqualify func(...uint32),
 	depth int,
 ) bool {
@@ -175,61 +241,80 @@ func scanHostEmbeddingWhileLoop(
 		}
 	}
 	for _, sub := range []*pb.FunctionSubgraph{wl.GetCond(), wl.GetBody()} {
-		if sub != nil && !scanHostEmbeddingSubgraph(sub.GetNumInputs(), sub.GetOps(), sub.GetOutputSlots(), inner, info, depth+1) {
+		if sub != nil && !scanHostOffloadSubgraph(sub.GetNumInputs(), sub.GetOps(), sub.GetOutputSlots(), inner, info, depth+1) {
 			return false
 		}
 	}
 	return true
 }
 
-func scanHostEmbeddingOp(
+func scanHostOffloadOp(
 	op *pb.FunctionOp,
 	curSlot uint32,
 	slotHandle map[uint32]uint64,
-	info map[uint64]*hostEmbeddingInfo,
+	info map[uint64]*hostOffloadInfo,
 	disqualify func(...uint32),
 ) bool {
 	inSlots, ok := collectOpValueSlots(op, curSlot)
 	if !ok {
 		return false
 	}
-	wSlot, ok := pureEmbeddingWeightSlot(op)
-	if !ok {
-		disqualify(inSlots...)
+	if wSlot, okE := pureEmbeddingWeightSlot(op); okE {
+		disqualifyExcept(inSlots, wSlot, disqualify)
+		if h, okH := slotHandle[wSlot]; okH {
+			info[h].usedEmbed = true
+		}
 		return true
 	}
-	for _, s := range inSlots {
-		if s != wSlot {
-			disqualify(s)
+	if wSlot, okM := pureBF16IndexedMatvecWeightSlot(op); okM {
+		disqualifyExcept(inSlots, wSlot, disqualify)
+		if h, okH := slotHandle[wSlot]; okH {
+			info[h].usedMoE = true
 		}
+		return true
 	}
-	if h, ok := slotHandle[wSlot]; ok {
-		info[h].usedEmbed = true
-	}
+	disqualify(inSlots...)
 	return true
 }
 
-func rewriteHostEmbeddingOps(ops []*pb.FunctionOp, slotHandle map[uint32]uint64, info map[uint64]*hostEmbeddingInfo) int {
-	count := 0
+func disqualifyExcept(inSlots []uint32, keep uint32, disqualify func(...uint32)) {
+	for _, s := range inSlots {
+		if s != keep {
+			disqualify(s)
+		}
+	}
+}
+
+func rewriteHostOffloadOps(ops []*pb.FunctionOp, slotHandle map[uint32]uint64, info map[uint64]*hostOffloadInfo) (int, int) {
+	embedCount, moeCount := 0, 0
 	for _, op := range ops {
 		if wl := op.GetWhileLoop(); wl != nil {
 			inner := whileLoopInvariantHandles(wl, slotHandle)
 			if cond := wl.GetCond(); cond != nil {
-				count += rewriteHostEmbeddingOps(cond.GetOps(), inner, info)
+				e, m := rewriteHostOffloadOps(cond.GetOps(), inner, info)
+				embedCount, moeCount = embedCount+e, moeCount+m
 			}
 			if body := wl.GetBody(); body != nil {
-				count += rewriteHostEmbeddingOps(body.GetOps(), inner, info)
+				e, m := rewriteHostOffloadOps(body.GetOps(), inner, info)
+				embedCount, moeCount = embedCount+e, moeCount+m
 			}
 			continue
 		}
 		if wSlot, ok := pureEmbeddingWeightSlot(op); ok {
-			if h, ok := slotHandle[wSlot]; ok && info[h].eligible() {
+			if h, okH := slotHandle[wSlot]; okH && info[h].offloadEmbed {
 				op.Op = hostEmbeddingWorkerOp
-				count++
+				embedCount++
+			}
+			continue
+		}
+		if wSlot, ok := pureBF16IndexedMatvecWeightSlot(op); ok {
+			if h, okH := slotHandle[wSlot]; okH && info[h].offloadMoE {
+				op.Op = hostBF16IndexedMatvecWorkerOp
+				moeCount++
 			}
 		}
 	}
-	return count
+	return embedCount, moeCount
 }
 
 func whileLoopInvariantHandles(wl *pb.WhileLoopOp, slotHandle map[uint32]uint64) map[uint32]uint64 {
@@ -256,12 +341,28 @@ func pureEmbeddingWeightSlot(op *pb.FunctionOp) (uint32, bool) {
 	return wSlot, okW && okI && wSlot != idxSlot
 }
 
-func hasHostEmbeddingOp(g *loopGraph) bool {
+func pureBF16IndexedMatvecWeightSlot(op *pb.FunctionOp) (uint32, bool) {
+	if op.GetOp() != bf16IndexedMatvecWorkerOp || op.GetUnpackOutputs() != 0 {
+		return 0, false
+	}
+	args, ok := bindOp(op, bf16IndexedMatvecWorkerOp, 0, "x", "weight", "expert_indices")
+	if !ok {
+		return 0, false
+	}
+	xSlot, okX := argSlot(args[0])
+	wSlot, okW := argSlot(args[1])
+	idxSlot, okI := argSlot(args[2])
+	return wSlot, okX && okW && okI && wSlot != xSlot && wSlot != idxSlot
+}
+
+func hasHostOffloadOp(g *loopGraph) bool {
 	if g == nil {
 		return false
 	}
 	for i := range g.ops {
-		if g.ops[i].op.GetOp() == hostEmbeddingWorkerOp || hasHostEmbeddingOp(g.ops[i].cond) || hasHostEmbeddingOp(g.ops[i].body) {
+		name := g.ops[i].op.GetOp()
+		if name == hostEmbeddingWorkerOp || name == hostBF16IndexedMatvecWorkerOp ||
+			hasHostOffloadOp(g.ops[i].cond) || hasHostOffloadOp(g.ops[i].body) {
 			return true
 		}
 	}
