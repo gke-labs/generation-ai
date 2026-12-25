@@ -216,12 +216,9 @@ func rewriteDefineFunctionWithPagedKV(req *pb.DefineFunctionRequest, device stri
 	if len(hbmBudgetBytes) > 0 {
 		budget = hbmBudgetBytes[0]
 	}
-	if offloaded, count := rewriteHostEmbeddings(cur, device, budget); count > 0 {
+	if offloaded, offSummary := rewriteHostOffloads(cur, device, budget); len(offSummary) > 0 {
 		cur = offloaded
-		summary = append(summary, &pb.FunctionRewriteRuleInfo{
-			Rule:         hostEmbeddingRuleName,
-			AppliedCount: uint32(count),
-		})
+		summary = append(summary, offSummary...)
 	}
 	if hasWhileLoop(cur.GetOps()) && len(cur.GetBoundInputHandles()) > 0 {
 		if hoisted, count := hoistWhileLoopBoundWeights(cur); count > 0 {
