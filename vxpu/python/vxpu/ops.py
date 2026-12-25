@@ -40,7 +40,7 @@ from typing import Any, Optional, TypeVar
 import torch
 from torch.library import custom_op
 
-from . import experts_cpu, kernels, triton_ops
+from . import experts_cpu, kernels, tp_runtime, triton_ops
 from .kernels.fp8_block_indexed_matvec import validate_fp8_block_indexed_matvec_args
 from .kernels.fp8_block_linear import (
     DEFAULT_BLOCK_K as _FP8_BLOCK_K,
@@ -936,6 +936,23 @@ def _allreduce_reference(buffers: torch.Tensor) -> torch.Tensor:
 @allreduce.register_fake
 def _(buffers: torch.Tensor) -> torch.Tensor:
     return buffers.new_empty(buffers.shape[1:])
+
+
+@custom_op("vxpu::tp_all_reduce_sum", mutates_args=())  # functional collective: capturable
+def tp_all_reduce_sum(x: torch.Tensor) -> torch.Tensor:
+    """Sums x elementwise across all active tensor-parallel worker ranks.
+
+    Returns an unaliased copy of x when world_size == 1 or no tensor-parallel
+    process group is active.
+    """
+    if x.is_meta:
+        return torch.empty_like(x)
+    return tp_runtime.all_reduce_sum(x)
+
+
+@tp_all_reduce_sum.register_fake
+def _(x: torch.Tensor) -> torch.Tensor:
+    return torch.empty_like(x)
 
 
 # ---------------------------------------------------------------------------
