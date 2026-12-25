@@ -384,11 +384,13 @@ class CallPrefetcher:
             dict[int, concurrent.futures.Future[_PrefetchResult]],
         ],
         fault_handle: Callable[[int, list[HandleKey] | None], _PrefetchResult],
+        unpin_handles: Callable[[Sequence[int], list[HandleKey]], None],
         pinned: list[HandleKey],
         futures: dict[int, concurrent.futures.Future[_PrefetchResult]],
     ) -> None:
         self._schedule_batch = schedule_batch
         self._fault_handle = fault_handle
+        self._unpin_handles = unpin_handles
         self._scheduled: set[int] = set()
         self._pinned = pinned
         self._futures = futures
@@ -411,6 +413,19 @@ class CallPrefetcher:
             resident, ready_event = self._fault_handle(h, pin_list)
         _sync_ready_event(ready_event, resident.tensor)
         return resident
+
+    def unpin(self, handles: Sequence[int]) -> None:
+        """Releases pins held by this prefetcher for handles so they can be demoted mid-call."""
+        targets = [int(h) for h in handles]
+        if not targets:
+            return
+        pending = [f for h in targets if (f := self._futures.pop(h, None)) is not None]
+        for f in pending:
+            f.cancel()
+        if pending:
+            concurrent.futures.wait(pending)
+        self._scheduled.difference_update(targets)
+        self._unpin_handles(targets, self._pinned)
 
 
 def _write_tensor_file(tensor: torch.Tensor, path: Path) -> None:
@@ -503,12 +518,12 @@ class TensorMemoryManager:
         self._session_epochs[session_id] = self._session_epochs.get(session_id, 0) + 1
 
     def _invalidate_bound_caches_locked(
-        self, session_id: str, handles: Sequence[int] | None = None
+        self, session_id: str, handles: Sequence[int] | None = None, *, content_changed: bool = True
     ) -> None:
         handle_set = None if handles is None else set(handles)
         for cache in self._bound_caches.get(session_id, ()):
             cache.entries = None
-            if cache.on_invalidate is not None and (
+            if content_changed and cache.on_invalidate is not None and (
                 handle_set is None or not cache.watched_handles.isdisjoint(handle_set)
             ):
                 cache.on_invalidate()
@@ -552,7 +567,7 @@ class TensorMemoryManager:
         )
         with self._lock:
             self._bound_caches.setdefault(session_id, set()).add(cache)
-            for h in set(handle_tuple):
+            for h in set(handle_tuple) | watched_handles:
                 key: HandleKey = (session_id, h)
                 self._bound_handle_refs[key] = self._bound_handle_refs.get(key, 0) + 1
         return cache
@@ -567,7 +582,7 @@ class TensorMemoryManager:
             caches.remove(cache)
             if not caches:
                 del self._bound_caches[cache.session_id]
-            for h in set(cache.handles):
+            for h in set(cache.handles) | cache.watched_handles:
                 key: HandleKey = (cache.session_id, h)
                 ref = self._bound_handle_refs.get(key, 0)
                 if ref <= 1:
@@ -1193,6 +1208,7 @@ class TensorMemoryManager:
             yield CallPrefetcher(
                 lambda hs, p: self._schedule_prefetch_batch(session_id, hs, p),
                 lambda h, p: self._fault_handle(session_id, h, p),
+                lambda hs, p: self._unpin_prefetched_handles(session_id, hs, p),
                 pinned,
                 futures,
             )
@@ -1294,6 +1310,17 @@ class TensorMemoryManager:
                 self._pin_entry_locked(entry)
                 pinned.append(key)
             return self._fault_entry_locked(entry)
+
+    def _unpin_prefetched_handles(self, session_id: str, handles: Sequence[int], pinned: list[HandleKey]) -> None:
+        target_keys = {(session_id, int(h)) for h in handles}
+        to_unpin = [k for k in pinned if k in target_keys]
+        if not to_unpin:
+            return
+        pinned[:] = [k for k in pinned if k not in target_keys]
+        with self._lock:
+            for key in to_unpin:
+                if (entry := self._entries.get(key)) is not None:
+                    self._unpin_entry_locked(entry)
 
     def _unpin_and_enforce(
         self,
@@ -1426,7 +1453,7 @@ class TensorMemoryManager:
                     self._prefetches += 1
                 for key in shared.handles:
                     self._bump_session_epoch_locked(key[0])
-                    self._invalidate_bound_caches_locked(key[0], (key[1],))
+                    self._invalidate_bound_caches_locked(key[0], (key[1],), content_changed=False)
             self._touch_shared_locked(shared)
             assert shared.tensor is not None
             return (
@@ -1464,7 +1491,7 @@ class TensorMemoryManager:
         self._touch_entry_locked(entry)
         self._acquire_device_bytes_locked(skey, entry.nbytes)
         self._bump_session_epoch_locked(entry.key[0])
-        self._invalidate_bound_caches_locked(entry.key[0], (entry.key[1],))
+        self._invalidate_bound_caches_locked(entry.key[0], (entry.key[1],), content_changed=False)
         if count_prefetch:
             self._prefetches += 1
         return (
@@ -1618,6 +1645,34 @@ class TensorMemoryManager:
         with self._locked_flush():
             self._evict_device_for_locked(0)
             self._evict_host_for_locked(0)
+
+    def demote_to_host(self, session_id: str, handles: Sequence[int]) -> frozenset[int]:
+        """Demotes eligible unpinned, unaliased device handles off device memory."""
+        unique = list(dict.fromkeys(int(h) for h in handles))
+        if not unique:
+            return frozenset()
+        demote_keys: set[HandleKey] = {(session_id, h) for h in unique}
+        demoted: set[int] = set()
+        with self._locked_flush():
+            for h in unique:
+                entry = self._entries.get((session_id, h))
+                if entry is None or entry.pin_count > 0 or entry.nbytes == 0 or not is_swappable_device(entry.device):
+                    continue
+                if (shared := entry.shared) is not None:
+                    if (
+                        shared.tensor is not None and shared.pin_count == 0
+                        and not self._is_storage_aliased_locked(shared.storage_key)
+                        and not shared.alias_handles and shared.handles.issubset(demote_keys)
+                    ):
+                        self._evict_shared_weight_locked(shared)
+                        demoted.update(sh for sid, sh in shared.handles if sid == session_id)
+                elif (
+                    entry.tier == Tier.DEVICE and entry.tensor is not None
+                    and not self._is_entry_aliased_locked(entry) and not entry.shared_aliases
+                ):
+                    self._evict_from_device_locked(entry)
+                    demoted.add(h)
+        return frozenset(demoted)
 
     def spill_session(self, session_id: str, *, to_disk: bool = False) -> int:
         """Evicts unpinned cold handles in session_id from device to host, disk, blob, or dropped."""
@@ -2111,7 +2166,7 @@ class TensorMemoryManager:
             entry.lineage_group.dropped_outputs.add(entry.key)
         self._evictions_by_drop += 1
         self._bump_session_epoch_locked(entry.key[0])
-        self._invalidate_bound_caches_locked(entry.key[0], (entry.key[1],))
+        self._invalidate_bound_caches_locked(entry.key[0], (entry.key[1],), content_changed=False)
 
     def _evict_device_for_locked(self, needed_bytes: int) -> None:
         budget = self._config.device_budget_bytes
@@ -2159,7 +2214,7 @@ class TensorMemoryManager:
         self._clean_evictions += 1
         for key in shared.handles:
             self._bump_session_epoch_locked(key[0])
-            self._invalidate_bound_caches_locked(key[0], (key[1],))
+            self._invalidate_bound_caches_locked(key[0], (key[1],), content_changed=False)
 
     def _fault_shared_weight_locked(self, shared: _SharedWeight) -> None:
         self._evict_device_for_locked(shared.nbytes)
@@ -2174,7 +2229,7 @@ class TensorMemoryManager:
         self._faults_from_blob += 1
         for key in shared.handles:
             self._bump_session_epoch_locked(key[0])
-            self._invalidate_bound_caches_locked(key[0], (key[1],))
+            self._invalidate_bound_caches_locked(key[0], (key[1],), content_changed=False)
 
     def _evict_from_device_locked(self, entry: _HandleEntry, *, to_disk: bool = False) -> None:
         assert entry.tier == Tier.DEVICE and entry.tensor is not None
@@ -2197,7 +2252,7 @@ class TensorMemoryManager:
         self._host_bytes += entry.nbytes
         self._evictions_to_host += 1
         self._bump_session_epoch_locked(entry.key[0])
-        self._invalidate_bound_caches_locked(entry.key[0], (entry.key[1],))
+        self._invalidate_bound_caches_locked(entry.key[0], (entry.key[1],), content_changed=False)
 
     def _evict_to_disk_locked(self, entry: _HandleEntry) -> None:
         assert entry.tier in (Tier.DEVICE, Tier.HOST) and entry.tensor is not None
@@ -2217,7 +2272,7 @@ class TensorMemoryManager:
         self._disk_bytes += entry.nbytes
         self._evictions_to_disk += 1
         self._bump_session_epoch_locked(entry.key[0])
-        self._invalidate_bound_caches_locked(entry.key[0], (entry.key[1],))
+        self._invalidate_bound_caches_locked(entry.key[0], (entry.key[1],), content_changed=False)
 
     def _rematerialize_to_device_locked(self, entry: _HandleEntry) -> None:
         lineage = entry.lineage
@@ -2261,7 +2316,7 @@ class TensorMemoryManager:
         self._touch_entry_locked(entry)
         self._acquire_device_bytes_locked(skey, nbytes)
         self._bump_session_epoch_locked(entry.key[0])
-        self._invalidate_bound_caches_locked(entry.key[0], (entry.key[1],))
+        self._invalidate_bound_caches_locked(entry.key[0], (entry.key[1],), content_changed=False)
         self._rematerializations += 1
         # Keep the target resident while evicting any temporary input pressure.
         self._pin_entry_locked(entry)
