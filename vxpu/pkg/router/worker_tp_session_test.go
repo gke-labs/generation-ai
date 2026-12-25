@@ -1,0 +1,405 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package router
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+)
+
+type mockTPRank struct {
+	pb.TensorWorkerClient
+	mu           sync.Mutex
+	sid          string
+	nextT, nextF uint64
+	tensors      map[uint64][]int64
+	funcs        map[uint64]*pb.DefineFunctionRequest
+	sliceOps     []*pb.BatchOp
+	freedT       []uint64
+	freedF       []uint64
+	syncs        int
+	closed       bool
+	failErr      map[string]error
+	onPut        func(context.Context) error
+	onCall       func(context.Context)
+	zeroSliceIdx int
+	extraCallOut bool
+}
+
+func newMockTPRank(sid string, start uint64) *mockTPRank {
+	return &mockTPRank{
+		sid: sid, nextT: start, nextF: start, zeroSliceIdx: -1,
+		tensors: map[uint64][]int64{}, funcs: map[uint64]*pb.DefineFunctionRequest{}, failErr: map[string]error{},
+	}
+}
+
+func (m *mockTPRank) allocT(shape []int64) *pb.TensorMeta {
+	m.nextT++
+	m.tensors[m.nextT] = slices.Clone(shape)
+	return &pb.TensorMeta{Handle: m.nextT, Shape: slices.Clone(shape), Dtype: "float32"}
+}
+
+func mockRPC[T any](m *mockTPRank, method, sid string, fn func() (T, error)) (T, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var zero T
+	if err, ok := m.failErr[method]; ok {
+		delete(m.failErr, method)
+		return zero, err
+	}
+	if sid != m.sid {
+		return zero, status.Errorf(codes.NotFound, "unexpected session %q", sid)
+	}
+	return fn()
+}
+
+func (m *mockTPRank) PutTensor(ctx context.Context, req *pb.PutTensorRequest, _ ...grpc.CallOption) (*pb.PutTensorResponse, error) {
+	m.mu.Lock()
+	hook := m.onPut
+	m.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return mockRPC(m, "PutTensor", req.GetSessionId(), func() (*pb.PutTensorResponse, error) {
+		return &pb.PutTensorResponse{Tensor: m.allocT(req.GetShape())}, nil
+	})
+}
+
+func (m *mockTPRank) GetTensor(_ context.Context, req *pb.GetTensorRequest, _ ...grpc.CallOption) (*pb.GetTensorResponse, error) {
+	return mockRPC(m, "GetTensor", req.GetSessionId(), func() (*pb.GetTensorResponse, error) {
+		shape, ok := m.tensors[req.GetHandle()]
+		if !ok && req.GetHandle() < tpClientHandleMin {
+			return nil, status.Errorf(codes.NotFound, "tensor %d not found", req.GetHandle())
+		}
+		return &pb.GetTensorResponse{Tensor: &pb.TensorMeta{Handle: req.GetHandle(), Shape: slices.Clone(shape), Dtype: "float32"}}, nil
+	})
+}
+
+func (m *mockTPRank) RunOp(_ context.Context, req *pb.RunOpRequest, _ ...grpc.CallOption) (*pb.RunOpResponse, error) {
+	return mockRPC(m, "RunOp", req.GetSessionId(), func() (*pb.RunOpResponse, error) {
+		return &pb.RunOpResponse{Result: &pb.OpResult{Kind: &pb.OpResult_Tensor{Tensor: m.allocT([]int64{4, 6})}}}, nil
+	})
+}
+
+func (m *mockTPRank) RunOps(_ context.Context, req *pb.RunOpsRequest, _ ...grpc.CallOption) (*pb.RunOpsResponse, error) {
+	return mockRPC(m, "RunOps", req.GetSessionId(), func() (*pb.RunOpsResponse, error) {
+		results := make([]*pb.OpResult, len(req.GetOps()))
+		for i, op := range req.GetOps() {
+			src, ok := m.tensors[op.GetArgs()[0].GetTensorHandle()]
+			if op.GetOp() != "aten.narrow.default" || !ok {
+				return nil, status.Errorf(codes.InvalidArgument, "unexpected op %q", op.GetOp())
+			}
+			shape := slices.Clone(src)
+			shape[op.GetArgs()[1].GetIntVal()] = op.GetArgs()[3].GetIntVal()
+			m.sliceOps = append(m.sliceOps, proto.CloneOf(op))
+			if i == m.zeroSliceIdx {
+				m.zeroSliceIdx = -1
+				results[i] = &pb.OpResult{Kind: &pb.OpResult_Tensor{Tensor: &pb.TensorMeta{Handle: 0}}}
+				continue
+			}
+			results[i] = &pb.OpResult{Kind: &pb.OpResult_Tensor{Tensor: m.allocT(shape)}}
+		}
+		return &pb.RunOpsResponse{Results: results}, nil
+	})
+}
+
+func (m *mockTPRank) FreeTensors(_ context.Context, req *pb.FreeTensorsRequest, _ ...grpc.CallOption) (*pb.FreeTensorsResponse, error) {
+	return mockRPC(m, "FreeTensors", req.GetSessionId(), func() (*pb.FreeTensorsResponse, error) {
+		for _, h := range req.GetHandles() {
+			delete(m.tensors, h)
+			m.freedT = append(m.freedT, h)
+		}
+		return &pb.FreeTensorsResponse{}, nil
+	})
+}
+
+func (m *mockTPRank) Sync(_ context.Context, req *pb.SyncRequest, _ ...grpc.CallOption) (*pb.SyncResponse, error) {
+	return mockRPC(m, "Sync", req.GetSessionId(), func() (*pb.SyncResponse, error) { m.syncs++; return &pb.SyncResponse{}, nil })
+}
+
+func (m *mockTPRank) DefineFunction(_ context.Context, req *pb.DefineFunctionRequest, _ ...grpc.CallOption) (*pb.DefineFunctionResponse, error) {
+	return mockRPC(m, "DefineFunction", req.GetSessionId(), func() (*pb.DefineFunctionResponse, error) {
+		for _, bh := range req.GetBoundInputHandles() {
+			if _, ok := m.tensors[bh]; !ok {
+				return nil, status.Errorf(codes.NotFound, "bound handle %d not found", bh)
+			}
+		}
+		m.nextF++
+		m.funcs[m.nextF] = proto.CloneOf(req)
+		return &pb.DefineFunctionResponse{Handle: m.nextF}, nil
+	})
+}
+
+func (m *mockTPRank) CallFunction(ctx context.Context, req *pb.CallFunctionRequest, _ ...grpc.CallOption) (*pb.CallFunctionResponse, error) {
+	m.mu.Lock()
+	hook := m.onCall
+	m.mu.Unlock()
+	if hook != nil {
+		hook(ctx)
+	}
+	return mockRPC(m, "CallFunction", req.GetSessionId(), func() (*pb.CallFunctionResponse, error) {
+		if _, ok := m.funcs[req.GetHandle()]; !ok {
+			return nil, status.Errorf(codes.NotFound, "function %d not found", req.GetHandle())
+		}
+		outs := []*pb.TensorMeta{m.allocT([]int64{4, 6})}
+		if m.extraCallOut {
+			m.extraCallOut = false
+			outs = append(outs, m.allocT([]int64{4, 6}))
+		}
+		return &pb.CallFunctionResponse{Outputs: outs}, nil
+	})
+}
+
+func (m *mockTPRank) FreeFunctions(_ context.Context, req *pb.FreeFunctionsRequest, _ ...grpc.CallOption) (*pb.FreeFunctionsResponse, error) {
+	return mockRPC(m, "FreeFunctions", req.GetSessionId(), func() (*pb.FreeFunctionsResponse, error) {
+		for _, h := range req.GetHandles() {
+			delete(m.funcs, h)
+			m.freedF = append(m.freedF, h)
+		}
+		return &pb.FreeFunctionsResponse{}, nil
+	})
+}
+
+func (m *mockTPRank) CloseSession(_ context.Context, req *pb.CloseSessionRequest, _ ...grpc.CallOption) (*pb.CloseSessionResponse, error) {
+	return mockRPC(m, "CloseSession", req.GetSessionId(), func() (*pb.CloseSessionResponse, error) { m.closed = true; return &pb.CloseSessionResponse{}, nil })
+}
+
+func testTPMLPGraph(t *testing.T, bound []uint64) *pb.DefineFunctionRequest {
+	t.Helper()
+	req := parseATenGraph(t, `%x: f32[4, 6]
+		bound %wu: f32[8, 6]
+		bound %wd: f32[6, 8]
+		bound %bd: f32[6]
+		%wut: f32[6, 8] = aten.t.default(%wu)
+		%up: f32[4, 8] = aten.mm.default(%x, %wut)
+		%act: f32[4, 8] = aten.silu.default(%up)
+		%wdt: f32[8, 6] = aten.t.default(%wd)
+		%out: f32[4, 6] = aten.addmm.default(%bd, %act, %wdt)
+		return %out`)
+	req.BoundInputHandles = slices.Clone(bound)
+	return req
+}
+
+func TestTPSessionGroup_ShardedDefineParallelCallAndCleanup(t *testing.T) {
+	ctx, sid := t.Context(), "tp:0" // colon verifies Server.CloseSession checks tpSessions before serving IDs
+	r0, r1 := newMockTPRank("r0-sess", 10), newMockTPRank("r1-sess", 200)
+	group, err := NewTPSessionGroup(sid, []TPRankSession{{Client: r0, SessionID: "r0-sess"}, {Client: r1, SessionID: "r1-sess"}}, false)
+	if err != nil {
+		t.Fatalf("NewTPSessionGroup: %v", err)
+	}
+	srv := NewServer(nil, "", "", "")
+	if err := srv.RegisterTPSession(group); err != nil {
+		t.Fatalf("RegisterTPSession: %v", err)
+	}
+	put := func(shape ...int64) uint64 {
+		resp, err := srv.PutTensor(ctx, &pb.PutTensorRequest{SessionId: sid, Shape: shape, Dtype: "float32"})
+		if err != nil {
+			t.Fatalf("PutTensor(%v): %v", shape, err)
+		}
+		return resp.GetTensor().GetHandle()
+	}
+	hWU, hWD, hBD := put(8, 6), put(6, 8), put(6)
+	dynResp, err := srv.RunOp(ctx, &pb.RunOpRequest{SessionId: sid, Op: "aten.zeros.default"})
+	if err != nil {
+		t.Fatalf("RunOp: %v", err)
+	}
+	hX := dynResp.GetResult().GetTensor().GetHandle()
+
+	defReq := testTPMLPGraph(t, []uint64{hWU, hWD, hBD})
+	defReq.SessionId = sid
+	defResp, err := srv.DefineFunction(ctx, defReq)
+	if err != nil {
+		t.Fatalf("DefineFunction: %v", err)
+	}
+	for rankIdx, m := range []*mockTPRank{r0, r1} {
+		if len(m.sliceOps) != 2 {
+			t.Fatalf("rank %d: got %d slice ops, want 2", rankIdx, len(m.sliceOps))
+		}
+		for i, want := range [][3]int64{{0, int64(rankIdx * 4), 4}, {1, int64(rankIdx * 4), 4}} {
+			got := [3]int64{m.sliceOps[i].GetArgs()[1].GetIntVal(), m.sliceOps[i].GetArgs()[2].GetIntVal(), m.sliceOps[i].GetArgs()[3].GetIntVal()}
+			if got != want {
+				t.Fatalf("rank %d slice[%d] = %v, want %v", rankIdx, i, got, want)
+			}
+		}
+		var defined *pb.DefineFunctionRequest
+		for _, req := range m.funcs {
+			defined = req
+		}
+		if !slices.Contains(opNamesOf(defined), TPAllReduceSumOp) ||
+			!slices.Equal(m.tensors[defined.GetBoundInputHandles()[0]], []int64{4, 6}) ||
+			!slices.Equal(m.tensors[defined.GetBoundInputHandles()[1]], []int64{6, 4}) ||
+			!slices.Equal(m.tensors[defined.GetBoundInputHandles()[2]], []int64{6}) {
+			t.Fatalf("rank %d: unexpected defined function or bound shapes", rankIdx)
+		}
+	}
+
+	// Barrier proves CallFunction executes all ranks concurrently.
+	var arrived sync.WaitGroup
+	arrived.Add(2)
+	release := make(chan struct{})
+	r0.onCall = func(c context.Context) {
+		arrived.Done()
+		select {
+		case <-release:
+		case <-c.Done():
+		}
+	}
+	r1.onCall = r0.onCall
+	go func() { arrived.Wait(); close(release) }()
+
+	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	callResp, err := srv.CallFunction(callCtx, &pb.CallFunctionRequest{SessionId: sid, Handle: defResp.GetHandle(), InputHandles: []uint64{hX}})
+	if err != nil || len(callResp.GetOutputs()) != 1 {
+		t.Fatalf("CallFunction err=%v outputs=%+v", err, callResp.GetOutputs())
+	}
+	if _, err := srv.GetTensor(ctx, &pb.GetTensorRequest{SessionId: sid, Handle: callResp.GetOutputs()[0].GetHandle()}); err != nil {
+		t.Fatalf("GetTensor: %v", err)
+	}
+	if _, err := srv.Sync(ctx, &pb.SyncRequest{SessionId: sid}); err != nil || r0.syncs != 1 || r1.syncs != 1 {
+		t.Fatalf("Sync err=%v counts=(%d,%d)", err, r0.syncs, r1.syncs)
+	}
+	if _, err := srv.FreeFunctions(ctx, &pb.FreeFunctionsRequest{SessionId: sid, Handles: []uint64{defResp.GetHandle()}}); err != nil {
+		t.Fatalf("FreeFunctions: %v", err)
+	}
+	for rankIdx, m := range []*mockTPRank{r0, r1} {
+		if len(m.funcs) != 0 || len(m.freedT) != 2 {
+			t.Fatalf("rank %d after FreeFunctions: funcs=%d freedT=%v", rankIdx, len(m.funcs), m.freedT)
+		}
+	}
+
+	r0.onCall, r1.onCall = nil, nil
+	if _, err := srv.DefineFunction(ctx, defReq); err != nil {
+		t.Fatalf("second DefineFunction: %v", err)
+	}
+	if _, err := srv.FreeTensors(ctx, &pb.FreeTensorsRequest{SessionId: sid, Handles: []uint64{hX}}); err != nil {
+		t.Fatalf("FreeTensors: %v", err)
+	}
+	if _, err := srv.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sid}); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	for rankIdx, m := range []*mockTPRank{r0, r1} {
+		if !m.closed || len(m.freedT) != 5 {
+			t.Fatalf("rank %d after CloseSession: closed=%v freedT=%v", rankIdx, m.closed, m.freedT)
+		}
+	}
+}
+
+func TestTPSessionGroup_FallbackHandleIsolationAndRollback(t *testing.T) {
+	ctx := t.Context()
+	nonShardable := parseATenGraph(t, `%x: f32[4, 6]
+		%y: f32[4, 6] = aten.add.Tensor(%x, %x)
+		return %y`)
+	if _, err := NewTPSessionGroup("bad", []TPRankSession{{Client: newMockTPRank("s0", 1), SessionID: "s0"}}, false); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("worldSize=1 err=%v, want InvalidArgument", err)
+	}
+
+	r0, r1 := newMockTPRank("s0", 10), newMockTPRank("s1", 200)
+	ranks := []TPRankSession{{Client: r0, SessionID: "s0"}, {Client: r1, SessionID: "s1"}}
+	strict, err := NewTPSessionGroup("strict", ranks, true)
+	if err != nil {
+		t.Fatalf("NewTPSessionGroup(strict): %v", err)
+	}
+	if _, err := strict.DefineFunction(ctx, nonShardable); status.Code(err) != codes.FailedPrecondition || len(r0.funcs) != 0 {
+		t.Fatalf("strict DefineFunction err=%v funcs=%d", err, len(r0.funcs))
+	}
+
+	flex, err := NewTPSessionGroup("flex", ranks, false)
+	if err != nil {
+		t.Fatalf("NewTPSessionGroup(flex): %v", err)
+	}
+	put := func(shape ...int64) uint64 {
+		resp, err := flex.PutTensor(ctx, &pb.PutTensorRequest{Shape: shape, Dtype: "float32"})
+		if err != nil {
+			t.Fatalf("PutTensor(%v): %v", shape, err)
+		}
+		return resp.GetTensor().GetHandle()
+	}
+	hWU, hWD, hBD := put(8, 6), put(6, 8), put(6)
+	fnResp, err := flex.DefineFunction(ctx, nonShardable)
+	if err != nil || len(r0.sliceOps) != 0 {
+		t.Fatalf("replicated fallback err=%v slices=%d", err, len(r0.sliceOps))
+	}
+
+	// Unknown server-range handles matching rank 1's live tensor/function (201) must be isolated.
+	if _, err := flex.FreeTensors(ctx, &pb.FreeTensorsRequest{Handles: []uint64{201}}); err != nil {
+		t.Fatalf("FreeTensors(unknown): %v", err)
+	}
+	if _, err := flex.FreeFunctions(ctx, &pb.FreeFunctionsRequest{Handles: []uint64{201}}); err != nil {
+		t.Fatalf("FreeFunctions(unknown): %v", err)
+	}
+	if _, ok := r1.tensors[201]; !ok {
+		t.Fatalf("unknown FreeTensors deleted live rank-1 tensor 201")
+	}
+	if _, ok := r1.funcs[201]; !ok {
+		t.Fatalf("unknown FreeFunctions deleted live rank-1 func 201")
+	}
+	if _, err := flex.GetTensor(ctx, &pb.GetTensorRequest{Handle: 201}); status.Code(err) != codes.NotFound {
+		t.Fatalf("GetTensor(unknown server handle) err=%v, want NotFound", err)
+	}
+	if _, err := flex.GetTensor(ctx, &pb.GetTensorRequest{Handle: tpClientHandleMin + 1}); err != nil {
+		t.Fatalf("GetTensor(client handle): %v", err)
+	}
+
+	// Partial failures and output-count mismatch roll back surviving outputs on all ranks.
+	r1.failErr["CallFunction"] = status.Error(codes.Internal, "rank1 boom")
+	if _, err := flex.CallFunction(ctx, &pb.CallFunctionRequest{Handle: fnResp.GetHandle(), InputHandles: []uint64{hWU}}); status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "tp rank 1") {
+		t.Fatalf("CallFunction failure err=%v, want Internal from rank 1", err)
+	}
+	r1.extraCallOut = true
+	if _, err := flex.CallFunction(ctx, &pb.CallFunctionRequest{Handle: fnResp.GetHandle(), InputHandles: []uint64{hWU}}); status.Code(err) != codes.Internal {
+		t.Fatalf("CallFunction output mismatch err=%v, want Internal", err)
+	}
+	r1.failErr["RunOp"] = status.Error(codes.Internal, "op fail")
+	if _, err := flex.RunOp(ctx, &pb.RunOpRequest{Op: "aten.zeros.default"}); status.Code(err) != codes.Internal {
+		t.Fatalf("RunOp failure err=%v, want Internal", err)
+	}
+	// Canceled caller ctx during PutTensor still rolls back rank 0 handle.
+	r0Done := make(chan struct{})
+	r0.onPut = func(context.Context) error { close(r0Done); return nil }
+	r1.onPut = func(c context.Context) error { <-c.Done(); return c.Err() }
+	putCtx, cancelPut := context.WithCancel(ctx)
+	go func() { <-r0Done; cancelPut() }()
+	if _, err := flex.PutTensor(putCtx, &pb.PutTensorRequest{Shape: []int64{2}, Dtype: "float32"}); err == nil {
+		t.Fatalf("canceled PutTensor succeeded unexpectedly")
+	}
+	r0.onPut, r1.onPut = nil, nil
+	// Malformed slice response on rank 1 rolls back valid slices on BOTH ranks.
+	r1.zeroSliceIdx = 1
+	if _, err := flex.DefineFunction(ctx, testTPMLPGraph(t, []uint64{hWU, hWD, hBD})); status.Code(err) != codes.Internal {
+		t.Fatalf("zero slice handle err=%v, want Internal", err)
+	}
+	// DefineFunction rank 1 failure rolls back rank 0 function and shard handles on both ranks.
+	r1.failErr["DefineFunction"] = status.Error(codes.ResourceExhausted, "oom")
+	if _, err := flex.DefineFunction(ctx, testTPMLPGraph(t, []uint64{hWU, hWD, hBD})); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("DefineFunction failure err=%v, want ResourceExhausted", err)
+	}
+	if len(r0.freedF) != 1 || len(r0.freedT) != 8 || len(r1.freedT) != 5 {
+		t.Fatalf("rollback counts mismatch: r0 freedF=%v freedT=%v, r1 freedT=%v", r0.freedF, r0.freedT, r1.freedT)
+	}
+}

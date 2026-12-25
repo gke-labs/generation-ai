@@ -1,0 +1,639 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package router
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"sync"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"k8s.io/klog/v2"
+
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+)
+
+const tpClientHandleMin = uint64(1) << 63
+
+// TPRankSession identifies one backend TensorWorker rank bound to a TPSessionGroup.
+type TPRankSession struct {
+	// Client is the TensorWorker RPC client for this rank.
+	Client pb.TensorWorkerClient
+	// SessionID is the backend worker session ID on this rank.
+	SessionID string
+}
+
+type tpFunction struct {
+	rankHandles  []uint64
+	shardHandles [][]uint64
+}
+
+// TPSessionGroup coordinates a multi-rank tensor-parallel TensorWorker session
+// behind one logical session ID.
+type TPSessionGroup struct {
+	sessionID       string
+	ranks           []TPRankSession
+	requireSharding bool
+
+	mu            sync.Mutex
+	tensorHandles map[uint64][]uint64
+	functions     map[uint64]*tpFunction
+	closed        bool
+}
+
+// NewTPSessionGroup binds worldSize >= 2 backend TensorWorker rank sessions
+// behind one logical session ID. When requireSharding is false, DefineFunction
+// falls back to replicated execution if a graph has no shardable TP blocks.
+func NewTPSessionGroup(sessionID string, ranks []TPRankSession, requireSharding bool) (*TPSessionGroup, error) {
+	if sessionID == "" {
+		return nil, status.Error(codes.InvalidArgument, "session_id is required")
+	}
+	if len(ranks) < 2 {
+		return nil, status.Errorf(codes.InvalidArgument, "tp session requires at least 2 ranks, got %d", len(ranks))
+	}
+	for i, r := range ranks {
+		if r.Client == nil || r.SessionID == "" {
+			return nil, status.Errorf(codes.InvalidArgument, "tp rank %d requires client and session_id", i)
+		}
+	}
+	return &TPSessionGroup{
+		sessionID: sessionID, ranks: slices.Clone(ranks), requireSharding: requireSharding,
+		tensorHandles: make(map[uint64][]uint64), functions: make(map[uint64]*tpFunction),
+	}, nil
+}
+
+// SessionID returns the logical session ID for this group.
+func (g *TPSessionGroup) SessionID() string { return g.sessionID }
+
+// WorldSize returns the number of backend ranks in this group.
+func (g *TPSessionGroup) WorldSize() int { return len(g.ranks) }
+
+// RegisterTPSession registers a TPSessionGroup under its logical session ID so
+// TensorWorker RPCs addressed to it fan out across all ranks.
+func (s *Server) RegisterTPSession(group *TPSessionGroup) error {
+	if group == nil {
+		return status.Error(codes.InvalidArgument, "tp session group is required")
+	}
+	s.tpSessions.Put(group.sessionID, group)
+	return nil
+}
+
+// PutTensor replicates a tensor upload across all ranks and tracks rank 0's handle.
+func (g *TPSessionGroup) PutTensor(ctx context.Context, req *pb.PutTensorRequest) (*pb.PutTensorResponse, error) {
+	if err := g.checkOpen(); err != nil {
+		return nil, err
+	}
+	return fanOutTracked(ctx, g, func(c context.Context, _ int, rs TPRankSession) (*pb.PutTensorResponse, error) {
+		r := proto.CloneOf(req)
+		r.SessionId = rs.SessionID
+		return rs.Client.PutTensor(c, r)
+	}, func(r *pb.PutTensorResponse) []uint64 {
+		if h := r.GetTensor().GetHandle(); h != 0 {
+			return []uint64{h}
+		}
+		return nil
+	}, nil, nil, nil)
+}
+
+// GetTensor reads a tensor from rank 0 and applies piggybacked prefix ops or frees across all ranks.
+func (g *TPSessionGroup) GetTensor(ctx context.Context, req *pb.GetTensorRequest) (*pb.GetTensorResponse, error) {
+	if len(req.GetPrefixOps()) > 0 {
+		if _, err := g.RunOps(ctx, &pb.RunOpsRequest{SessionId: g.sessionID, Ops: req.GetPrefixOps()}); err != nil {
+			return nil, err
+		}
+	}
+	g.mu.Lock()
+	h0, err := g.resolveOpenHandleLocked(req.GetHandle(), 0)
+	g.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	r0 := proto.CloneOf(req)
+	r0.SessionId, r0.Handle, r0.PrefixOps, r0.FreeHandles = g.ranks[0].SessionID, h0, nil, nil
+	resp, err := g.ranks[0].Client.GetTensor(ctx, r0)
+	if err != nil || len(req.GetFreeHandles()) == 0 {
+		return resp, err
+	}
+	_, err = g.FreeTensors(ctx, &pb.FreeTensorsRequest{SessionId: g.sessionID, Handles: req.GetFreeHandles()})
+	return resp, err
+}
+
+// RunOp replicates an operator invocation across all ranks and tracks returned tensor handles.
+func (g *TPSessionGroup) RunOp(ctx context.Context, req *pb.RunOpRequest) (*pb.RunOpResponse, error) {
+	reqs, err := prepareRankReqs(g, func(r int, rs TPRankSession) (*pb.RunOpRequest, error) {
+		rReq := proto.CloneOf(req)
+		rReq.SessionId, rReq.FreeHandles = rs.SessionID, g.freeHandlesLocked(req.GetFreeHandles(), r)
+		return rReq, g.remapArgsLocked(rReq.GetArgs(), rReq.GetKwargs(), r)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return fanOutTracked(ctx, g, func(c context.Context, r int, rs TPRankSession) (*pb.RunOpResponse, error) {
+		return rs.Client.RunOp(c, reqs[r])
+	}, func(r *pb.RunOpResponse) []uint64 { return collectResultHandles(r.GetResult()) }, nil, req.GetFreeHandles(), nil)
+}
+
+// RunOps replicates a batched operator invocation across all ranks and tracks returned tensor handles.
+func (g *TPSessionGroup) RunOps(ctx context.Context, req *pb.RunOpsRequest) (*pb.RunOpsResponse, error) {
+	reqs, err := prepareRankReqs(g, func(r int, rs TPRankSession) (*pb.RunOpsRequest, error) {
+		rReq := proto.CloneOf(req)
+		rReq.SessionId, rReq.FreeHandles = rs.SessionID, g.freeHandlesLocked(req.GetFreeHandles(), r)
+		return rReq, g.remapBatchOpsLocked(rReq.GetOps(), r)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return fanOutTracked(ctx, g, func(c context.Context, r int, rs TPRankSession) (*pb.RunOpsResponse, error) {
+		return rs.Client.RunOps(c, reqs[r])
+	}, func(r *pb.RunOpsResponse) []uint64 { return collectResultHandles(r.GetResults()...) }, nil, req.GetFreeHandles(), req.GetOps())
+}
+
+// FreeTensors releases known tensor handles across all ranks and ignores unknown server-range handles.
+func (g *TPSessionGroup) FreeTensors(ctx context.Context, req *pb.FreeTensorsRequest) (*pb.FreeTensorsResponse, error) {
+	hasAny := false
+	rankHandles, err := prepareRankReqs(g, func(r int, _ TPRankSession) ([]uint64, error) {
+		hs := g.freeHandlesLocked(req.GetHandles(), r)
+		hasAny = hasAny || len(hs) > 0
+		return hs, nil
+	})
+	if err != nil || !hasAny {
+		return &pb.FreeTensorsResponse{}, err
+	}
+	resps, err := fanOutRanks(ctx, g.ranks, func(c context.Context, r int, rs TPRankSession) (*pb.FreeTensorsResponse, error) {
+		return rs.Client.FreeTensors(c, &pb.FreeTensorsRequest{SessionId: rs.SessionID, Handles: rankHandles[r]})
+	})
+	if err != nil {
+		return nil, err
+	}
+	g.dropHandles(req.GetHandles(), nil)
+	return resps[0], nil
+}
+
+// Sync synchronizes all backend rank sessions concurrently.
+func (g *TPSessionGroup) Sync(ctx context.Context, req *pb.SyncRequest) (*pb.SyncResponse, error) {
+	if err := g.checkOpen(); err != nil {
+		return nil, err
+	}
+	resps, err := fanOutRanks(ctx, g.ranks, func(c context.Context, _ int, rs TPRankSession) (*pb.SyncResponse, error) {
+		r := proto.CloneOf(req)
+		r.SessionId = rs.SessionID
+		return rs.Client.Sync(c, r)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resps[0], nil
+}
+
+// DefineFunction runs ShardDefineFunctionTP, slices sharded bound weights onto each rank
+// via aten.narrow.default, and defines per-rank functions concurrently. Graphs without
+// shardable TP blocks fall back to replicated execution unless requireSharding is set.
+func (g *TPSessionGroup) DefineFunction(ctx context.Context, req *pb.DefineFunctionRequest) (*pb.DefineFunctionResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "define function request is required")
+	}
+	plan, shardErr := ShardDefineFunctionTP(req, len(g.ranks))
+	if shardErr != nil && g.requireSharding {
+		return nil, status.Errorf(codes.FailedPrecondition, "tp sharding required: %v", shardErr)
+	}
+	srcHandles, err := prepareRankReqs(g, func(r int, _ TPRankSession) ([]uint64, error) {
+		return g.resolveHandlesLocked(req.GetBoundInputHandles(), r)
+	})
+	if err != nil {
+		return nil, err
+	}
+	rankReqs, boundByRank := make([]*pb.DefineFunctionRequest, len(g.ranks)), srcHandles
+	var shardHandles [][]uint64
+	if shardErr != nil {
+		for r := range g.ranks {
+			rankReqs[r] = proto.CloneOf(req)
+		}
+	} else if shardHandles, boundByRank, err = g.sliceBoundWeights(ctx, plan.WeightShards, srcHandles); err != nil {
+		return nil, err
+	} else {
+		rankReqs = plan.RankRequests
+	}
+	for r, rs := range g.ranks {
+		rankReqs[r].SessionId, rankReqs[r].BoundInputHandles = rs.SessionID, boundByRank[r]
+	}
+	resps, err := fanOutRanks(ctx, g.ranks, func(c context.Context, r int, rs TPRankSession) (*pb.DefineFunctionResponse, error) {
+		return rs.Client.DefineFunction(c, rankReqs[r])
+	})
+	rankHandles := make([]uint64, len(resps))
+	for r, resp := range resps {
+		rankHandles[r] = resp.GetHandle()
+	}
+	if err != nil {
+		g.freePartial(ctx, rankHandles, shardHandles)
+		return nil, err
+	}
+	g.mu.Lock()
+	g.functions[rankHandles[0]] = &tpFunction{rankHandles: rankHandles, shardHandles: shardHandles}
+	g.mu.Unlock()
+	return resps[0], nil
+}
+
+func narrowBatchOps(specs []WeightShardSpec, idxList []int, src []uint64, rank int) []*pb.BatchOp {
+	ops := make([]*pb.BatchOp, len(idxList))
+	for k, idx := range idxList {
+		s, start := specs[idx], int64(0)
+		for p := range rank {
+			start += s.RankShapes[p][s.Dim]
+		}
+		ops[k] = &pb.BatchOp{Op: "aten.narrow.default", Args: []*pb.OpArg{
+			{Kind: &pb.OpArg_TensorHandle{TensorHandle: src[idx]}},
+			intOpArg(int64(s.Dim)), intOpArg(start), intOpArg(s.RankShapes[rank][s.Dim]),
+		}}
+	}
+	return ops
+}
+
+func (g *TPSessionGroup) sliceBoundWeights(ctx context.Context, specs []WeightShardSpec, src [][]uint64) ([][]uint64, [][]uint64, error) {
+	opIdx, idxList := map[uint64]int{}, []int(nil)
+	for i, s := range specs {
+		if _, ok := opIdx[s.Handle]; s.Sharded && !ok {
+			opIdx[s.Handle], idxList = len(idxList), append(idxList, i)
+		}
+	}
+	bound := make([][]uint64, len(g.ranks))
+	for r := range g.ranks {
+		bound[r] = slices.Clone(src[r])
+	}
+	if len(idxList) == 0 {
+		return nil, bound, nil
+	}
+	resps, err := fanOutRanks(ctx, g.ranks, func(c context.Context, r int, rs TPRankSession) (*pb.RunOpsResponse, error) {
+		ops := narrowBatchOps(specs, idxList, src[r], r)
+		resp, e := rs.Client.RunOps(c, &pb.RunOpsRequest{SessionId: rs.SessionID, Ops: ops})
+		if e == nil && len(resp.GetResults()) != len(ops) {
+			e = status.Errorf(codes.Internal, "weight slice returned %d results, want %d", len(resp.GetResults()), len(ops))
+		}
+		for i := 0; e == nil && i < len(resp.GetResults()); i++ {
+			if resp.GetResults()[i].GetTensor().GetHandle() == 0 {
+				e = status.Errorf(codes.Internal, "weight slice[%d] returned no tensor handle", i)
+			}
+		}
+		return resp, e
+	})
+	shards := make([][]uint64, len(resps))
+	for r, resp := range resps {
+		shards[r] = collectResultHandles(resp.GetResults()...)
+	}
+	if err != nil {
+		g.freePartial(ctx, nil, shards)
+		return nil, nil, err
+	}
+	for r := range g.ranks {
+		for i, s := range specs {
+			if s.Sharded {
+				bound[r][i] = shards[r][opIdx[s.Handle]]
+			}
+		}
+	}
+	return shards, bound, nil
+}
+
+// CallFunction fans out function execution across all rank sessions concurrently
+// and returns rank 0's response.
+func (g *TPSessionGroup) CallFunction(ctx context.Context, req *pb.CallFunctionRequest) (*pb.CallFunctionResponse, error) {
+	reqs, err := prepareRankReqs(g, func(r int, rs TPRankSession) (*pb.CallFunctionRequest, error) {
+		fn, ok := g.functions[req.GetHandle()]
+		if !ok {
+			return nil, status.Errorf(codes.NotFound, "function handle %d not found", req.GetHandle())
+		}
+		inputs, err := g.resolveHandlesLocked(req.GetInputHandles(), r)
+		if err != nil {
+			return nil, err
+		}
+		rReq := proto.CloneOf(req)
+		rReq.SessionId, rReq.Handle, rReq.InputHandles = rs.SessionID, fn.rankHandles[r], inputs
+		rReq.FreeHandles = g.freeHandlesLocked(req.GetFreeHandles(), r)
+		return rReq, g.remapBatchOpsLocked(rReq.GetPrefixOps(), r)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return fanOutTracked(ctx, g, func(c context.Context, r int, rs TPRankSession) (*pb.CallFunctionResponse, error) {
+		return rs.Client.CallFunction(c, reqs[r])
+	}, func(resp *pb.CallFunctionResponse) []uint64 {
+		hs := make([]uint64, 0, len(resp.GetOutputs()))
+		for _, out := range resp.GetOutputs() {
+			if h := out.GetHandle(); h != 0 {
+				hs = append(hs, h)
+			}
+		}
+		return hs
+	}, func(resps []*pb.CallFunctionResponse) error {
+		for r := 1; r < len(resps); r++ {
+			if got, want := len(resps[r].GetOutputs()), len(resps[0].GetOutputs()); got != want {
+				return status.Errorf(codes.Internal, "tp rank %d returned %d outputs, rank 0 returned %d", r, got, want)
+			}
+		}
+		return nil
+	}, req.GetFreeHandles(), req.GetPrefixOps())
+}
+
+// FreeFunctions releases known function handles and their temporary weight-shard handles across all ranks.
+func (g *TPSessionGroup) FreeFunctions(ctx context.Context, req *pb.FreeFunctionsRequest) (*pb.FreeFunctionsResponse, error) {
+	rankShards := make([][]uint64, len(g.ranks))
+	rankFns, err := prepareRankReqs(g, func(r int, _ TPRankSession) ([]uint64, error) {
+		var fns []uint64
+		for _, h := range req.GetHandles() {
+			if fn, ok := g.functions[h]; ok {
+				fns = append(fns, fn.rankHandles[r])
+				if r < len(fn.shardHandles) {
+					rankShards[r] = append(rankShards[r], fn.shardHandles[r]...)
+				}
+			}
+		}
+		return fns, nil
+	})
+	if err != nil || len(rankFns[0]) == 0 {
+		return &pb.FreeFunctionsResponse{}, err
+	}
+	resps, err := fanOutRanks(ctx, g.ranks, func(c context.Context, r int, rs TPRankSession) (*pb.FreeFunctionsResponse, error) {
+		resp, e := rs.Client.FreeFunctions(c, &pb.FreeFunctionsRequest{SessionId: rs.SessionID, Handles: rankFns[r]})
+		if e != nil || len(rankShards[r]) == 0 {
+			return resp, e
+		}
+		_, e = rs.Client.FreeTensors(c, &pb.FreeTensorsRequest{SessionId: rs.SessionID, Handles: rankShards[r]})
+		return resp, e
+	})
+	if err != nil {
+		return nil, err
+	}
+	g.mu.Lock()
+	for _, h := range req.GetHandles() {
+		delete(g.functions, h)
+	}
+	g.mu.Unlock()
+	return resps[0], nil
+}
+
+// CloseSession frees remaining temporary weight-shard handles and closes all rank sessions concurrently.
+func (g *TPSessionGroup) CloseSession(ctx context.Context, _ *pb.CloseSessionRequest) (*pb.CloseSessionResponse, error) {
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return &pb.CloseSessionResponse{}, nil
+	}
+	rankShards := make([][]uint64, len(g.ranks))
+	for _, fn := range g.functions {
+		for r := range fn.shardHandles {
+			rankShards[r] = append(rankShards[r], fn.shardHandles[r]...)
+		}
+	}
+	g.mu.Unlock()
+	resps, err := fanOutRanks(ctx, g.ranks, func(c context.Context, r int, rs TPRankSession) (*pb.CloseSessionResponse, error) {
+		if len(rankShards[r]) > 0 {
+			if _, e := rs.Client.FreeTensors(c, &pb.FreeTensorsRequest{SessionId: rs.SessionID, Handles: rankShards[r]}); e != nil {
+				klog.FromContext(c).V(1).Info("Failed to free TP shard handles before close", "session_id", rs.SessionID, "rank", r, "err", e)
+			}
+		}
+		return rs.Client.CloseSession(c, &pb.CloseSessionRequest{SessionId: rs.SessionID})
+	})
+	if err != nil {
+		return nil, err
+	}
+	g.mu.Lock()
+	clear(g.functions)
+	clear(g.tensorHandles)
+	g.closed = true
+	g.mu.Unlock()
+	return resps[0], nil
+}
+
+func (g *TPSessionGroup) checkOpen() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return status.Errorf(codes.NotFound, "session %q not found", g.sessionID)
+	}
+	return nil
+}
+
+func (g *TPSessionGroup) resolveOpenHandleLocked(logical uint64, rank int) (uint64, error) {
+	if g.closed {
+		return 0, status.Errorf(codes.NotFound, "session %q not found", g.sessionID)
+	}
+	return g.resolveHandleLocked(logical, rank)
+}
+
+func prepareRankReqs[Req any](g *TPSessionGroup, build func(r int, rs TPRankSession) (Req, error)) ([]Req, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return nil, status.Errorf(codes.NotFound, "session %q not found", g.sessionID)
+	}
+	reqs := make([]Req, len(g.ranks))
+	for r, rs := range g.ranks {
+		var err error
+		if reqs[r], err = build(r, rs); err != nil {
+			return nil, err
+		}
+	}
+	return reqs, nil
+}
+
+func fanOutTracked[Resp any](
+	ctx context.Context, g *TPSessionGroup,
+	call func(context.Context, int, TPRankSession) (Resp, error),
+	extract func(Resp) []uint64, validate func([]Resp) error,
+	freeHandles []uint64, ops []*pb.BatchOp,
+) (Resp, error) {
+	var zero Resp
+	resps, err := fanOutRanks(ctx, g.ranks, call)
+	perRank := make([][]uint64, len(resps))
+	for r, resp := range resps {
+		perRank[r] = extract(resp)
+	}
+	if err == nil && validate != nil {
+		err = validate(resps)
+	}
+	if err != nil {
+		g.freePartial(ctx, nil, perRank)
+		return zero, err
+	}
+	g.recordHandleLists(perRank)
+	g.dropHandles(freeHandles, ops)
+	return resps[0], nil
+}
+
+func (g *TPSessionGroup) resolveHandleLocked(logical uint64, rank int) (uint64, error) {
+	if perRank, ok := g.tensorHandles[logical]; ok {
+		return perRank[rank], nil
+	}
+	if logical >= tpClientHandleMin {
+		return logical, nil
+	}
+	return 0, status.Errorf(codes.NotFound, "tensor handle %d not found", logical)
+}
+
+func (g *TPSessionGroup) resolveHandlesLocked(logical []uint64, rank int) ([]uint64, error) {
+	out := make([]uint64, len(logical))
+	for i, h := range logical {
+		var err error
+		if out[i], err = g.resolveHandleLocked(h, rank); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (g *TPSessionGroup) freeHandlesLocked(logical []uint64, rank int) []uint64 {
+	var out []uint64
+	for _, h := range logical {
+		if perRank, ok := g.tensorHandles[h]; ok {
+			out = append(out, perRank[rank])
+		} else if h >= tpClientHandleMin {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+func (g *TPSessionGroup) recordHandleLists(perRank [][]uint64) {
+	if len(perRank) == 0 || len(perRank[0]) == 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+outer:
+	for i, h0 := range perRank[0] {
+		if h0 == 0 {
+			continue
+		}
+		mapped := make([]uint64, len(perRank))
+		for r := range perRank {
+			if i >= len(perRank[r]) || perRank[r][i] == 0 {
+				continue outer
+			}
+			mapped[r] = perRank[r][i]
+		}
+		g.tensorHandles[h0] = mapped
+	}
+}
+
+func (g *TPSessionGroup) dropHandles(handles []uint64, ops []*pb.BatchOp) {
+	if len(handles) == 0 && len(ops) == 0 {
+		return
+	}
+	g.mu.Lock()
+	for _, h := range handles {
+		delete(g.tensorHandles, h)
+	}
+	for _, op := range ops {
+		for _, h := range op.GetFreeHandles() {
+			delete(g.tensorHandles, h)
+		}
+	}
+	g.mu.Unlock()
+}
+
+func (g *TPSessionGroup) remapArgsLocked(args []*pb.OpArg, kwargs []*pb.NamedOpArg, rank int) error {
+	for _, a := range args {
+		switch k := a.GetKind().(type) {
+		case *pb.OpArg_TensorHandle:
+			h, err := g.resolveHandleLocked(k.TensorHandle, rank)
+			if err != nil {
+				return err
+			}
+			k.TensorHandle = h
+		case *pb.OpArg_SequenceVal:
+			if err := g.remapArgsLocked(k.SequenceVal.GetItems(), nil, rank); err != nil {
+				return err
+			}
+		}
+	}
+	for _, kw := range kwargs {
+		if err := g.remapArgsLocked([]*pb.OpArg{kw.GetValue()}, nil, rank); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *TPSessionGroup) remapBatchOpsLocked(ops []*pb.BatchOp, rank int) error {
+	for _, op := range ops {
+		if err := g.remapArgsLocked(op.GetArgs(), op.GetKwargs(), rank); err != nil {
+			return err
+		}
+		op.FreeHandles = g.freeHandlesLocked(op.GetFreeHandles(), rank)
+	}
+	return nil
+}
+
+func collectResultHandles(results ...*pb.OpResult) []uint64 {
+	var out []uint64
+	for _, res := range results {
+		if h := res.GetTensor().GetHandle(); h != 0 {
+			out = append(out, h)
+		}
+		out = append(out, collectResultHandles(res.GetSequenceVal().GetItems()...)...)
+	}
+	return out
+}
+
+func (g *TPSessionGroup) freePartial(ctx context.Context, fnHandles []uint64, tensorHandles [][]uint64) {
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), workerDiagnosticTimeout)
+	defer cancel()
+	log := klog.FromContext(cleanCtx)
+	var wg sync.WaitGroup
+	for r, rs := range g.ranks {
+		wg.Add(1)
+		go func(rank int, rs TPRankSession) {
+			defer wg.Done()
+			if rank < len(fnHandles) && fnHandles[rank] != 0 {
+				if _, e := rs.Client.FreeFunctions(cleanCtx, &pb.FreeFunctionsRequest{SessionId: rs.SessionID, Handles: []uint64{fnHandles[rank]}}); e != nil {
+					log.V(1).Info("Failed to roll back TP function handle", "session_id", rs.SessionID, "rank", rank, "err", e)
+				}
+			}
+			if rank < len(tensorHandles) && len(tensorHandles[rank]) > 0 {
+				if _, e := rs.Client.FreeTensors(cleanCtx, &pb.FreeTensorsRequest{SessionId: rs.SessionID, Handles: tensorHandles[rank]}); e != nil {
+					log.V(1).Info("Failed to roll back TP tensor handles", "session_id", rs.SessionID, "rank", rank, "err", e)
+				}
+			}
+		}(r, rs)
+	}
+	wg.Wait()
+}
+
+func fanOutRanks[T any](ctx context.Context, ranks []TPRankSession, fn func(context.Context, int, TPRankSession) (T, error)) ([]T, error) {
+	callCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	resps := make([]T, len(ranks))
+	var firstOnce sync.Once
+	var firstErr error
+	var wg sync.WaitGroup
+	for r, rs := range ranks {
+		wg.Add(1)
+		go func(rank int, rs TPRankSession) {
+			defer wg.Done()
+			res, err := fn(callCtx, rank, rs)
+			resps[rank] = res
+			if err != nil {
+				firstOnce.Do(func() {
+					firstErr = fmt.Errorf("tp rank %d: %w", rank, err)
+					cancel()
+				})
+			}
+		}(r, rs)
+	}
+	wg.Wait()
+	return resps, firstErr
+}
