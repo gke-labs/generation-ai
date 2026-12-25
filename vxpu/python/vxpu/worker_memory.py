@@ -752,7 +752,7 @@ class TensorMemoryManager:
         with self._lock:
             out: list[tuple[int, torch.Tensor, bool, tuple[int, ...]]] = []
             for key, entry in self._entries.items():
-                if key[0] != session_id or entry.host_resident:
+                if key[0] != session_id:
                     continue
                 if entry.shared is not None:
                     shared = entry.shared

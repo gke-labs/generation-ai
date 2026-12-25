@@ -3796,6 +3796,7 @@ class _Session:
                 self.flush_fast_table()
             exported = self.memory.export_resident_entries(self.session_id)
             if exported is None:
+                self.invalidate_fast_table()
                 return None
             epoch, entries = exported
             prot = tuple(sorted(self.protected_handles))
@@ -9044,8 +9045,10 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                             grpc.StatusCode.NOT_FOUND,
                             f"bound tensor handle {missing} not found in session {session.session_id!r}",
                         )
-                    for h in fn.host_bound_handles:
-                        session.memory.offload_to_host(session.session_id, h)
+                    if fn.host_bound_handles:
+                        session.invalidate_fast_table()
+                        for h in fn.host_bound_handles:
+                            session.memory.offload_to_host(session.session_id, h)
                     fold_plan = fn.fold_plan
                     cached_handles = (
                         tuple(fn.bound_input_handles[s - fn.num_inputs] for s in fold_plan.kept_bound_slots)
