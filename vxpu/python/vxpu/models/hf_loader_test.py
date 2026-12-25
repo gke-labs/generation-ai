@@ -234,8 +234,8 @@ class HfLoaderPretrainedTest(unittest.TestCase):
             bad_dir = os.path.join(tmp, "unsupported")
             os.makedirs(bad_dir)
             with open(os.path.join(bad_dir, "config.json"), "w", encoding="utf-8") as f:
-                json.dump({"model_type": "llama"}, f)
-            with self.assertRaisesRegex(ValueError, "Unsupported model_type 'llama'"):
+                json.dump({"model_type": "unknown_model"}, f)
+            with self.assertRaisesRegex(ValueError, "Unsupported model_type 'unknown_model'"):
                 load_pretrained(bad_dir, device="cpu")
 
     def test_modelstore_load_and_fallback_to_safetensors(self) -> None:

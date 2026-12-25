@@ -61,6 +61,16 @@ from .layers import (
     dequantize_fp8,
     fp8_linear,
 )
+from .llama import (
+    LlamaAttention,
+    LlamaCache,
+    LlamaConfig,
+    LlamaDecoderLayer,
+    LlamaForCausalLM,
+    LlamaModel,
+    LlamaRotaryEmbedding,
+    load_llama_from_hf,
+)
 from .muse_glimmer import (
     MuseGlimmerAttention,
     MuseGlimmerCache,
@@ -124,6 +134,13 @@ __all__ = [
     "HF_DTYPES",
     "IndexerSelector",
     "Linear",
+    "LlamaAttention",
+    "LlamaCache",
+    "LlamaConfig",
+    "LlamaDecoderLayer",
+    "LlamaForCausalLM",
+    "LlamaModel",
+    "LlamaRotaryEmbedding",
     "MappingTensorSource",
     "MuseGlimmerAttention",
     "MuseGlimmerCache",
@@ -157,6 +174,7 @@ __all__ = [
     "load_deepseek_v2_from_hf",
     "load_direct_tensors",
     "load_gemma4_from_hf",
+    "load_llama_from_hf",
     "load_muse_glimmer_from_hf",
     "load_qwen2_5_from_hf",
     "load_qwen4_from_hf",
