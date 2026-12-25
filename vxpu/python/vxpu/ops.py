@@ -2262,4 +2262,36 @@ def _host_embedding_fake(
 torch._dynamo.disallow_in_graph(torch.ops.vxpu.host_embedding)
 torch._dynamo.disallow_in_graph(torch.ops.vxpu.host_embedding.default)
 
+
+@custom_op("vxpu::host_bf16_indexed_matvec", mutates_args=(), tags=(torch.Tag.cudagraph_unsafe,))
+def host_bf16_indexed_matvec(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    expert_indices: torch.Tensor,
+) -> torch.Tensor:
+    """Computes indexed BF16 expert matvecs on a host-resident weight bank and returns the result on x's device."""
+    target_device = x.device
+    cpu_x = x if x.device.type == "cpu" else x.detach().to(device="cpu")
+    cpu_weight = weight if weight.device.type == "cpu" else weight.detach().to(device="cpu")
+    cpu_indices = (
+        expert_indices
+        if expert_indices.device.type == "cpu"
+        else expert_indices.detach().to(device="cpu")
+    )
+    out: torch.Tensor = torch.ops.vxpu.bf16_indexed_matvec.default(cpu_x, cpu_weight, cpu_indices)
+    return out if target_device.type == "cpu" else out.to(device=target_device)
+
+
+@host_bf16_indexed_matvec.register_fake
+def _host_bf16_indexed_matvec_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    expert_indices: torch.Tensor,
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], expert_indices.shape[1], weight.shape[1]), dtype=x.dtype)
+
+
+torch._dynamo.disallow_in_graph(torch.ops.vxpu.host_bf16_indexed_matvec)
+torch._dynamo.disallow_in_graph(torch.ops.vxpu.host_bf16_indexed_matvec.default)
+
 kernels.discover()

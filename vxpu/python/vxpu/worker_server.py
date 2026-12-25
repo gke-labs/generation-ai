@@ -6242,28 +6242,34 @@ def _compile_subgraph(
         compile_mode=compile_mode,
         has_while_loop=has_while_loop,
     )
-    fn.host_bound_handles = _collect_host_embedding_bound_handles(fn)
+    fn.host_bound_handles = _collect_host_bound_handles(fn)
     fn.fold_plan = _build_constant_fold_plan(
         fn, op_used_slots, op_has_writes, defined_at, alias_children, all_written_slots
     )
     return fn
 
 
-def _has_host_embedding_op(fn: _CompiledFunction) -> bool:
-    """Reports whether fn or any nested while-loop subgraph executes vxpu.host_embedding.default."""
+_HOST_OFFLOAD_WEIGHT_ARG_POS: Mapping[str, int] = {
+    "vxpu.host_embedding.default": 0,
+    "vxpu.host_bf16_indexed_matvec.default": 1,
+}
+
+
+def _has_host_offload_op(fn: _CompiledFunction) -> bool:
+    """Reports whether fn or any nested while-loop subgraph executes a host-offload op."""
     for op in fn.ops:
-        if op.op_name == "vxpu.host_embedding.default":
+        if op.op_name in _HOST_OFFLOAD_WEIGHT_ARG_POS:
             return True
-        if (wl := op.while_loop) is not None and (_has_host_embedding_op(wl.cond) or _has_host_embedding_op(wl.body)):
+        if (wl := op.while_loop) is not None and (_has_host_offload_op(wl.cond) or _has_host_offload_op(wl.body)):
             return True
     return False
 
 
-def _collect_host_embedding_bound_handles(fn: _CompiledFunction) -> frozenset[int]:
-    """Returns bound handles used exclusively as vxpu.host_embedding weights across fn."""
+def _collect_host_bound_handles(fn: _CompiledFunction) -> frozenset[int]:
+    """Returns bound handles used exclusively as weights of host-offload ops across fn."""
     if not fn.bound_input_handles:
         return frozenset()
-    used_embed: set[int] = set()
+    used_host: set[int] = set()
     disqualified: set[int] = set()
 
     def scan(sub: _CompiledFunction, slot_to_handle: Mapping[int, int]) -> None:
@@ -6289,19 +6295,20 @@ def _collect_host_embedding_bound_handles(fn: _CompiledFunction) -> frozenset[in
                         g_map = {j: slot_to_handle[inv] for j, inv in enumerate(wl.invariant_slots) if inv in slot_to_handle}
                         scan(sp.sample_guard, g_map)
                 continue
+            w_pos = _HOST_OFFLOAD_WEIGHT_ARG_POS.get(op.op_name)
             w_arg = (
-                op.args[0] if op.args else next((v for k, v in op.kwargs if k == "weight"), None)
-            ) if op.op_name == "vxpu.host_embedding.default" else None
+                op.args[w_pos] if len(op.args) > w_pos else next((v for k, v in op.kwargs if k == "weight"), None)
+            ) if w_pos is not None else None
             other: set[int] = set()
             for a in (*op.args, *(v for _, v in op.kwargs)):
                 if a is not w_arg:
                     _collect_compiled_arg_slots(a, other)
             disqualified.update(slot_to_handle[s] for s in other if s in slot_to_handle)
             if w_arg is not None and w_arg.slot is not None and w_arg.slot in slot_to_handle and w_arg.slot not in other:
-                used_embed.add(slot_to_handle[w_arg.slot])
+                used_host.add(slot_to_handle[w_arg.slot])
 
     scan(fn, {fn.num_inputs + i: h for i, h in enumerate(fn.bound_input_handles)})
-    return frozenset(used_embed - disqualified)
+    return frozenset(used_host - disqualified)
 
 
 def compile_function(
@@ -6696,11 +6703,29 @@ def _host_embedding_eager_impl(
     return out
 
 
+def _host_bf16_indexed_matvec_eager_impl(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    expert_indices: torch.Tensor,
+) -> torch.Tensor:
+    """Executes vxpu::host_bf16_indexed_matvec eagerly so TorchDynamo graph-breaks around it."""
+    out: torch.Tensor = torch.ops.vxpu.host_bf16_indexed_matvec.default(x, weight, expert_indices)
+    return out
+
+
 _disable_compiler: _CompilerDisable = getattr(torch.compiler, "disable")
 _call_host_embedding_eager = _disable_compiler(
     _host_embedding_eager_impl,
     reason="vxpu::host_embedding runs eagerly on host CPU",
 )
+_call_host_bf16_indexed_matvec_eager = _disable_compiler(
+    _host_bf16_indexed_matvec_eager_impl,
+    reason="vxpu::host_bf16_indexed_matvec runs eagerly on host CPU",
+)
+_HOST_OFFLOAD_EAGER_CALLERS: Mapping[str, Callable[..., object]] = {
+    "vxpu.host_embedding.default": _call_host_embedding_eager,
+    "vxpu.host_bf16_indexed_matvec.default": _call_host_bf16_indexed_matvec_eager,
+}
 
 
 def _build_fx_graph_module(
@@ -6743,8 +6768,8 @@ def _build_fx_graph_module(
             fx_kwargs = {
                 ("shape" if k == "size" else k): _arg_to_fx(v, nodes) for k, v in op.kwargs
             }
-        elif op.op_name == "vxpu.host_embedding.default":
-            fx_fn = _call_host_embedding_eager
+        elif (host_fn := _HOST_OFFLOAD_EAGER_CALLERS.get(op.op_name)) is not None:
+            fx_fn = host_fn
             fx_kwargs = {k: _arg_to_fx(v, nodes) for k, v in op.kwargs}
         else:
             fx_fn = op_fn
@@ -6861,7 +6886,7 @@ def _make_define_aoti_build_job(
     remote_cache: modelstore.ArtifactCache | None = None,
 ) -> _DefineAOTIBuildJob | None:
     """Snapshots fn's op graph and tensor metadata for an isolated background .pt2 build."""
-    if fn.has_while_loop or fn.host_bound_handles or _has_host_embedding_op(fn):
+    if fn.has_while_loop or fn.host_bound_handles or _has_host_offload_op(fn):
         return None
     import torch._inductor.config as inductor_config
 
@@ -7550,7 +7575,7 @@ def _compile_op_graph(
         else:
             _configure_inductor_cache(inductor_cache_dir)
             compile_options = _inductor_compile_options(device, fn.compile_mode)
-            fullgraph = not _has_host_embedding_op(fn)
+            fullgraph = not _has_host_offload_op(fn)
             if compile_options is not None:
                 compiled = torch.compile(
                     module, backend="inductor", fullgraph=fullgraph, options=compile_options
