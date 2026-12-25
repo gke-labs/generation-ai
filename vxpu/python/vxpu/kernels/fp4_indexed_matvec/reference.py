@@ -1,0 +1,177 @@
+# pyright: strict
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Custom op, selection context, fake, and reference implementation for vxpu::fp4_indexed_matvec."""
+
+from typing import Any, cast
+
+import torch
+from torch._subclasses.fake_tensor import is_fake
+
+from ... import ops, plan
+from . import validate_fp4_indexed_matvec_args
+
+# Decode batches on host CPU slice active experts directly out of the packed bank
+# without allocating a gathered [M * top_k, N, K // 2] weight copy.
+_CPU_SLICE_MAX_M: int = 16
+
+
+def _is_eager_cpu(x: torch.Tensor) -> bool:
+    return (
+        x.device.type == "cpu"
+        and not x.is_meta
+        and not is_fake(x)
+        and not torch.compiler.is_compiling()
+    )
+
+
+def _decode_e2m1_f32(nibble: torch.Tensor) -> torch.Tensor:
+    """Decodes 4-bit E2M1 codes (0..15) into float32 without constant LUT tensors."""
+    v = nibble.to(torch.int32)
+    u = v & 7
+    normal = (126 << 23) + (u << 22)
+    sub = (u == 1).to(torch.int32) * (126 << 23)
+    mag = torch.where(u >= 2, normal, sub).view(torch.float32)
+    return torch.where((v & 8) != 0, -mag, mag)
+
+
+def _unpack_fp4_f32(
+    packed: torch.Tensor,
+    scale: torch.Tensor,
+) -> torch.Tensor:
+    """Unpacks E2M1 nibbles (low nibble first) and applies block scales in float32."""
+    b = packed if packed.dtype == torch.uint8 else packed.view(torch.uint8)
+    low = _decode_e2m1_f32(b & 0x0F)
+    high = _decode_e2m1_f32((b >> 4) & 0x0F)
+    vals = torch.stack((low, high), dim=-1).flatten(-2)
+    num_blocks = int(scale.shape[-1])
+    block_size = int(vals.shape[-1]) // num_blocks
+    scale_f32 = scale.to(torch.float32)
+    return (vals.reshape(*vals.shape[:-1], num_blocks, block_size) * scale_f32.unsqueeze(-1)).flatten(-2)
+
+
+@ops.register_op("vxpu::fp4_indexed_matvec", mutates_args=())  # pure tensor work on every device: capturable
+def fp4_indexed_matvec(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+) -> torch.Tensor:
+    """Computes indexed block-scaled FP4 E2M1 expert matvec over a packed 3D weight bank.
+
+    Accepts x with shape [M, K] (shared per token) or [M, top_k, K] (per expert) in bfloat16,
+    packed_weight [E, N, K // 2] in uint8 or int8 (low nibble first), scale [E, N, num_blocks]
+    in float8_e8m0fnu, float32, or bfloat16 with K % num_blocks == 0, and expert_indices
+    [M, top_k] in int32 or int64. Returns [M, top_k, N] in bfloat16 with float32 accumulation.
+    """
+    _, N, _, _, top_k = validate_fp4_indexed_matvec_args(x, packed_weight, scale, expert_indices)
+    if x.is_meta:
+        return x.new_empty((x.shape[0], top_k, N))
+    return cast(
+        torch.Tensor,
+        ops.select("vxpu::fp4_indexed_matvec", x, packed_weight, scale, expert_indices).fn(
+            x, packed_weight, scale, expert_indices
+        ),
+    )
+
+
+@ops.register_context("vxpu::fp4_indexed_matvec")
+def _fp4_indexed_matvec_context(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+) -> tuple[str, str, dict[str, Any]]:
+    """Extracts device type, shape summary, and row count for vxpu::fp4_indexed_matvec."""
+    m = x.shape[0]
+    E = int(packed_weight.shape[0])
+    N = int(packed_weight.shape[1])
+    K = int(packed_weight.shape[2]) * 2
+    num_blocks = int(scale.shape[2])
+    block_size = K // num_blocks
+    top_k = int(expert_indices.shape[1])
+    rank_tag = "3d" if x.ndim == 3 else "2d"
+    ctx: dict[str, Any] = {
+        "dtype": x.dtype,
+        "weight_dtype": packed_weight.dtype,
+        "scale_dtype": scale.dtype,
+        "block_size": block_size,
+    }
+    if type(m) is int:
+        ctx["rows"] = m
+    return x.device.type, f"{m}x{K}->{N} e={E} k={top_k} bs={block_size} {rank_tag}", ctx
+
+
+@plan.implementation(
+    "vxpu::fp4_indexed_matvec",
+    "reference",
+    when="unpacks selected FP4 E2M1 expert weights with block scales and computes float32-accumulated matvec",
+    reference=True,
+)
+def _fp4_indexed_matvec_reference(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+) -> torch.Tensor:
+    E, N, K, _, top_k = validate_fp4_indexed_matvec_args(x, packed_weight, scale, expert_indices)
+    m = x.shape[0]
+    if type(m) is int and m == 0:
+        return x.new_empty((0, top_k, N))
+
+    if _is_eager_cpu(x) and type(m) is int and m <= _CPU_SLICE_MAX_M:
+        idx_2d = expert_indices.to(torch.int64).clamp(0, E - 1)
+        x_f32 = x.to(torch.float32)
+        out = torch.empty((m, top_k, N), dtype=x.dtype, device=x.device)
+        positions_by_expert: dict[int, list[tuple[int, int]]] = {}
+        for m_idx in range(m):
+            for r_idx in range(top_k):
+                expert_id = int(idx_2d[m_idx, r_idx].item())
+                positions_by_expert.setdefault(expert_id, []).append((m_idx, r_idx))
+        for expert_id, positions in positions_by_expert.items():
+            # Zero-copy 2D slices keep host-RAM expert banks packed without gathering copies.
+            w_f32 = _unpack_fp4_f32(packed_weight[expert_id], scale[expert_id])
+            if len(positions) == 1:
+                m_idx, r_idx = positions[0]
+                x_vec = x_f32[m_idx] if x.ndim == 2 else x_f32[m_idx, r_idx]
+                out[m_idx, r_idx] = torch.mv(w_f32, x_vec).to(x.dtype)
+            else:
+                if x.ndim == 2:
+                    x_vecs = torch.stack([x_f32[m_idx] for m_idx, _ in positions], dim=0)
+                else:
+                    x_vecs = torch.stack([x_f32[m_idx, r_idx] for m_idx, r_idx in positions], dim=0)
+                y_vecs = torch.matmul(x_vecs, w_f32.t()).to(x.dtype)
+                for pos_idx, (m_idx, r_idx) in enumerate(positions):
+                    out[m_idx, r_idx] = y_vecs[pos_idx]
+        return out
+
+    idx = expert_indices.to(torch.int64).clamp(0, E - 1).reshape(-1)
+    w_sel = torch.index_select(packed_weight, 0, idx)
+    s_sel = torch.index_select(scale, 0, idx)
+    w_f32 = _unpack_fp4_f32(w_sel, s_sel)
+    x_flat = x.unsqueeze(1).expand(-1, top_k, K).reshape(-1, K) if x.ndim == 2 else x.reshape(-1, K)
+    out = torch.bmm(w_f32, x_flat.to(torch.float32).unsqueeze(-1)).squeeze(-1)
+    return out.reshape(m, top_k, N).to(x.dtype)
+
+
+@ops.register_fake("vxpu::fp4_indexed_matvec")
+def _fp4_indexed_matvec_fake(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+) -> torch.Tensor:
+    _, N, _, _, top_k = validate_fp4_indexed_matvec_args(x, packed_weight, scale, expert_indices)
+    return x.new_empty((x.shape[0], top_k, N))
