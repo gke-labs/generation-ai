@@ -16,11 +16,16 @@ package router
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"k8s.io/klog/v2"
@@ -28,7 +33,11 @@ import (
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 )
 
-const tpClientHandleMin = uint64(1) << 63
+const (
+	tpClientHandleMin      = uint64(1) << 63
+	tpRankMetadataKey      = "x-vxpu-tp-rank"
+	tpWorldSizeMetadataKey = "x-vxpu-tp-world-size"
+)
 
 // TPRankSession identifies one backend TensorWorker rank bound to a TPSessionGroup.
 type TPRankSession struct {
@@ -91,6 +100,157 @@ func (s *Server) RegisterTPSession(group *TPSessionGroup) error {
 	}
 	s.tpSessions.Put(group.sessionID, group)
 	return nil
+}
+
+// parseTPDevice parses a multi-rank tensor-parallel device string of the form
+// "<device>:tp=<N>" (for example "cuda:tp=2" or "tpu:tp=2"). It returns
+// isTP=false with a nil error for non-TP device strings.
+func parseTPDevice(raw string) (string, int, bool, error) {
+	kind, suffix, hasColon := strings.Cut(strings.ToLower(strings.TrimSpace(raw)), ":")
+	nStr, ok := strings.CutPrefix(suffix, "tp=")
+	if !hasColon || !ok {
+		return "", 0, false, nil
+	}
+	if kind != "cpu" && kind != "cuda" && kind != "xla" && kind != "tpu" {
+		return "", 0, true, status.Errorf(codes.InvalidArgument, "unsupported tp device %q; expected cpu, cuda, xla, or tpu", raw)
+	}
+	n, err := strconv.Atoi(nStr)
+	if err != nil || n < 2 || strconv.Itoa(n) != nStr {
+		return "", 0, true, status.Errorf(codes.InvalidArgument, "invalid tp world size in device %q: expected integer >= 2", raw)
+	}
+	return kind, n, true, nil
+}
+
+func (s *Server) selectTPWorkerEndpoints(worldSize int) ([]string, error) {
+	s.mu.RLock()
+	ext := slices.Clone(s.externalExecutors)
+	poolEps := make([]string, 0, len(s.workerEndpoints))
+	for _, entry := range s.workerEndpoints {
+		poolEps = append(poolEps, entry.endpoint)
+	}
+	s.mu.RUnlock()
+	slices.Sort(poolEps)
+
+	seen := make(map[string]struct{}, len(ext)+len(poolEps))
+	endpoints := make([]string, 0, len(ext)+len(poolEps))
+	for _, ep := range append(ext, poolEps...) {
+		ep = strings.TrimSpace(ep)
+		if ep == "" {
+			continue
+		}
+		if _, dup := seen[ep]; !dup {
+			seen[ep] = struct{}{}
+			endpoints = append(endpoints, ep)
+		}
+	}
+	if len(endpoints) < worldSize {
+		return nil, status.Errorf(codes.FailedPrecondition, "tp world_size=%d requires %d distinct worker endpoints, only %d available", worldSize, worldSize, len(endpoints))
+	}
+	return endpoints[:worldSize], nil
+}
+
+func (s *Server) createTPSession(ctx context.Context, req *pb.CreateSessionRequest, baseDevice string, worldSize int) (*pb.CreateSessionResponse, error) {
+	endpoints, err := s.selectTPWorkerEndpoints(worldSize)
+	if err != nil {
+		return nil, err
+	}
+	clients := make([]pb.TensorWorkerClient, worldSize)
+	for r, ep := range endpoints {
+		conn, err := s.workerConn(ep)
+		if err != nil {
+			return nil, tpRankStatusError(r, err)
+		}
+		clients[r] = pb.NewTensorWorkerClient(conn)
+	}
+
+	callCtx, cancelTimeout := withDefaultTimeout(ctx, s.createWorkerTimeout())
+	defer cancelTimeout()
+	rankBaseCtx, cancelRanks := context.WithCancel(callCtx)
+	defer cancelRanks()
+
+	resps := make([]*pb.CreateSessionResponse, worldSize)
+	var wg sync.WaitGroup
+	var firstOnce sync.Once
+	var firstErr error
+	for r, client := range clients {
+		wg.Add(1)
+		go func(rank int, c pb.TensorWorkerClient) {
+			defer wg.Done()
+			rankReq := proto.CloneOf(req)
+			rankReq.Device = baseDevice
+			rankCtx := metadata.AppendToOutgoingContext(rankBaseCtx, tpRankMetadataKey, strconv.Itoa(rank), tpWorldSizeMetadataKey, strconv.Itoa(worldSize))
+			resp, err := c.CreateSession(rankCtx, rankReq)
+			resps[rank] = resp
+			if err == nil && resp.GetSessionId() == "" {
+				err = status.Error(codes.Internal, "empty session_id")
+			}
+			if err != nil {
+				firstOnce.Do(func() {
+					firstErr = tpRankStatusError(rank, err)
+					cancelRanks()
+				})
+			}
+		}(r, client)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		rollbackTPRankSessions(ctx, clients, resps)
+		return nil, firstErr
+	}
+
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		rollbackTPRankSessions(ctx, clients, resps)
+		return nil, status.Errorf(codes.Internal, "generating tp session id: %v", err)
+	}
+	sessionID := "tp-" + hex.EncodeToString(raw[:])
+	ranks := make([]TPRankSession, worldSize)
+	for r := range worldSize {
+		ranks[r] = TPRankSession{Client: clients[r], SessionID: resps[r].GetSessionId()}
+	}
+	group, err := NewTPSessionGroup(sessionID, ranks, false)
+	if err != nil {
+		rollbackTPRankSessions(ctx, clients, resps)
+		return nil, err
+	}
+	if err := s.RegisterTPSession(group); err != nil {
+		rollbackTPRankSessions(ctx, clients, resps)
+		return nil, err
+	}
+	device := resps[0].GetDevice()
+	if device == "" {
+		device = baseDevice
+	}
+	klog.FromContext(ctx).Info("Created TP TensorWorker session", "session_id", sessionID, "device", device, "world_size", worldSize, "endpoints", endpoints)
+	return &pb.CreateSessionResponse{SessionId: sessionID, Device: device, Mesh: resps[0].GetMesh(), DeviceProperties: resps[0].GetDeviceProperties()}, nil
+}
+
+func rollbackTPRankSessions(ctx context.Context, clients []pb.TensorWorkerClient, resps []*pb.CreateSessionResponse) {
+	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), workerDiagnosticTimeout)
+	defer cancel()
+	var wg sync.WaitGroup
+	for r, resp := range resps {
+		if sid := resp.GetSessionId(); sid != "" && r < len(clients) && clients[r] != nil {
+			wg.Add(1)
+			go func(rank int, c pb.TensorWorkerClient, sessionID string) {
+				defer wg.Done()
+				if _, err := c.CloseSession(closeCtx, &pb.CloseSessionRequest{SessionId: sessionID}); err != nil {
+					klog.FromContext(ctx).V(1).Info("Failed to roll back TP rank session", "rank", rank, "session_id", sessionID, "error", err)
+				}
+			}(r, clients[r], sid)
+		}
+	}
+	wg.Wait()
+}
+
+func tpRankStatusError(rank int, err error) error {
+	if st, ok := status.FromError(err); ok {
+		return status.Errorf(st.Code(), "tp rank %d: %s", rank, st.Message())
+	}
+	if st := status.FromContextError(err); st.Code() != codes.Unknown {
+		return status.Errorf(st.Code(), "tp rank %d: %s", rank, st.Message())
+	}
+	return status.Errorf(codes.Internal, "tp rank %d: %v", rank, err)
 }
 
 // PutTensor replicates a tensor upload across all ranks and tracks rank 0's handle.
@@ -385,7 +545,8 @@ func (g *TPSessionGroup) FreeFunctions(ctx context.Context, req *pb.FreeFunction
 	return resps[0], nil
 }
 
-// CloseSession frees remaining temporary weight-shard handles and closes all rank sessions concurrently.
+// CloseSession frees remaining temporary weight-shard handles and closes all
+// rank sessions best-effort without canceling healthy siblings if one rank fails.
 func (g *TPSessionGroup) CloseSession(ctx context.Context, _ *pb.CloseSessionRequest) (*pb.CloseSessionResponse, error) {
 	g.mu.Lock()
 	if g.closed {
@@ -398,23 +559,35 @@ func (g *TPSessionGroup) CloseSession(ctx context.Context, _ *pb.CloseSessionReq
 			rankShards[r] = append(rankShards[r], fn.shardHandles[r]...)
 		}
 	}
-	g.mu.Unlock()
-	resps, err := fanOutRanks(ctx, g.ranks, func(c context.Context, r int, rs TPRankSession) (*pb.CloseSessionResponse, error) {
-		if len(rankShards[r]) > 0 {
-			if _, e := rs.Client.FreeTensors(c, &pb.FreeTensorsRequest{SessionId: rs.SessionID, Handles: rankShards[r]}); e != nil {
-				klog.FromContext(c).V(1).Info("Failed to free TP shard handles before close", "session_id", rs.SessionID, "rank", r, "err", e)
-			}
-		}
-		return rs.Client.CloseSession(c, &pb.CloseSessionRequest{SessionId: rs.SessionID})
-	})
-	if err != nil {
-		return nil, err
-	}
-	g.mu.Lock()
 	clear(g.functions)
 	clear(g.tensorHandles)
 	g.closed = true
 	g.mu.Unlock()
+
+	resps := make([]*pb.CloseSessionResponse, len(g.ranks))
+	var wg sync.WaitGroup
+	var firstOnce sync.Once
+	var firstErr error
+	for r, rs := range g.ranks {
+		wg.Add(1)
+		go func(rank int, rs TPRankSession) {
+			defer wg.Done()
+			if len(rankShards[rank]) > 0 {
+				if _, e := rs.Client.FreeTensors(ctx, &pb.FreeTensorsRequest{SessionId: rs.SessionID, Handles: rankShards[rank]}); e != nil {
+					klog.FromContext(ctx).V(1).Info("Failed to free TP shard handles before close", "session_id", rs.SessionID, "rank", rank, "err", e)
+				}
+			}
+			resp, err := rs.Client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: rs.SessionID})
+			resps[rank] = resp
+			if err != nil {
+				firstOnce.Do(func() { firstErr = tpRankStatusError(rank, err) })
+			}
+		}(r, rs)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
 	return resps[0], nil
 }
 

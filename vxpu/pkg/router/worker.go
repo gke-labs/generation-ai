@@ -766,8 +766,15 @@ func (s *Server) ensureWorkerSlice(ctx context.Context, agentHosts []string) ([]
 // CreateSession places a TensorWorker session on a ready serving pod matching
 // the optional advisory req.Model hint when device-compatible and within
 // capacity, or falls back to a compatible standalone worker pool (or local
-// agent) and records the session-to-worker mapping.
+// agent) and records the session-to-worker mapping. When req.Device specifies
+// a multi-rank tensor-parallel device such as "cuda:tp=2", CreateSession opens
+// one backend session per rank and registers a TPSessionGroup.
 func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest) (*pb.CreateSessionResponse, error) {
+	if baseDevice, worldSize, isTP, err := parseTPDevice(req.GetDevice()); err != nil {
+		return nil, err
+	} else if isTP {
+		return s.createTPSession(ctx, req, baseDevice, worldSize)
+	}
 	log := klog.FromContext(ctx)
 	var (
 		reserveKey      string
@@ -903,9 +910,7 @@ func (s *Server) CloseSession(ctx context.Context, req *pb.CloseSessionRequest) 
 	}
 	if tp, ok := s.tpSessions.Get(sessionID); ok {
 		resp, err := tp.CloseSession(ctx, req)
-		if err == nil {
-			s.tpSessions.Delete(sessionID)
-		}
+		s.tpSessions.Delete(sessionID)
 		return resp, err
 	}
 	if _, _, isServing := strings.Cut(sessionID, ":"); isServing {
