@@ -37,11 +37,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .hf_loader import (
-    DEFAULT_SCALE_ATTRS,
+    EXPERT_SCALE_ATTRS,
     HF_DTYPES,
     TensorSource,
     cast_weight,
     load_direct_tensors,
+    load_expert_groups,
     open_tensor_source,
     set_module_tensor,
     verify_no_meta_tensors,
@@ -50,10 +51,10 @@ from .layers import (
     Linear as Linear,
     RMSNorm as RMSNorm,
     RotaryEmbedding as RotaryEmbedding,
+    RoutedExperts as RoutedExperts,
     SwiGLUMLP as SwiGLUMLP,
     apply_rotary_pos_emb as apply_rotary_pos_emb,
     dequantize_fp8 as dequantize_fp8,
-    fp8_linear,
 )
 
 _SUPPORTED_MODEL_TYPES: frozenset[str] = frozenset({
@@ -67,12 +68,7 @@ _NGRAM_SHARD_RE = re.compile(r"^(.+\.ple\.ple_embedding\.ngram_embedding)\.shard
 _EXPERT_WEIGHT_RE = re.compile(
     r"^(.+\.mlp\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.(weight|weight_scale_inv)$"
 )
-_QWEN4_SCALE_ATTRS: frozenset[str] = DEFAULT_SCALE_ATTRS | frozenset({
-    "gate_up_proj_scale_inv",
-    "down_proj_scale_inv",
-})
 _SOLVE_TRIANGULAR = cast(Callable[..., torch.Tensor], getattr(torch.linalg, "solve_triangular"))
-_GROUPED_MM = cast(Callable[..., torch.Tensor], getattr(F, "grouped_mm"))
 
 
 @dataclass(frozen=True)
@@ -222,86 +218,6 @@ class Qwen4Config:
         cfg_path = os.path.join(path, "config.json") if os.path.isdir(path) else os.fspath(path)
         with open(cfg_path, encoding="utf-8") as f:
             return cls.from_dict(cast(Mapping[str, Any], json.load(f)))
-
-
-def _dequant_expert_weight(
-    weight: torch.Tensor, scale_inv: torch.Tensor, bn: int, bk: int, split_halves: bool, dtype: torch.dtype
-) -> torch.Tensor:
-    if split_halves:
-        wg, wu = weight.chunk(2, dim=-2)
-        sg, su = scale_inv.chunk(2, dim=-2)
-        return torch.cat((dequantize_fp8(wg, sg, (bn, bk), dtype), dequantize_fp8(wu, su, (bn, bk), dtype)), dim=-2)
-    return dequantize_fp8(weight, scale_inv, (bn, bk), dtype)
-
-
-class _FP8BatchedMMFunction(torch.autograd.Function):
-    """Batched matmul with frozen FP8 experts that saves only compact FP8 tensors and indices."""
-
-    @staticmethod
-    def forward(
-        ctx: Any,
-        x: torch.Tensor,
-        weight: torch.Tensor,
-        scale_inv: torch.Tensor,
-        expert_ids: torch.Tensor,
-        bn: int,
-        bk: int,
-        split_halves: bool,
-    ) -> torch.Tensor:
-        ctx.save_for_backward(weight, scale_inv, expert_ids)
-        ctx.bn = bn
-        ctx.bk = bk
-        ctx.split_halves = split_halves
-        w = _dequant_expert_weight(weight[expert_ids], scale_inv[expert_ids], bn, bk, split_halves, x.dtype)
-        return torch.bmm(w, x.unsqueeze(-1)).squeeze(-1)
-
-    @staticmethod
-    def backward(
-        ctx: Any, *grad_outputs: torch.Tensor
-    ) -> tuple[torch.Tensor | None, None, None, None, None, None, None]:
-        grad_out = grad_outputs[0]
-        weight, scale_inv, expert_ids = cast(tuple[torch.Tensor, torch.Tensor, torch.Tensor], ctx.saved_tensors)
-        w = _dequant_expert_weight(
-            weight[expert_ids], scale_inv[expert_ids], int(ctx.bn), int(ctx.bk), bool(ctx.split_halves), grad_out.dtype
-        )
-        grad_x = torch.bmm(grad_out.unsqueeze(1), w).squeeze(1)
-        return grad_x, None, None, None, None, None, None
-
-
-class _FP8GroupedMMFunction(torch.autograd.Function):
-    """Grouped matmul with frozen FP8 experts that recomputes dequantization during backward."""
-
-    @staticmethod
-    def forward(
-        ctx: Any,
-        x: torch.Tensor,
-        weight: torch.Tensor,
-        scale_inv: torch.Tensor,
-        offsets: torch.Tensor,
-        bn: int,
-        bk: int,
-        split_halves: bool,
-    ) -> torch.Tensor:
-        ctx.save_for_backward(weight, scale_inv, offsets)
-        ctx.bn = bn
-        ctx.bk = bk
-        ctx.split_halves = split_halves
-        w = _dequant_expert_weight(weight, scale_inv, bn, bk, split_halves, x.dtype)
-        return _GROUPED_MM(x, w.transpose(1, 2), offs=offsets)
-
-    @staticmethod
-    def backward(
-        ctx: Any, *grad_outputs: torch.Tensor
-    ) -> tuple[torch.Tensor | None, None, None, None, None, None, None]:
-        grad_out = grad_outputs[0]
-        weight, scale_inv, offsets = cast(tuple[torch.Tensor, torch.Tensor, torch.Tensor], ctx.saved_tensors)
-        w = _dequant_expert_weight(weight, scale_inv, int(ctx.bn), int(ctx.bk), bool(ctx.split_halves), grad_out.dtype)
-        grad_x = _GROUPED_MM(grad_out.contiguous(), w, offs=offsets)
-        return grad_x, None, None, None, None, None, None
-
-
-_FP8_BMM_APPLY = cast(Callable[..., torch.Tensor], getattr(_FP8BatchedMMFunction, "apply"))
-_FP8_GROUPED_MM_APPLY = cast(Callable[..., torch.Tensor], getattr(_FP8GroupedMMFunction, "apply"))
 
 
 class RMSNormGated(nn.Module):
@@ -894,165 +810,6 @@ class PLELayer(nn.Module):
         return gated_val + F.silu(self.conv1d(conv_in.to(self.conv1d.weight.dtype))).to(hidden_states.dtype).transpose(1, 2)
 
 
-class RoutedExperts(nn.Module):
-    """Pure-ATen MoE experts using torch.bmm for small-batch decode and grouped dispatch for prefill/training."""
-
-    def __init__(self, config: Qwen4Config) -> None:
-        super().__init__()
-        self.num_experts = config.num_experts
-        self.intermediate_size = config.moe_intermediate_size
-        self.block_size = config.fp8_block_size
-        self.gate_up_proj = nn.Parameter(torch.empty(config.num_experts, 2 * self.intermediate_size, config.hidden_size))
-        self.down_proj = nn.Parameter(torch.empty(config.num_experts, config.hidden_size, self.intermediate_size))
-        self.gate_up_proj_scale_inv: nn.Parameter | None = None
-        self.down_proj_scale_inv: nn.Parameter | None = None
-
-    def _split_gu_halves(self, scale: torch.Tensor) -> bool:
-        bn = self.block_size[0]
-        return self.intermediate_size % bn != 0 and scale.shape[-2] == 2 * math.ceil(self.intermediate_size / bn)
-
-    def _use_frozen_fp8(self, weight: nn.Parameter, scale: nn.Parameter | None) -> bool:
-        return scale is not None and not weight.requires_grad and not scale.requires_grad
-
-    def _forward_decode(self, x: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor) -> torch.Tensor:
-        num_tokens, hidden_dim = x.shape
-        top_k = top_k_index.shape[-1]
-        bn, bk = self.block_size
-        flat_x, expert_ids = x.repeat_interleave(top_k, dim=0), top_k_index.reshape(-1)
-
-        if self._use_frozen_fp8(self.gate_up_proj, self.gate_up_proj_scale_inv):
-            assert self.gate_up_proj_scale_inv is not None
-            gu = _FP8_BMM_APPLY(
-                flat_x,
-                self.gate_up_proj,
-                self.gate_up_proj_scale_inv,
-                expert_ids,
-                bn,
-                bk,
-                self._split_gu_halves(self.gate_up_proj_scale_inv),
-            )
-        else:
-            w_gu = self.gate_up_proj[expert_ids]
-            if self.gate_up_proj_scale_inv is not None:
-                w_gu = _dequant_expert_weight(
-                    w_gu, self.gate_up_proj_scale_inv[expert_ids], bn, bk, self._split_gu_halves(self.gate_up_proj_scale_inv), x.dtype
-                )
-            gu = torch.bmm(w_gu, flat_x.unsqueeze(-1)).squeeze(-1)
-
-        gate, up = gu.chunk(2, dim=-1)
-        mid = F.silu(gate) * up
-
-        if self._use_frozen_fp8(self.down_proj, self.down_proj_scale_inv):
-            assert self.down_proj_scale_inv is not None
-            out = _FP8_BMM_APPLY(mid, self.down_proj, self.down_proj_scale_inv, expert_ids, bn, bk, False)
-        else:
-            w_down = self.down_proj[expert_ids]
-            if self.down_proj_scale_inv is not None:
-                w_down = dequantize_fp8(w_down, self.down_proj_scale_inv[expert_ids], self.block_size, x.dtype)
-            out = torch.bmm(w_down, mid.unsqueeze(-1)).squeeze(-1)
-
-        weighted = out * top_k_weights.reshape(-1, 1).to(x.dtype)
-        return weighted.view(num_tokens, top_k, hidden_dim).sum(dim=1)
-
-    def _forward_grouped(self, x: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor) -> torch.Tensor:
-        num_tokens, hidden_dim = x.shape
-        top_k = top_k_index.shape[-1]
-        bn, bk = self.block_size
-        expert_ids_g, perm = torch.sort(top_k_index.reshape(-1))
-        x_g = x.index_select(0, perm // top_k)
-        counts = torch.zeros(self.num_experts, device=x.device, dtype=torch.int64)
-        counts.scatter_add_(0, expert_ids_g, torch.ones_like(expert_ids_g))
-        offsets = torch.cumsum(counts, dim=0, dtype=torch.int32)
-
-        if self._use_frozen_fp8(self.gate_up_proj, self.gate_up_proj_scale_inv):
-            assert self.gate_up_proj_scale_inv is not None
-            gu = _FP8_GROUPED_MM_APPLY(
-                x_g,
-                self.gate_up_proj,
-                self.gate_up_proj_scale_inv,
-                offsets,
-                bn,
-                bk,
-                self._split_gu_halves(self.gate_up_proj_scale_inv),
-            )
-        else:
-            w_gu = (
-                _dequant_expert_weight(
-                    self.gate_up_proj, self.gate_up_proj_scale_inv, bn, bk, self._split_gu_halves(self.gate_up_proj_scale_inv), x.dtype
-                )
-                if self.gate_up_proj_scale_inv is not None
-                else self.gate_up_proj
-            )
-            gu = _GROUPED_MM(x_g, w_gu.transpose(1, 2), offs=offsets)
-
-        gate, up = gu.chunk(2, dim=-1)
-        mid = (F.silu(gate) * up).contiguous()
-
-        if self._use_frozen_fp8(self.down_proj, self.down_proj_scale_inv):
-            assert self.down_proj_scale_inv is not None
-            out_g = _FP8_GROUPED_MM_APPLY(mid, self.down_proj, self.down_proj_scale_inv, offsets, bn, bk, False)
-        else:
-            w_down = (
-                dequantize_fp8(self.down_proj, self.down_proj_scale_inv, self.block_size, x.dtype)
-                if self.down_proj_scale_inv is not None
-                else self.down_proj
-            )
-            out_g = _GROUPED_MM(mid, w_down.transpose(1, 2), offs=offsets)
-
-        inv_perm = torch.argsort(perm)
-        out = out_g.index_select(0, inv_perm) * top_k_weights.reshape(-1, 1).to(x.dtype)
-        return out.view(num_tokens, top_k, hidden_dim).sum(dim=1)
-
-    def _eval_expert_linear(
-        self,
-        inp: torch.Tensor,
-        expert_idx: int,
-        weight: nn.Parameter,
-        scale: nn.Parameter | None,
-        split_halves: bool,
-    ) -> torch.Tensor:
-        bn, bk = self.block_size
-        if self._use_frozen_fp8(weight, scale):
-            assert scale is not None
-            return fp8_linear(inp, weight[expert_idx], scale[expert_idx], None, self.block_size, split_halves=split_halves)
-        w = _dequant_expert_weight(weight[expert_idx], scale[expert_idx], bn, bk, split_halves, inp.dtype) if scale is not None else weight[expert_idx]
-        return F.linear(inp, w)
-
-    def _forward_per_expert(self, x: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor) -> torch.Tensor:
-        # F.grouped_mm supports bfloat16/float16 only; evaluate float32 via zero-copy per-expert views.
-        split_gu = self._split_gu_halves(self.gate_up_proj_scale_inv) if self.gate_up_proj_scale_inv is not None else False
-        out = torch.zeros_like(x)
-        if torch.compiler.is_compiling():
-            for e in range(self.num_experts):
-                token_w = (top_k_weights * (top_k_index == e).to(top_k_weights.dtype)).sum(dim=-1, keepdim=True)
-                gate, up = self._eval_expert_linear(x, e, self.gate_up_proj, self.gate_up_proj_scale_inv, split_gu).chunk(2, dim=-1)
-                expert_out = self._eval_expert_linear(F.silu(gate) * up, e, self.down_proj, self.down_proj_scale_inv, False)
-                out = out + expert_out * token_w.to(x.dtype)
-            return out
-        for e in range(self.num_experts):
-            tok_idx, slot_idx = torch.where(top_k_index == e)
-            if tok_idx.numel() == 0:
-                continue
-            gate, up = self._eval_expert_linear(
-                x.index_select(0, tok_idx), e, self.gate_up_proj, self.gate_up_proj_scale_inv, split_gu
-            ).chunk(2, dim=-1)
-            expert_out = self._eval_expert_linear(F.silu(gate) * up, e, self.down_proj, self.down_proj_scale_inv, False)
-            out = out.index_add(0, tok_idx, expert_out * top_k_weights[tok_idx, slot_idx].unsqueeze(-1).to(x.dtype))
-        return out
-
-    def forward(self, x: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor) -> torch.Tensor:
-        use_grouped_train = (
-            x.dtype in (torch.bfloat16, torch.float16)
-            and torch.is_grad_enabled()
-            and (self.gate_up_proj.requires_grad or self.down_proj.requires_grad)
-        )
-        if not use_grouped_train and x.shape[0] * top_k_index.shape[-1] <= self.num_experts:
-            return self._forward_decode(x, top_k_index, top_k_weights)
-        if x.dtype in (torch.bfloat16, torch.float16):
-            return self._forward_grouped(x, top_k_index, top_k_weights)
-        return self._forward_per_expert(x, top_k_index, top_k_weights)
-
-
 class SparseMoE(nn.Module):
     """Top-k softmax sparse MoE block with a sigmoid-gated shared expert."""
 
@@ -1060,7 +817,9 @@ class SparseMoE(nn.Module):
         super().__init__()
         self.top_k, self.norm_topk_prob = config.num_experts_per_tok, config.norm_topk_prob
         self.gate = Linear(config.hidden_size, config.num_experts, block_size=config.fp8_block_size)
-        self.experts = RoutedExperts(config)
+        self.experts = RoutedExperts(
+            config.num_experts, config.hidden_size, config.moe_intermediate_size, config.fp8_block_size
+        )
         self.shared_expert = SwiGLUMLP(config.hidden_size, config.shared_expert_intermediate_size, config.fp8_block_size)
         self.shared_expert_gate = Linear(config.hidden_size, 1, block_size=config.fp8_block_size)
 
@@ -1282,7 +1041,7 @@ def _pack_ngram_shards(
         total_rows = sum(source.shape(k)[0] for _, k in shards)
         first = cast_weight(source.pop_tensor(shards[0][1]), device, dtype)
         if len(shards) == 1:
-            set_module_tensor(model, f"{prefix}.weight", first, optional_scale_attrs=_QWEN4_SCALE_ATTRS)
+            set_module_tensor(model, f"{prefix}.weight", first, optional_scale_attrs=EXPERT_SCALE_ATTRS)
             continue
         packed = torch.empty((total_rows, first.shape[1]), dtype=first.dtype, device=device)
         row = first.shape[0]
@@ -1293,102 +1052,7 @@ def _pack_ngram_shards(
             packed[row : row + part.shape[0]].copy_(part)
             row += part.shape[0]
             del part
-        set_module_tensor(model, f"{prefix}.weight", packed, optional_scale_attrs=_QWEN4_SCALE_ATTRS)
-
-
-def _validate_expert_indices(
-    expert_map: dict[int, str], num_experts: int, prefix: str, proj: str, kind: str
-) -> None:
-    expected = set(range(num_experts))
-    actual = set(expert_map.keys())
-    if actual != expected:
-        missing = sorted(expected - actual)
-        extra = sorted(actual - expected)
-        raise ValueError(
-            f"Invalid expert indices for {prefix}.{proj}.{kind}: missing={missing}, extra={extra}"
-        )
-
-
-def _pack_expert_bank(
-    source: TensorSource,
-    prefix: str,
-    kind: str,
-    num_experts: int,
-    primary_proj: str,
-    primary_map: dict[int, str],
-    secondary_proj: str | None,
-    secondary_map: dict[int, str] | None,
-    device: torch.device,
-    dtype: torch.dtype | None,
-) -> torch.Tensor:
-    _validate_expert_indices(primary_map, num_experts, prefix, primary_proj, kind)
-    if secondary_map is not None:
-        assert secondary_proj is not None
-        _validate_expert_indices(secondary_map, num_experts, prefix, secondary_proj, kind)
-
-    first_a = cast_weight(source.pop_tensor(primary_map[0]), device, dtype)
-    rows_a, cols = first_a.shape
-    if secondary_map is None:
-        packed = torch.empty((num_experts, rows_a, cols), dtype=first_a.dtype, device=device)
-        packed[0].copy_(first_a)
-        del first_a
-        for i in range(1, num_experts):
-            raw = source.pop_tensor(primary_map[i])
-            packed[i].copy_(cast_weight(raw, device, dtype))
-            del raw
-        return packed
-
-    first_b = cast_weight(source.pop_tensor(secondary_map[0]), device, dtype)
-    packed = torch.empty((num_experts, rows_a + first_b.shape[0], cols), dtype=first_a.dtype, device=device)
-    packed[0, :rows_a].copy_(first_a)
-    packed[0, rows_a:].copy_(first_b)
-    del first_a, first_b
-    for i in range(1, num_experts):
-        raw_a = source.pop_tensor(primary_map[i])
-        packed[i, :rows_a].copy_(cast_weight(raw_a, device, dtype))
-        del raw_a
-        raw_b = source.pop_tensor(secondary_map[i])
-        packed[i, rows_a:].copy_(cast_weight(raw_b, device, dtype))
-        del raw_b
-    return packed
-
-
-def _load_expert_groups(
-    model: nn.Module,
-    source: TensorSource,
-    expert_groups: dict[tuple[str, str, str], dict[int, str]],
-    num_experts: int,
-    device: torch.device,
-    dtype: torch.dtype | None,
-) -> None:
-    for prefix in sorted({p for p, _, _ in expert_groups}):
-        for kind in ("weight", "weight_scale_inv"):
-            suffix = "" if kind == "weight" else "_scale_inv"
-            target_dtype = None if kind == "weight_scale_inv" else dtype
-            gate_map = expert_groups.get((prefix, "gate_proj", kind))
-            up_map = expert_groups.get((prefix, "up_proj", kind))
-            if (gate_map is None) != (up_map is None):
-                present = "gate_proj" if gate_map is not None else "up_proj"
-                missing = "up_proj" if gate_map is not None else "gate_proj"
-                raise ValueError(f"Asymmetric expert {kind} for {prefix!r}: found {present} without {missing}")
-            if gate_map is not None and up_map is not None:
-                set_module_tensor(
-                    model,
-                    f"{prefix}.gate_up_proj{suffix}",
-                    _pack_expert_bank(
-                        source, prefix, kind, num_experts, "gate_proj", gate_map, "up_proj", up_map, device, target_dtype
-                    ),
-                    optional_scale_attrs=_QWEN4_SCALE_ATTRS,
-                )
-            if (down_map := expert_groups.get((prefix, "down_proj", kind))) is not None:
-                set_module_tensor(
-                    model,
-                    f"{prefix}.down_proj{suffix}",
-                    _pack_expert_bank(
-                        source, prefix, kind, num_experts, "down_proj", down_map, None, None, device, target_dtype
-                    ),
-                    optional_scale_attrs=_QWEN4_SCALE_ATTRS,
-                )
+        set_module_tensor(model, f"{prefix}.weight", packed, optional_scale_attrs=EXPERT_SCALE_ATTRS)
 
 
 def load_qwen4_from_hf(
@@ -1423,14 +1087,16 @@ def load_qwen4_from_hf(
     try:
         ngram_groups, expert_groups, direct_keys = _partition_checkpoint_keys(source.keys())
         _pack_ngram_shards(model, source, ngram_groups, dev, dtype)
-        _load_expert_groups(model, source, expert_groups, config.num_experts, dev, dtype)
+        load_expert_groups(
+            model, source, expert_groups, config.num_experts, dev, dtype, optional_scale_attrs=EXPERT_SCALE_ATTRS
+        )
         loaded = load_direct_tensors(
             model,
             source,
             direct_keys,
             dev,
             dtype,
-            optional_scale_attrs=_QWEN4_SCALE_ATTRS,
+            optional_scale_attrs=EXPERT_SCALE_ATTRS,
         )
 
         if config.tie_word_embeddings and "lm_head.weight" not in loaded:

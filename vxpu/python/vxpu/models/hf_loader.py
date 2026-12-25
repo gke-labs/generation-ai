@@ -32,6 +32,7 @@ import torch.nn as nn
 
 __all__ = [
     "DEFAULT_SCALE_ATTRS",
+    "EXPERT_SCALE_ATTRS",
     "FileTensorSource",
     "HF_DTYPES",
     "LoadedModel",
@@ -42,6 +43,7 @@ __all__ = [
     "TokenizerSaver",
     "cast_weight",
     "load_direct_tensors",
+    "load_expert_groups",
     "load_pretrained",
     "open_tensor_source",
     "save_pretrained",
@@ -60,6 +62,11 @@ DEFAULT_SCALE_ATTRS: frozenset[str] = frozenset({
     "weight_scale",
 })
 
+EXPERT_SCALE_ATTRS: frozenset[str] = DEFAULT_SCALE_ATTRS | frozenset({
+    "gate_up_proj_scale_inv",
+    "down_proj_scale_inv",
+})
+
 _MODELSTORE_FALLBACK_CODES: frozenset[str] = frozenset({
     "FAILED_PRECONDITION", "UNIMPLEMENTED", "NOT_FOUND", "INVALID_ARGUMENT", "UNAVAILABLE",
 })
@@ -67,12 +74,14 @@ _DEEPSEEK_V2_SPEC = ("deepseek_v2", "DeepSeekV2Config", "load_deepseek_v2_from_h
 _GEMMA4_SPEC = ("gemma4", "Gemma4Config", "load_gemma4_from_hf")
 _MUSE_GLIMMER_SPEC = ("muse_glimmer", "MuseGlimmerConfig", "load_muse_glimmer_from_hf")
 _QWEN2_5_SPEC = ("qwen2_5", "Qwen2_5Config", "load_qwen2_5_from_hf")
+_QWEN3_SPEC = ("qwen3", "Qwen3Config", "load_qwen3_from_hf")
 _QWEN4_SPEC = ("qwen4", "Qwen4Config", "load_qwen4_from_hf")
 _MODEL_DISPATCH: dict[str, tuple[str, str, str]] = {
     "deepseek_v2": _DEEPSEEK_V2_SPEC,
     "gemma4": _GEMMA4_SPEC, "gemma4_text": _GEMMA4_SPEC,
     "muse_glimmer": _MUSE_GLIMMER_SPEC, "muse_glimmer_text": _MUSE_GLIMMER_SPEC,
     "qwen2": _QWEN2_5_SPEC, "qwen2_5": _QWEN2_5_SPEC,
+    "qwen3": _QWEN3_SPEC, "qwen3_moe": _QWEN3_SPEC,
     "qwen4_moe": _QWEN4_SPEC, "qwen4_moe_text": _QWEN4_SPEC,
     "qwen4_exp": _QWEN4_SPEC, "qwen4_exp_text": _QWEN4_SPEC,
 }
@@ -317,6 +326,104 @@ def load_direct_tensors(
         del raw
         loaded.add(key)
     return loaded
+
+
+def _validate_expert_indices(
+    expert_map: Mapping[int, str], num_experts: int, prefix: str, proj: str, kind: str
+) -> None:
+    expected = set(range(num_experts))
+    actual = set(expert_map.keys())
+    if actual != expected:
+        missing = sorted(expected - actual)
+        extra = sorted(actual - expected)
+        raise ValueError(
+            f"Invalid expert indices for {prefix}.{proj}.{kind}: missing={missing}, extra={extra}"
+        )
+
+
+def _pack_expert_bank(
+    source: TensorSource,
+    prefix: str,
+    kind: str,
+    num_experts: int,
+    primary_proj: str,
+    primary_map: Mapping[int, str],
+    secondary_proj: str | None,
+    secondary_map: Mapping[int, str] | None,
+    device: torch.device,
+    dtype: torch.dtype | None,
+) -> torch.Tensor:
+    _validate_expert_indices(primary_map, num_experts, prefix, primary_proj, kind)
+    if secondary_map is not None:
+        assert secondary_proj is not None
+        _validate_expert_indices(secondary_map, num_experts, prefix, secondary_proj, kind)
+
+    first_a = cast_weight(source.pop_tensor(primary_map[0]), device, dtype)
+    rows_a, cols = first_a.shape
+    if secondary_map is None:
+        packed = torch.empty((num_experts, rows_a, cols), dtype=first_a.dtype, device=device)
+        packed[0].copy_(first_a)
+        del first_a
+        for i in range(1, num_experts):
+            raw = source.pop_tensor(primary_map[i])
+            packed[i].copy_(cast_weight(raw, device, dtype))
+            del raw
+        return packed
+
+    first_b = cast_weight(source.pop_tensor(secondary_map[0]), device, dtype)
+    packed = torch.empty((num_experts, rows_a + first_b.shape[0], cols), dtype=first_a.dtype, device=device)
+    packed[0, :rows_a].copy_(first_a)
+    packed[0, rows_a:].copy_(first_b)
+    del first_a, first_b
+    for i in range(1, num_experts):
+        raw_a = source.pop_tensor(primary_map[i])
+        packed[i, :rows_a].copy_(cast_weight(raw_a, device, dtype))
+        del raw_a
+        raw_b = source.pop_tensor(secondary_map[i])
+        packed[i, rows_a:].copy_(cast_weight(raw_b, device, dtype))
+        del raw_b
+    return packed
+
+
+def load_expert_groups(
+    model: nn.Module,
+    source: TensorSource,
+    expert_groups: Mapping[tuple[str, str, str], Mapping[int, str]],
+    num_experts: int,
+    device: torch.device,
+    dtype: torch.dtype | None = None,
+    *,
+    optional_scale_attrs: frozenset[str] = EXPERT_SCALE_ATTRS,
+) -> None:
+    """Packs per-expert gate/up/down checkpoint tensors into 3D expert banks on model."""
+    for prefix in sorted({p for p, _, _ in expert_groups}):
+        for kind in ("weight", "weight_scale_inv"):
+            suffix = "" if kind == "weight" else "_scale_inv"
+            target_dtype = None if kind == "weight_scale_inv" else dtype
+            gate_map = expert_groups.get((prefix, "gate_proj", kind))
+            up_map = expert_groups.get((prefix, "up_proj", kind))
+            if (gate_map is None) != (up_map is None):
+                present = "gate_proj" if gate_map is not None else "up_proj"
+                missing = "up_proj" if gate_map is not None else "gate_proj"
+                raise ValueError(f"Asymmetric expert {kind} for {prefix!r}: found {present} without {missing}")
+            if gate_map is not None and up_map is not None:
+                set_module_tensor(
+                    model,
+                    f"{prefix}.gate_up_proj{suffix}",
+                    _pack_expert_bank(
+                        source, prefix, kind, num_experts, "gate_proj", gate_map, "up_proj", up_map, device, target_dtype
+                    ),
+                    optional_scale_attrs=optional_scale_attrs,
+                )
+            if (down_map := expert_groups.get((prefix, "down_proj", kind))) is not None:
+                set_module_tensor(
+                    model,
+                    f"{prefix}.down_proj{suffix}",
+                    _pack_expert_bank(
+                        source, prefix, kind, num_experts, "down_proj", down_map, None, None, device, target_dtype
+                    ),
+                    optional_scale_attrs=optional_scale_attrs,
+                )
 
 
 def verify_no_meta_tensors(model: nn.Module) -> None:

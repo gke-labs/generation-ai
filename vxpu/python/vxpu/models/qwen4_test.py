@@ -757,14 +757,14 @@ class Qwen4Test(unittest.TestCase):
         q_gu, s_gu = torch.stack(q_gu_list), torch.stack(s_gu_list)
         q_dn, s_dn = torch.stack(q_dn_list), torch.stack(s_dn_list)
 
-        fp8_exp = qwen4.RoutedExperts(cfg)
+        fp8_exp = qwen4.RoutedExperts(cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size, cfg.fp8_block_size)
         fp8_exp.gate_up_proj = torch.nn.Parameter(q_gu, requires_grad=False)
         fp8_exp.gate_up_proj_scale_inv = torch.nn.Parameter(s_gu, requires_grad=False)
         fp8_exp.down_proj = torch.nn.Parameter(q_dn, requires_grad=False)
         fp8_exp.down_proj_scale_inv = torch.nn.Parameter(s_dn, requires_grad=False)
 
         for num_tokens, dt in ((6, torch.bfloat16), (2, torch.bfloat16), (6, torch.float32)):
-            ref_exp = qwen4.RoutedExperts(cfg)
+            ref_exp = qwen4.RoutedExperts(cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size, cfg.fp8_block_size)
             ref_exp.gate_up_proj = torch.nn.Parameter(
                 qwen4.dequantize_fp8(q_gu, s_gu, block_size, dt), requires_grad=False
             )
@@ -806,7 +806,7 @@ class Qwen4Test(unittest.TestCase):
             num_experts_per_tok=2,
             fp8_block_size=(16, 16),
         )
-        experts = qwen4.RoutedExperts(cfg)
+        experts = qwen4.RoutedExperts(cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size, cfg.fp8_block_size)
         experts.gate_up_proj.data = torch.randn(16, 32, 32, dtype=torch.bfloat16) * 0.1
         experts.down_proj.data = torch.randn(16, 32, 16, dtype=torch.bfloat16) * 0.1
 
