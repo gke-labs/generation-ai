@@ -31,7 +31,9 @@ import (
 var dslDtypes = map[string]string{
 	"bf16": "bfloat16", "bfloat16": "bfloat16", "f16": "float16", "fp16": "float16", "float16": "float16",
 	"f32": "float32", "fp32": "float32", "float32": "float32", "f64": "float64", "fp64": "float64", "float64": "float64",
-	"i32": "int32", "int32": "int32", "i64": "int64", "int64": "int64", "bool": "bool", "fp8": "float8_e4m3fn", "float8_e4m3fn": "float8_e4m3fn",
+	"i8": "int8", "int8": "int8", "u8": "uint8", "uint8": "uint8",
+	"i32": "int32", "int32": "int32", "i64": "int64", "int64": "int64", "bool": "bool",
+	"fp8": "float8_e4m3fn", "float8_e4m3fn": "float8_e4m3fn", "e8m0": "float8_e8m0fnu", "float8_e8m0fnu": "float8_e8m0fnu",
 }
 
 type dslParser struct {

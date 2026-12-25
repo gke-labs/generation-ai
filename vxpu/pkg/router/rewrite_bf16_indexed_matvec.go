@@ -89,13 +89,24 @@ func (m *bf16IndexedMatvecMatch) emitMatvec(
 		isMutatedPath(g, []uint32{w}) {
 		return false
 	}
-	// Leave dequantized FP8 expert banks to fp8_block_indexed_matvec.
+	// Leave dequantized FP8 and FP4 expert banks to their specialized rules.
 	if _, _, isFP8 := matchFp8Dequant(g, w, m.BMM); isFP8 {
 		return false
 	}
+	if _, _, _, _, isFP4 := matchFP4Dequant(g, w, m.BMM); isFP4 {
+		return false
+	}
+	return emitIndexedMatvec(g, rw, m.BMM, m.Out, m.Squeeze, x3d, sqDim, rows, n, k, om, idx1d, wNodes, bf16IndexedMatvecWorkerOp, w)
+}
 
-	idx2d, idxMCount, idxTopK, idxNodes, hasIdx2D := peelExpertIndices2D(g, idx1d, m.BMM, rows)
-	xInfo := peelBF16MatvecInput(g, x3d, m.BMM, sqDim, rows, k)
+func emitIndexedMatvec(
+	g *ssaGraph, rw *ssaRewrite, bmm *ssaNode, outSlot uint32, sq *fp8Squeeze2DMatch,
+	x3d uint32, sqDim int, rows, n, k int64, om *pb.SlotMeta,
+	idx1d uint32, wNodes []*ssaNode, workerOp string, weightSlots ...uint32,
+) bool {
+	idxM := g.meta(idx1d)
+	idx2d, idxMCount, idxTopK, idxNodes, hasIdx2D := peelExpertIndices2D(g, idx1d, bmm, rows)
+	xInfo := peelBF16MatvecInput(g, x3d, bmm, sqDim, rows, k)
 	mTokens, topK := rows, int64(1)
 	switch {
 	case xInfo.hasShape && hasIdx2D:
@@ -109,9 +120,8 @@ func (m *bf16IndexedMatvecMatch) emitMatvec(
 		mTokens, topK = idxMCount, idxTopK
 	}
 
-	sq := m.Squeeze
 	if sq != nil && ((sq.axis >= 0 && sq.axis != sqDim) || !slices.Equal(g.meta(sq.Out).GetShape(), []int64{rows, n})) {
-		sq, rw.matched = nil, []*ssaNode{m.BMM}
+		sq, rw.matched = nil, []*ssaNode{bmm}
 	}
 	rw.matched = slices.Concat(rw.matched, wNodes, idxNodes, xInfo.nodes)
 
@@ -119,7 +129,7 @@ func (m *bf16IndexedMatvecMatch) emitMatvec(
 	hasView3D := false
 	if sq != nil && slotPrivate(g, sq.Out) {
 		v := g.uses(sq.Out)[0]
-		if g.noBarrierBetween(v, m.BMM) && v.op.GetUnpackOutputs() == 0 {
+		if g.noBarrierBetween(v, bmm) && v.op.GetUnpackOutputs() == 0 {
 			if src, ok := matchReshapeStep(g, v, v.outputs[0]); ok && src == sq.Out &&
 				metaMatches(g.meta(v.outputs[0]), []int64{mTokens, topK, n}, "bfloat16") {
 				view3DOut, hasView3D = v.outputs[0], true
@@ -156,8 +166,14 @@ func (m *bf16IndexedMatvecMatch) emitMatvec(
 		}
 	}
 
+	args := make([]*pb.OpArg, 0, len(weightSlots)+2)
+	args = append(args, opSlotArg(xIn))
+	for _, ws := range weightSlots {
+		args = append(args, opSlotArg(ws))
+	}
+	args = append(args, opSlotArg(idxIn))
 	mv := rw.emit(&pb.FunctionOp{
-		Op: bf16IndexedMatvecWorkerOp, Args: []*pb.OpArg{opSlotArg(xIn), opSlotArg(w), opSlotArg(idxIn)}, ProvenanceId: prov,
+		Op: workerOp, Args: args, ProvenanceId: prov,
 	}, &pb.SlotMeta{Shape: []int64{mTokens, topK, n}, Dtype: "bfloat16"})[0]
 
 	switch {
@@ -166,9 +182,9 @@ func (m *bf16IndexedMatvecMatch) emitMatvec(
 	case sq != nil:
 		rw.replaceSlot(sq.Out, emitReshape(mv, []int64{rows, n}, "bfloat16"))
 	case slices.Equal([]int64{mTokens, topK, n}, om.GetShape()):
-		rw.replaceSlot(m.Out, mv)
+		rw.replaceSlot(outSlot, mv)
 	default:
-		rw.replaceSlot(m.Out, emitReshape(mv, om.GetShape(), "bfloat16"))
+		rw.replaceSlot(outSlot, emitReshape(mv, om.GetShape(), "bfloat16"))
 	}
 	return true
 }
