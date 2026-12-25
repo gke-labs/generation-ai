@@ -889,6 +889,37 @@ class DeepSeekV41Test(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Packed FP4 expert weights require scale tensors"):
             bad_ex(torch.randn(1, 32, dtype=torch.bfloat16), torch.tensor([[0]]), torch.tensor([[1.0]]))
 
+        # set_module_tensor rejects half-width int8/uint8 tensors on non-scale-bearing parameters,
+        # and accepts packed FP4 expert weights regardless of whether the scale tensor is loaded first.
+        with self.assertRaisesRegex(ValueError, "Shape mismatch"):
+            hf_loader.set_module_tensor(
+                last_packed,
+                "model.embed_tokens.weight",
+                torch.zeros((cfg.vocab_size, cfg.hidden_size // 2), dtype=torch.int8),
+                optional_scale_attrs=hf_loader.EXPERT_SCALE_ATTRS,
+            )
+        with self.assertRaisesRegex(ValueError, "Shape mismatch"):
+            hf_loader.set_module_tensor(
+                last_packed,
+                "model.layers.0.mlp.gate.weight",
+                torch.zeros((cfg.n_routed_experts, cfg.hidden_size // 2), dtype=torch.uint8),
+                optional_scale_attrs=hf_loader.EXPERT_SCALE_ATTRS,
+            )
+        scale_first_ex = layers.RoutedExperts(2, 32, 16)
+        hf_loader.set_module_tensor(
+            scale_first_ex,
+            "gate_up_proj_scale_inv",
+            torch.ones((2, 32, 1), dtype=torch.float32),
+            optional_scale_attrs=hf_loader.EXPERT_SCALE_ATTRS,
+        )
+        hf_loader.set_module_tensor(
+            scale_first_ex,
+            "gate_up_proj",
+            torch.zeros((2, 32, 16), dtype=torch.int8),
+            optional_scale_attrs=hf_loader.EXPERT_SCALE_ATTRS,
+        )
+        self.assertEqual(tuple(scale_first_ex.gate_up_proj.shape), (2, 32, 16))
+
 
 if __name__ == "__main__":
     unittest.main()
