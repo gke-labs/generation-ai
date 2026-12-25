@@ -54,10 +54,10 @@ type MeasuredRead struct {
 	How string `json:"how,omitempty"`
 }
 
-// GPU is one accelerator device (a GPU card or a Cloud TPU chip).
+// GPU is one accelerator device (a GPU card, an Apple Silicon GPU, or a Cloud TPU chip).
 type GPU struct {
 	Name string `json:"name"`
-	// Device is the accelerator device category ("cuda" or "tpu"). When empty, it defaults to "cuda".
+	// Device is the accelerator device category ("cuda", "tpu", or "mps"). When empty, it defaults to "cuda".
 	Device                     string          `json:"device,omitempty"`
 	MemoryBytes                int64           `json:"memory_bytes"`
 	MemoryBandwidthBytesPerSec float64         `json:"memory_bandwidth_bytes_per_sec,omitempty"`
@@ -199,7 +199,7 @@ func deriveMachineFamily(name string) string {
 	return trimmed
 }
 
-// AcceleratorDevice returns the accelerator device category ("cuda", "tpu", or "cpu").
+// AcceleratorDevice returns the accelerator device category ("cuda", "tpu", "mps", or "cpu").
 func (m *Machine) AcceleratorDevice() string {
 	if m == nil || m.GPU == nil || m.GPUCount == 0 {
 		return "cpu"
@@ -455,8 +455,13 @@ func Match(p *pb.Probe) *Machine {
 		if m == nil || m.GPU == nil {
 			return m
 		}
-		if dev := strings.ToLower(strings.TrimSpace(p.Device)); dev != "" && m.AcceleratorDevice() != dev {
-			return nil
+		if dev := strings.ToLower(strings.TrimSpace(strings.Split(p.Device, ":")[0])); dev != "" {
+			if dev == "xla" {
+				dev = "tpu"
+			}
+			if m.AcceleratorDevice() != dev {
+				return nil
+			}
 		}
 		if p.GpuMemoryBytes == 0 {
 			return m
@@ -707,7 +712,7 @@ func isM4Pro(s string) bool {
 type AcceleratorSpec struct {
 	// Label is the GKE node selector accelerator value (such as "nvidia-l4" or "tpu-v5-lite-podslice").
 	Label string
-	// Device is the accelerator device category ("cuda" or "tpu").
+	// Device is the accelerator device category ("cuda", "tpu", or "mps").
 	Device string
 	// Topology is the GKE TPU slice topology (such as "1x1", "2x2", "2x4", "4x4", or "4x8"), or empty for GPUs.
 	Topology string
@@ -764,6 +769,23 @@ func ParseAccelerator(raw string) (AcceleratorSpec, bool) {
 			MemoryGB: totalGB,
 		}, true
 	}
+	if isMPSLabel(label) {
+		var memGB float64
+		if m, ok := lookupCatalog(label); ok && m.GPU != nil {
+			memGB = float64(m.GPU.MemoryBytes) / float64(int64(1)<<30)
+		} else if isM4Pro(label) {
+			if m := catalog.Machines["mac-m4-pro"]; m != nil && m.GPU != nil {
+				memGB = float64(m.GPU.MemoryBytes) / float64(int64(1)<<30)
+			}
+		}
+		return AcceleratorSpec{
+			Label:    label,
+			Device:   "mps",
+			Count:    1,
+			Hosts:    1,
+			MemoryGB: memGB,
+		}, true
+	}
 	return AcceleratorSpec{
 		Label:    label,
 		Device:   "cuda",
@@ -771,6 +793,13 @@ func ParseAccelerator(raw string) (AcceleratorSpec, bool) {
 		Hosts:    1,
 		MemoryGB: acceleratorMemoryGB[label],
 	}, true
+}
+
+func isMPSLabel(label string) bool {
+	if m, ok := lookupCatalog(label); ok && m.AcceleratorDevice() == "mps" {
+		return true
+	}
+	return label == "mps" || isM4Pro(label) || strings.HasPrefix(label, "apple-")
 }
 
 // IsTPUAccelerator reports whether a GKE accelerator label targets Cloud TPUs.

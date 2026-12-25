@@ -91,8 +91,8 @@ func registerRewriteRule(rule ssaRewriteRule) {
 }
 
 func (s *Server) servingTargetDevice(ctx context.Context, target servingWorkerTarget) string {
-	if target.placement.IsTPU() {
-		return "tpu"
+	if spec, ok := target.placement.AcceleratorSpec(); ok && spec.Device != "" {
+		return spec.Device
 	}
 	if target.placement.IsAccelerator() {
 		return "cuda"

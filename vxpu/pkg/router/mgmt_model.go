@@ -527,6 +527,8 @@ func deviceFromMachineKind(kind string) string {
 	switch {
 	case strings.HasPrefix(lower, "tpu:"):
 		return "tpu"
+	case strings.HasPrefix(lower, "mps:"):
+		return "mps"
 	case strings.HasPrefix(lower, "gpu:"):
 		return "cuda"
 	case strings.HasPrefix(lower, "cpu:"):
@@ -584,6 +586,8 @@ func deviceBadgeLabel(dev string) string {
 		return "GPU"
 	case "tpu":
 		return "TPU"
+	case "mps":
+		return "MPS"
 	case "cpu":
 		return "CPU"
 	default:
@@ -593,7 +597,7 @@ func deviceBadgeLabel(dev string) string {
 
 func deviceBadgeClass(dev string) string {
 	switch strings.ToLower(strings.TrimSpace(dev)) {
-	case "cuda":
+	case "cuda", "mps":
 		return "badge-gpu"
 	case "tpu":
 		return "badge-tpu"

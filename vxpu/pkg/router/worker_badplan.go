@@ -161,22 +161,33 @@ func (s *Server) resolveSessionMachine(rs resolvedWorkerSession) *machines.Machi
 	}
 	if m == nil && rs.deviceProperties.GetName() != "" {
 		gpu := strings.TrimSpace(rs.deviceProperties.GetName())
-		m = machines.Match(&pb.Probe{Gpu: gpu, GpuCount: 1, GpuMemoryBytes: int64(min(rs.deviceProperties.GetTotalMemoryBytes(), math.MaxInt64))})
+		probe := &pb.Probe{Gpu: gpu, GpuCount: 1, GpuMemoryBytes: int64(min(rs.deviceProperties.GetTotalMemoryBytes(), math.MaxInt64))}
+		if strings.TrimSpace(rs.device) != "" {
+			probe.Device = kernelplan.NormalizeDeviceType(rs.device)
+		}
+		m = machines.Match(probe)
 		if m == nil && !strings.Contains(strings.ToLower(gpu), "a100") {
-			m = machines.Match(&pb.Probe{Gpu: gpu, GpuCount: 1})
+			probe.GpuMemoryBytes = 0
+			m = machines.Match(probe)
 		}
 	}
 	if m == nil && s.accelerator != "" && kernelplan.NormalizeDeviceType(rs.device) != "cpu" {
 		accel := strings.TrimSpace(s.accelerator)
-		m, _ = machines.Find(accel)
+		reqDev := ""
+		if strings.TrimSpace(rs.device) != "" {
+			reqDev = kernelplan.NormalizeDeviceType(rs.device)
+		}
+		if cand, ok := machines.Find(accel); ok && (reqDev == "" || cand.AcceleratorDevice() == reqDev) {
+			m = cand
+		}
 		if m == nil {
-			probe := &pb.Probe{Gpu: accel, GpuCount: 1}
+			probe := &pb.Probe{Gpu: accel, GpuCount: 1, Device: reqDev}
 			if spec, ok := machines.ParseAccelerator(accel); ok {
 				probe.Gpu = spec.Label
 				if spec.Count > 0 {
 					probe.GpuCount = int32(spec.Count)
 				}
-				if spec.Device == "tpu" {
+				if probe.Device == "" && (spec.Device == "tpu" || spec.Device == "mps") {
 					probe.Device = spec.Device
 				}
 				if spec.MemoryGB > 0 {
@@ -205,13 +216,15 @@ func (s *Server) resolveAcceleratorMemoryBytes(rs resolvedWorkerSession) int64 {
 		return m.GPU.MemoryBytes
 	}
 	if s.accelerator != "" {
-		if gb, ok := machines.AcceleratorMemoryGB(s.accelerator); ok && gb > 0 {
-			if spec, okSpec := machines.ParseAccelerator(s.accelerator); okSpec {
-				if totalDevices := spec.Count * spec.Hosts; totalDevices > 1 {
-					gb /= float64(totalDevices)
+		if spec, okSpec := machines.ParseAccelerator(s.accelerator); okSpec {
+			if strings.TrimSpace(rs.device) == "" || spec.Device == kernelplan.NormalizeDeviceType(rs.device) {
+				if gb, ok := machines.AcceleratorMemoryGB(s.accelerator); ok && gb > 0 {
+					if totalDevices := spec.Count * spec.Hosts; totalDevices > 1 {
+						gb /= float64(totalDevices)
+					}
+					return int64(gb * float64(gib))
 				}
 			}
-			return int64(gb * float64(gib))
 		}
 	}
 	return 0

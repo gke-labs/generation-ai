@@ -29,6 +29,7 @@ cpu:
 ram_bytes: 51539607552  # 48 GiB
 gpu_count: 1
 gpu:
+  device: mps
   memory_bandwidth_bytes_per_sec: 273e9
   memory_bytes: 51539607552  # 48 GiB
   name: Apple M4 Pro GPU

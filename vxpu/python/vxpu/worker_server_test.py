@@ -14646,6 +14646,70 @@ class TestFastTableFlushAndOOMRetry(unittest.TestCase):
         with session.lock:
             self.assertIsNotNone(session.memory.export_resident_entries(sid))
 
+    def test_mps_device_plumbing_validation_sync_properties_and_compile_skip(self) -> None:
+        # 1. Unavailable MPS returns FAILED_PRECONDITION on CreateSession and raises RuntimeError.
+        with mock.patch.object(torch.backends.mps, "is_available", return_value=False):
+            with self.assertRaises(RuntimeError):
+                worker_server.resolve_device("mps")
+            with self.assertRaises(grpc.RpcError) as ctx:
+                self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="mps:0"))
+            self.assertEqual(ctx.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+            with mock.patch.object(torch.mps, "synchronize") as mock_sync:
+                worker_server.sync_device(torch.device("mps", 0), wait=True)
+                mock_sync.assert_not_called()
+
+        # 2. Available MPS resolves mps / mps:0, rejects mps:1, syncs via torch.mps.synchronize,
+        #    reports unified-memory DeviceProperties, and skips CUDA-only AOTI/Inductor compilation.
+        fake_sysctl = types.SimpleNamespace(stdout="Apple M4 Pro\n")
+        with (
+            mock.patch.object(torch.backends.mps, "is_available", return_value=True),
+            mock.patch.object(torch.mps, "synchronize") as mock_sync,
+            mock.patch.object(torch.mps, "empty_cache") as mock_empty_cache,
+            mock.patch.object(torch.mps, "recommended_max_memory", create=True, return_value=36 * (1 << 30)),
+            mock.patch.object(torch.mps, "driver_allocated_memory", create=True, return_value=4 * (1 << 30)),
+            mock.patch.object(worker_server.platform, "system", return_value="Darwin"),
+            mock.patch.object(worker_server.subprocess, "run", return_value=fake_sysctl),
+        ):
+            self.assertEqual(worker_server.resolve_device("mps"), torch.device("mps", 0))
+            self.assertEqual(worker_server.resolve_device("mps:0"), torch.device("mps", 0))
+            with self.assertRaises(ValueError):
+                worker_server.resolve_device("mps:1")
+
+            worker_server.sync_device(torch.device("mps", 0), wait=False)
+            mock_sync.assert_not_called()
+            worker_server.sync_device(torch.device("mps", 0), wait=True)
+            mock_sync.assert_called_once_with()
+
+            sess_resp = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="mps"))
+            self.assertEqual(sess_resp.device, "mps:0")
+            self.assertTrue(sess_resp.HasField("device_properties"))
+            self.assertEqual(sess_resp.device_properties.name, "Apple M4 Pro GPU")
+            self.assertEqual(sess_resp.device_properties.total_memory_bytes, 36 * (1 << 30))
+            self.assertEqual(sess_resp.device_properties.free_memory_bytes, 32 * (1 << 30))
+            self.assertTrue(sess_resp.device_properties.is_integrated)
+
+            with mock.patch.object(torch, "compile", side_effect=AssertionError("MPS must not invoke torch.compile")):
+                def_resp = self.stub.DefineFunction(
+                    worker_pb2.DefineFunctionRequest(
+                        session_id=sess_resp.session_id,
+                        name="mps_add",
+                        num_inputs=1,
+                        ops=[
+                            worker_pb2.FunctionOp(
+                                op="aten.add.Scalar",
+                                args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(float_val=1.0)],
+                            )
+                        ],
+                        output_slots=[1],
+                        compile=True,
+                        compile_mode="reduce-overhead",
+                    )
+                )
+            self.assertGreater(def_resp.handle, 0)
+            self.assertEqual(worker_server._compile_backend_for_device(torch.device("mps", 0)), "")  # pyright: ignore[reportPrivateUsage]
+            self.stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sess_resp.session_id))
+            mock_empty_cache.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()

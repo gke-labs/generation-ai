@@ -474,7 +474,8 @@ func TestWorkerMultiplex_DeviceCompatibilityAndFailFast(t *testing.T) {
 		{"cuda:1", "cuda", codes.OK},
 		{"xla:1", "xla", codes.OK},
 		{"tpu:1", "xla", codes.OK},
-		{"mps", "", codes.InvalidArgument},
+		{"mps", "mps", codes.OK},
+		{"mps:0", "mps", codes.OK},
 		{"bogus", "", codes.InvalidArgument},
 		{"cuda:-1", "", codes.InvalidArgument},
 		{"cuda:foo", "", codes.InvalidArgument},
@@ -509,7 +510,8 @@ func TestWorkerMultiplex_DeviceCompatibilityAndFailFast(t *testing.T) {
 		want codes.Code
 	}{
 		{"bogus", codes.InvalidArgument},
-		{"mps", codes.InvalidArgument},
+		{"mps", codes.FailedPrecondition},
+		{"mps:0", codes.FailedPrecondition},
 		{"tpu", codes.FailedPrecondition},
 		{"xla:0", codes.FailedPrecondition},
 	} {
@@ -520,6 +522,27 @@ func TestWorkerMultiplex_DeviceCompatibilityAndFailFast(t *testing.T) {
 	pods, err := h.clientset.CoreV1().Pods("test-ns").List(ctx, metav1.ListOptions{})
 	if err != nil || len(pods.Items) != 1 {
 		t.Fatalf("pods after invalid/mismatched device requests = %d (err=%v), want 1 (no unbounded scale-out)", len(pods.Items), err)
+	}
+
+	// MPS router with probed "mps:0" worker accepts mps, mps:0, and cpu, and fails fast on cuda/tpu.
+	hMPS := newMultiPodWorkerHarness(t, func(_ string, w *fakeTensorWorker) {
+		w.statusResp = &pb.GetWorkerStatusResponse{Device: "mps:0"}
+	})
+	srvMPS := NewServer(hMPS.clientset, "test-ns", "test-image", "mac-m4-pro")
+	srvMPS.agentDialer = hMPS.dialer
+	if err := srvMPS.UseWorkerMultiplexPolicy(WorkerMultiplexPolicy{MaxSessionsPerPod: 4}); err != nil {
+		t.Fatalf("UseWorkerMultiplexPolicy: %v", err)
+	}
+	mpsClient := startRouterGRPC(t, srvMPS)
+	for _, dev := range []string{"mps", "mps:0", "cpu"} {
+		if _, err := mpsClient.CreateSession(ctx, &pb.CreateSessionRequest{Device: dev}); err != nil {
+			t.Fatalf("MPS CreateSession(%q): %v", dev, err)
+		}
+	}
+	for _, dev := range []string{"cuda", "tpu"} {
+		if _, err := mpsClient.CreateSession(ctx, &pb.CreateSessionRequest{Device: dev}); status.Code(err) != codes.FailedPrecondition {
+			t.Errorf("MPS CreateSession(%q) code = %v, want FailedPrecondition", dev, status.Code(err))
+		}
 	}
 
 	// CPU Kubernetes router with probed "cpu" worker: requesting "cuda" fails fast instead of scaling out.

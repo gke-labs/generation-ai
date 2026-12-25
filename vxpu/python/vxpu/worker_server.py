@@ -45,10 +45,12 @@ import multiprocessing
 from multiprocessing.connection import Connection
 import operator
 import os
+import platform
 import re
 import shutil
 import stat
 import struct
+import subprocess
 import tempfile
 import threading
 import time
@@ -150,11 +152,20 @@ def xla_step_barrier(*, wait: bool = True) -> None:
     xla_runtime.sync(wait=wait)
 
 
+def _mps_is_available() -> bool:
+    """Reports whether Apple Metal Performance Shaders (MPS) is available."""
+    mps_backend = getattr(torch.backends, "mps", None)
+    if mps_backend is None:
+        return False
+    is_available: Callable[[], bool] | None = getattr(mps_backend, "is_available", None)
+    return bool(is_available()) if is_available is not None else False
+
+
 def sync_device(device: torch.device, *, wait: bool = True) -> None:
     """Triggers an execution barrier on device when required by its backend.
 
     On XLA/TPU sessions, passes wait directly to xla_runtime.sync so wait=False
-    issues a non-blocking step barrier. On CUDA and TorchTPU sessions,
+    issues a non-blocking step barrier. On CUDA, MPS, and TorchTPU sessions,
     synchronizes only when wait is True so non-blocking barriers do not stall
     the caller.
     """
@@ -164,6 +175,8 @@ def sync_device(device: torch.device, *, wait: bool = True) -> None:
         torchtpu_runtime.sync(device)
     elif wait and device.type == "cuda" and torch.cuda.is_available():
         torch.cuda.synchronize(device)
+    elif wait and device.type == "mps" and _mps_is_available():
+        torch.mps.synchronize()
 
 
 def resolve_device(device_str: str) -> torch.device:
@@ -186,7 +199,14 @@ def resolve_device(device_str: str) -> torch.device:
         if idx < 0 or idx >= count:
             raise ValueError(f"CUDA device index {idx} out of range (available: {count})")
         return torch.device("cuda", idx)
-    raise ValueError(f"unsupported device type {device.type!r}; expected cpu, cuda, xla, or tpu")
+    if device.type == "mps":
+        if not _mps_is_available():
+            raise RuntimeError("MPS device requested but MPS is not available")
+        idx = device.index if ":" in device_str else 0
+        if idx != 0:
+            raise ValueError(f"MPS device index {idx} out of range (available: 1)")
+        return torch.device("mps", 0)
+    raise ValueError(f"unsupported device type {device.type!r}; expected cpu, cuda, mps, xla, or tpu")
 
 
 def _non_neg_int(value: object) -> int:
@@ -224,6 +244,70 @@ def _cuda_device_properties(device: torch.device) -> worker_pb2.DeviceProperties
         is_integrated=bool(getattr(props, "is_integrated", False)),
         warp_size=_non_neg_int(getattr(props, "warp_size", 0)),
     )
+
+
+def _mps_device_name() -> str:
+    """Returns the Apple Silicon GPU name on macOS, or a generic Apple MPS label."""
+    if platform.system() == "Darwin":
+        try:
+            brand = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            ).stdout.strip()
+            if brand:
+                return brand if brand.lower().endswith("gpu") else f"{brand} GPU"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return "Apple MPS"
+
+
+def _mps_device_properties(device: torch.device) -> worker_pb2.DeviceProperties | None:
+    """Queries Apple Silicon MPS device name and unified memory bounds."""
+    if device.type != "mps" or not _mps_is_available():
+        return None
+    total_memory = 0
+    rec_max: Callable[[], int] | None = getattr(torch.mps, "recommended_max_memory", None)
+    if rec_max is not None:
+        try:
+            total_memory = _non_neg_int(rec_max())
+        except (RuntimeError, AssertionError, AttributeError):
+            total_memory = 0
+    if total_memory == 0:
+        try:
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and page_size > 0:
+                total_memory = int(pages) * int(page_size)
+        except (ValueError, OSError, AttributeError):
+            total_memory = 0
+    allocated = 0
+    for attr in ("driver_allocated_memory", "current_allocated_memory"):
+        alloc_fn: Callable[[], int] | None = getattr(torch.mps, attr, None)
+        if alloc_fn is None:
+            continue
+        try:
+            allocated = _non_neg_int(alloc_fn())
+            break
+        except (RuntimeError, AssertionError, AttributeError):
+            continue
+    free_memory = max(0, total_memory - allocated) if total_memory > 0 else 0
+    return worker_pb2.DeviceProperties(
+        name=_mps_device_name(),
+        total_memory_bytes=total_memory,
+        free_memory_bytes=free_memory,
+        is_integrated=True,
+    )
+
+
+def _device_properties(device: torch.device) -> worker_pb2.DeviceProperties | None:
+    """Queries hardware DeviceProperties for CUDA or Apple Silicon MPS sessions."""
+    if device.type == "cuda":
+        return _cuda_device_properties(device)
+    if device.type == "mps":
+        return _mps_device_properties(device)
+    return None
 
 
 class _ReadOnlyTensorError(Exception):
@@ -3694,6 +3778,9 @@ def _reclaim_on_oom(session: _Session) -> bool:
         reclaimed = True
     if session.device.type == "cuda" and torch.cuda.is_available():
         torch.cuda.empty_cache()
+        reclaimed = True
+    elif session.device.type == "mps" and _mps_is_available():
+        torch.mps.empty_cache()
         reclaimed = True
     return reclaimed
 
@@ -8316,6 +8403,8 @@ def _release_device_memory(device: torch.device) -> None:
     gc.collect()
     if device.type == "cuda" and torch.cuda.is_available():
         torch.cuda.empty_cache()
+    elif device.type == "mps" and _mps_is_available():
+        torch.mps.empty_cache()
     elif device.type == "xla":
         xla_step_barrier(wait=False)
 
@@ -8337,6 +8426,8 @@ def _normalize_device_label(spec: str) -> str:
         return f"xla:{0 if idx is None else idx}"
     if trimmed == "cuda":
         return "cuda:0"
+    if trimmed == "mps":
+        return "mps:0"
     return trimmed
 
 
@@ -8422,6 +8513,8 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             return spec
         if torch.cuda.is_available():
             return "cuda"
+        if _mps_is_available():
+            return "mps"
         if torchtpu_runtime.is_torch_tpu_available() or xla_runtime.is_torch_xla_available():
             return "tpu"
         return "cpu"
@@ -8437,6 +8530,8 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             dev = resolve_device(spec)
         elif torch.cuda.is_available():
             dev = resolve_device("cuda")
+        elif _mps_is_available():
+            dev = resolve_device("mps")
         elif torchtpu_runtime.is_torch_tpu_available():
             torchtpu_runtime.initialize_cache(self._torchtpu_cache_dir)
             tpu_dev = torchtpu_runtime.try_default_tpu_device()
@@ -8740,7 +8835,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     self._default_device_resolved = device
                 else:
                     device = self._resolve_default_device_locked()
-                device_props = _cuda_device_properties(device)
+                device_props = _device_properties(device)
             except ValueError as e:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
             except RuntimeError as e:
@@ -9034,7 +9129,8 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         with self._use_session(request.session_id, context) as session:
             define_aoti_dir = (
                 ""
-                if self._define_aoti_cuda_only and session.device.type != "cuda"
+                if session.device.type == "mps"
+                or (self._define_aoti_cuda_only and session.device.type != "cuda")
                 else self._define_aoti_dir
             )
             define_aoti_mode: DefineAOTIMode = (

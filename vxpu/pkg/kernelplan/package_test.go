@@ -1348,3 +1348,38 @@ func TestProgramWithArtifactMD5(t *testing.T) {
 		t.Errorf("explicit ArtifactMd5 = %q, want %q", got.ArtifactMd5, "explicit-md5")
 	}
 }
+
+func TestMPSDeviceNormalizationAndMachineKind(t *testing.T) {
+	for _, raw := range []string{"mps", "mps:0", "MPS:0"} {
+		if got := kernelplan.NormalizeDeviceType(raw); got != "mps" {
+			t.Errorf("NormalizeDeviceType(%q) = %q, want %q", raw, got, "mps")
+		}
+	}
+
+	mac, err := machines.Lookup("mac-m4-pro")
+	if err != nil {
+		t.Fatalf("machines.Lookup(mac-m4-pro): %v", err)
+	}
+	if got := mac.AcceleratorDevice(); got != "mps" {
+		t.Fatalf("mac-m4-pro AcceleratorDevice = %q, want %q", got, "mps")
+	}
+	mk, err := kernelplan.MachineKind(mac)
+	if err != nil {
+		t.Fatalf("MachineKind(mac-m4-pro): %v", err)
+	}
+	if mk != "mps:apple m4 pro gpu" {
+		t.Fatalf("MachineKind(mac-m4-pro) = %q, want %q", mk, "mps:apple m4 pro gpu")
+	}
+	if dev, err := kernelplan.DeviceForMachineKind(mk); err != nil || dev != "mps" {
+		t.Fatalf("DeviceForMachineKind(%q) = (%q, %v), want (mps, nil)", mk, dev, err)
+	}
+
+	probe := &v1alpha1.Probe{Device: "mps:0", Gpu: "Apple M4 Pro GPU", GpuCount: 1}
+	if matched := machines.Match(probe); matched == nil || matched.Name != "mac-m4-pro" {
+		t.Fatalf("machines.Match(mps probe) = %v, want mac-m4-pro", matched)
+	}
+	probeMK, err := kernelplan.MachineKindFromProbe(probe)
+	if err != nil || probeMK != mk {
+		t.Fatalf("MachineKindFromProbe(mps probe) = (%q, %v), want (%q, nil)", probeMK, err, mk)
+	}
+}
