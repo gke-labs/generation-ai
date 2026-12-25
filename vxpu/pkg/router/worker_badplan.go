@@ -56,6 +56,14 @@ type DefinedFunctionPlan struct {
 	Rewrites []*pb.FunctionRewriteRuleInfo
 	// ShapeSummary summarizes input shapes, bound weights, and op count.
 	ShapeSummary string
+	// FeedbackKey identifies the (device, graph_signature) bucket for plan feedback.
+	FeedbackKey planFeedbackKey
+	// RewriteSignature identifies the applied rewrite rules, or is empty for baseline plans.
+	RewriteSignature string
+	// PlanVariant identifies the router-selected rewrite variant ("rewritten" or "baseline").
+	PlanVariant string
+	// BackoffReason records why the planner selected baseline over rewritten, if active.
+	BackoffReason string
 }
 
 // FunctionPlanHealth holds the BADPLAN evaluation result for a defined function.
@@ -64,6 +72,10 @@ type FunctionPlanHealth struct {
 	Handle uint64
 	// Name is the human-readable function label.
 	Name string
+	// PlanVariant is the router-selected rewrite variant ("rewritten" or "baseline").
+	PlanVariant string
+	// BackoffReason is the active BADPLAN backoff reason, or empty when backoff is inactive.
+	BackoffReason string
 	// BadPlan reports whether this function triggered a BADPLAN diagnostic.
 	BadPlan bool
 	// Reason is "eager_fallback", "low_roofline_utilization", or empty when healthy.
@@ -111,11 +123,20 @@ func (c *functionPlanCache) forgetSessionPrefix(prefix string) {
 	}
 }
 
-func (s *Server) recordDefinedFunctionPlan(sessionID string, rs resolvedWorkerSession, fwd *pb.DefineFunctionRequest, rewrites []*pb.FunctionRewriteRuleInfo, handle uint64) {
+func (s *Server) recordDefinedFunctionPlan(
+	sessionID string,
+	accel string,
+	hw RooflineHardware,
+	fwd *pb.DefineFunctionRequest,
+	rewrites []*pb.FunctionRewriteRuleInfo,
+	handle uint64,
+	feedbackKey planFeedbackKey,
+	planVariant string,
+	backoffReason string,
+) {
 	if sessionID == "" || handle == 0 || fwd == nil {
 		return
 	}
-	accel, hw := s.resolveRooflineHardware(rs)
 	cloned := make([]*pb.FunctionRewriteRuleInfo, 0, len(rewrites))
 	for _, rw := range rewrites {
 		if rw != nil {
@@ -125,6 +146,8 @@ func (s *Server) recordDefinedFunctionPlan(sessionID string, rs resolvedWorkerSe
 	s.functionPlans.Put(functionPlanKey{sessionID: sessionID, handle: handle}, DefinedFunctionPlan{
 		Name: fwd.GetName(), Accelerator: accel, Hardware: hw,
 		Roofline: EstimateFunctionRoofline(fwd, hw), Rewrites: cloned, ShapeSummary: summarizeFunctionGraph(fwd),
+		FeedbackKey: feedbackKey, RewriteSignature: rewritePlanSignature(cloned),
+		PlanVariant: planVariant, BackoffReason: backoffReason,
 	})
 }
 
@@ -184,11 +207,18 @@ func EvaluateFunctionPlanHealth(plan DefinedFunctionPlan, stats *pb.FunctionStat
 	if !isFiniteNonNeg(predMs) {
 		predMs = 0
 	}
-	h := FunctionPlanHealth{Name: plan.Name, PredictedMinMs: predMs}
+	h := FunctionPlanHealth{
+		Name:           plan.Name,
+		PlanVariant:    plan.PlanVariant,
+		BackoffReason:  plan.BackoffReason,
+		PredictedMinMs: predMs,
+	}
 	if stats == nil {
 		return h
 	}
 	h.Handle, h.Name = stats.GetHandle(), cmp.Or(stats.GetName(), plan.Name)
+	h.PlanVariant = cmp.Or(stats.GetPlanVariant(), h.PlanVariant)
+	h.BackoffReason = cmp.Or(stats.GetPlanBackoffReason(), h.BackoffReason)
 	if actualMs := stats.GetWarmMeanMs(); isFiniteNonNeg(actualMs) {
 		h.ActualWarmMs = actualMs
 	}

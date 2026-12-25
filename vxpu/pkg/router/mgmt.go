@@ -378,6 +378,11 @@ func (s *Server) collectSessionFunctionHealth(sessions []*pb.SessionFunctionStat
 				continue
 			}
 			h := EvaluateFunctionPlanHealth(plan, fn)
+			if h.BackoffReason == "" {
+				if active, reason := s.planFeedback.activeBackoff(plan.FeedbackKey); active {
+					h.BackoffReason = reason
+				}
+			}
 			if h.Name == "" {
 				h.Name = fmt.Sprintf("#%d", fn.GetHandle())
 			}
@@ -838,6 +843,8 @@ func (s *Server) fetchSessionFunctionStats(ctx context.Context, target sessionSt
 	out.LiveFunctions = resp.GetLiveFunctions()
 	out.Tiers = resp.GetTiers()
 	out.Functions = resp.GetFunctions()
+	s.observeSessionPlanHealth(target.sessionID, out.GetFunctions())
+	s.annotateFunctionPlanStats(target.sessionID, out.GetFunctions())
 	sanitizeSessionFunctionStatsInPlace(out)
 	return out
 }

@@ -1111,6 +1111,14 @@ message FunctionStatsInfo {
   // recorded across invocations of this function when it executes a
   // speculative WhileLoopOp.
   SpeculationRunStats speculation = 15;
+  // PlanVariant identifies the router-selected rewrite variant for this
+  // function ("rewritten" or "baseline"), or is empty when not tracked by the
+  // router.
+  string plan_variant = 16;
+  // PlanBackoffReason explains why the router backed off from a degraded
+  // rewritten plan for this function (for example "eager_fallback" or
+  // "low_roofline_utilization"), or is empty when backoff is inactive.
+  string plan_backoff_reason = 17;
 }
 
 // TierOccupancyInfo reports live tensor handle count and byte occupancy for one

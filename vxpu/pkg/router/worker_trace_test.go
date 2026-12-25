@@ -149,7 +149,7 @@ func TestFunctionTraceCapture_RewrittenDefineAndGetSessionStats(t *testing.T) {
 		t.Fatalf("rewrites = %v, want [{rule:%q applied_count:1}]", artifact.GetRewrites(), fusedAddRMSNormRuleName)
 	}
 
-	wantStats := &pb.FunctionStatsInfo{
+	workerStats := &pb.FunctionStatsInfo{
 		Handle:        defResp.GetHandle(),
 		Name:          "residual_norm",
 		CallCount:     11,
@@ -166,7 +166,7 @@ func TestFunctionTraceCapture_RewrittenDefineAndGetSessionStats(t *testing.T) {
 		SessionId:     sid,
 		Device:        "cuda:0",
 		LiveFunctions: 1,
-		Functions:     []*pb.FunctionStatsInfo{wantStats},
+		Functions:     []*pb.FunctionStatsInfo{workerStats},
 	}
 	worker.mu.Unlock()
 
@@ -174,6 +174,8 @@ func TestFunctionTraceCapture_RewrittenDefineAndGetSessionStats(t *testing.T) {
 		t.Fatalf("GetSessionStats: %v", err)
 	}
 
+	wantStats := proto.CloneOf(workerStats)
+	wantStats.PlanVariant = planVariantRewritten
 	updated := readTraceArtifact(t, files[0])
 	if !proto.Equal(updated.GetStats(), wantStats) {
 		t.Fatalf("stats after GetSessionStats:\ngot:  %v\nwant: %v", updated.GetStats(), wantStats)
@@ -212,7 +214,7 @@ func TestFunctionTraceCapture_RecordsStatsOnCloseSession(t *testing.T) {
 		t.Fatalf("DefineFunction: %v", err)
 	}
 
-	wantStats := &pb.FunctionStatsInfo{
+	workerStats := &pb.FunctionStatsInfo{
 		Handle:        defResp.GetHandle(),
 		Name:          "unfused_cpu",
 		CallCount:     5,
@@ -227,7 +229,7 @@ func TestFunctionTraceCapture_RecordsStatsOnCloseSession(t *testing.T) {
 		SessionId:     sid,
 		Device:        "cpu",
 		LiveFunctions: 1,
-		Functions:     []*pb.FunctionStatsInfo{wantStats},
+		Functions:     []*pb.FunctionStatsInfo{workerStats},
 	}
 	worker.mu.Unlock()
 
@@ -250,6 +252,8 @@ func TestFunctionTraceCapture_RecordsStatsOnCloseSession(t *testing.T) {
 	if !proto.Equal(artifact.GetPreRewrite(), artifact.GetPostRewrite()) {
 		t.Fatalf("unrewritten pre_rewrite and post_rewrite differ")
 	}
+	wantStats := proto.CloneOf(workerStats)
+	wantStats.PlanVariant = planVariantBaseline
 	if !proto.Equal(artifact.GetStats(), wantStats) {
 		t.Fatalf("stats after CloseSession:\ngot:  %v\nwant: %v", artifact.GetStats(), wantStats)
 	}
