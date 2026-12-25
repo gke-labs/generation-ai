@@ -19,6 +19,7 @@ import unittest
 from typing import Any, cast
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from . import lower, ops, plan, testutil, worker_server
 from .kernels import bf16_indexed_matvec as op_mod
@@ -110,6 +111,96 @@ class BF16IndexedMatvecTest(unittest.TestCase):
         got_oob = cast(torch.Tensor, ops.bf16_indexed_matvec(x, w, oob_idx))
         want_oob = _naive_index_select_bmm(x, w, oob_idx)
         torch.testing.assert_close(got_oob, want_oob, rtol=1e-2, atol=1e-2)
+
+    def test_host_cpu_zero_copy_parity_and_lowering(self) -> None:
+        class _WeightCopyGuard(TorchDispatchMode):
+            weight_ptr: int = 0
+            expert_numel: int = 0
+            mm_calls: int = 0
+
+            def __torch_dispatch__(
+                self,
+                func: Any,
+                types: tuple[type, ...],
+                args: tuple[Any, ...] = (),
+                kwargs: dict[str, Any] | None = None,
+            ) -> Any:
+                del types
+                if func is torch.ops.aten.index_select.default:
+                    if isinstance(args[0], torch.Tensor) and args[0].untyped_storage().data_ptr() == self.weight_ptr:
+                        raise AssertionError("unexpected index_select materializing weight slices")
+                if func in (torch.ops.aten.mm.default, torch.ops.aten.mm.out):
+                    self.mm_calls += 1
+                res = func(*args, **(kwargs or {}))
+                if (
+                    isinstance(res, torch.Tensor)
+                    and res.untyped_storage().data_ptr() != self.weight_ptr
+                    and res.numel() >= self.expert_numel
+                ):
+                    raise AssertionError(
+                        f"unexpected weight-sized allocation {tuple(res.shape)} ({res.dtype}) in {func}"
+                    )
+                return res
+
+        def make_guard(weight: torch.Tensor) -> _WeightCopyGuard:
+            guard = _WeightCopyGuard()
+            guard.weight_ptr = weight.untyped_storage().data_ptr()
+            guard.expert_numel = weight[0].numel()
+            guard.mm_calls = 0
+            return guard
+
+        ref = plan.reference_of("vxpu::bf16_indexed_matvec")
+        assert ref is not None
+
+        # Decode 2D/3D parity, exact match with bf16_indexed_matvec, and zero-copy weight access.
+        for seed, spec in enumerate((
+            "1x128->64 e=16 k=4",
+            "1x128->64 e=16 k=4 3d",
+            "8x128->64 e=16 k=4",
+            "8x128->64 e=16 k=4 3d",
+            "0x128->64 e=16 k=4",
+        )):
+            x, w, idx = op_mod.inputs(spec, device="cpu", seed=seed + 50)
+            guard = make_guard(w)
+            with guard:
+                got_ref = cast(torch.Tensor, ref.fn(x, w, idx))
+            if x.shape[0] > 0:
+                flat_idx = idx.reshape(-1)
+                unique_experts = len({int(flat_idx[i].item()) for i in range(flat_idx.numel())})
+                self.assertEqual(guard.mm_calls, unique_experts)
+            got_host = cast(torch.Tensor, ops.host_bf16_indexed_matvec(x, w, idx))
+            want_naive = _naive_index_select_bmm(x, w, idx)
+            self.assertTrue(torch.equal(got_host, got_ref))
+            torch.testing.assert_close(got_host, want_naive, rtol=1e-2, atol=1e-2)
+
+        # Duplicate indices on M=1 group into one matmul per unique expert.
+        # Out-of-range clamping and non-contiguous inputs also match.
+        x1, w1, _ = op_mod.inputs("1x128->64 e=8 k=4", device="cpu", seed=61)
+        dup_m1 = torch.tensor([[-2, 0, 5, 11]], dtype=torch.int32)  # Clamps to [0, 0, 5, 7] (3 unique experts).
+        guard_dup = make_guard(w1)
+        with guard_dup:
+            got_dup_ref = cast(torch.Tensor, ref.fn(x1, w1, dup_m1))
+        self.assertEqual(guard_dup.mm_calls, 3)
+        got_dup = cast(torch.Tensor, ops.host_bf16_indexed_matvec(x1, w1, dup_m1))
+        self.assertTrue(torch.equal(got_dup, got_dup_ref))
+        torch.testing.assert_close(got_dup, _naive_index_select_bmm(x1, w1, dup_m1), rtol=1e-2, atol=1e-2)
+
+        x_nc = torch.randn((4, 256), dtype=torch.bfloat16)[::2, ::2]
+        w_nc = (torch.randn((8, 128, 256), dtype=torch.float32) * 0.02).to(torch.bfloat16)[:, ::2, ::2]
+        idx_nc = torch.tensor([[3, 3, 5, 5], [0, 0, 0, 0], [5, 1, 3, 7], [2, 2, 2, 2]], dtype=torch.int64)[::2, ::2]
+        got_nc = cast(torch.Tensor, ops.host_bf16_indexed_matvec(x_nc, w_nc, idx_nc))
+        torch.testing.assert_close(got_nc, _naive_index_select_bmm(x_nc, w_nc, idx_nc), rtol=1e-2, atol=1e-2)
+
+        # CPU lowering uses the static traced fallback without failing on data-dependent control flow.
+        x_low, w_low, idx_low = op_mod.inputs("2x64->32 e=8 k=4", device="cpu", seed=62)
+        gm = torch.export.export(_MatvecModule(w_low), (x_low, idx_low)).module()
+        lower.lower(gm, plan.Plan("cpu"))
+        torch.testing.assert_close(
+            cast(torch.Tensor, gm(x_low, idx_low)),
+            _naive_index_select_bmm(x_low, w_low, idx_low),
+            rtol=1e-2,
+            atol=1e-2,
+        )
 
     def test_validation_rejects_bad_inputs(self) -> None:
         x, w, idx = op_mod.inputs("2x64->32 e=8 k=4", device="cpu", seed=5)
