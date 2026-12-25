@@ -909,9 +909,7 @@ func (s *Server) CloseSession(ctx context.Context, req *pb.CloseSessionRequest) 
 	}
 	if tp, ok := s.tpSessions.Get(sessionID); ok {
 		resp, err := tp.CloseSession(ctx, req)
-		if err == nil {
-			s.tpSessions.Delete(sessionID)
-		}
+		s.tpSessions.Delete(sessionID)
 		return resp, err
 	}
 	if _, _, isServing := strings.Cut(sessionID, ":"); isServing {

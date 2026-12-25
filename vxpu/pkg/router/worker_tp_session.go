@@ -132,7 +132,7 @@ func (s *Server) selectTPWorkerEndpoints(worldSize int) ([]string, error) {
 	slices.Sort(poolEps)
 
 	seen := make(map[string]struct{}, len(ext)+len(poolEps))
-	endpoints := make([]string, 0, worldSize)
+	endpoints := make([]string, 0, len(ext)+len(poolEps))
 	for _, ep := range append(ext, poolEps...) {
 		ep = strings.TrimSpace(ep)
 		if ep == "" {
@@ -545,7 +545,8 @@ func (g *TPSessionGroup) FreeFunctions(ctx context.Context, req *pb.FreeFunction
 	return resps[0], nil
 }
 
-// CloseSession frees remaining temporary weight-shard handles and closes all rank sessions concurrently.
+// CloseSession frees remaining temporary weight-shard handles and closes all
+// rank sessions best-effort without canceling healthy siblings if one rank fails.
 func (g *TPSessionGroup) CloseSession(ctx context.Context, _ *pb.CloseSessionRequest) (*pb.CloseSessionResponse, error) {
 	g.mu.Lock()
 	if g.closed {
@@ -558,23 +559,35 @@ func (g *TPSessionGroup) CloseSession(ctx context.Context, _ *pb.CloseSessionReq
 			rankShards[r] = append(rankShards[r], fn.shardHandles[r]...)
 		}
 	}
-	g.mu.Unlock()
-	resps, err := fanOutRanks(ctx, g.ranks, func(c context.Context, r int, rs TPRankSession) (*pb.CloseSessionResponse, error) {
-		if len(rankShards[r]) > 0 {
-			if _, e := rs.Client.FreeTensors(c, &pb.FreeTensorsRequest{SessionId: rs.SessionID, Handles: rankShards[r]}); e != nil {
-				klog.FromContext(c).V(1).Info("Failed to free TP shard handles before close", "session_id", rs.SessionID, "rank", r, "err", e)
-			}
-		}
-		return rs.Client.CloseSession(c, &pb.CloseSessionRequest{SessionId: rs.SessionID})
-	})
-	if err != nil {
-		return nil, err
-	}
-	g.mu.Lock()
 	clear(g.functions)
 	clear(g.tensorHandles)
 	g.closed = true
 	g.mu.Unlock()
+
+	resps := make([]*pb.CloseSessionResponse, len(g.ranks))
+	var wg sync.WaitGroup
+	var firstOnce sync.Once
+	var firstErr error
+	for r, rs := range g.ranks {
+		wg.Add(1)
+		go func(rank int, rs TPRankSession) {
+			defer wg.Done()
+			if len(rankShards[rank]) > 0 {
+				if _, e := rs.Client.FreeTensors(ctx, &pb.FreeTensorsRequest{SessionId: rs.SessionID, Handles: rankShards[rank]}); e != nil {
+					klog.FromContext(ctx).V(1).Info("Failed to free TP shard handles before close", "session_id", rs.SessionID, "rank", rank, "err", e)
+				}
+			}
+			resp, err := rs.Client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: rs.SessionID})
+			resps[rank] = resp
+			if err != nil {
+				firstOnce.Do(func() { firstErr = tpRankStatusError(rank, err) })
+			}
+		}(r, rs)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
 	return resps[0], nil
 }
 

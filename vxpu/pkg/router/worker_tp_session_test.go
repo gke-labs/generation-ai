@@ -24,6 +24,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -412,11 +413,18 @@ type mockTPRankServer struct {
 	props                          *pb.DeviceProperties
 	createDev, tpRank, tpWorldSize string
 	onCreate                       func(context.Context) error
+	onClose                        func(context.Context) error
 }
 
 func (s *mockTPRankServer) setOnCreate(fn func(context.Context) error) {
 	s.rank.mu.Lock()
 	s.onCreate = fn
+	s.rank.mu.Unlock()
+}
+
+func (s *mockTPRankServer) setOnClose(fn func(context.Context) error) {
+	s.rank.mu.Lock()
+	s.onClose = fn
 	s.rank.mu.Unlock()
 }
 
@@ -463,6 +471,14 @@ func (s *mockTPRankServer) FreeTensors(c context.Context, r *pb.FreeTensorsReque
 	return s.rank.FreeTensors(c, r)
 }
 func (s *mockTPRankServer) CloseSession(c context.Context, r *pb.CloseSessionRequest) (*pb.CloseSessionResponse, error) {
+	s.rank.mu.Lock()
+	hook := s.onClose
+	s.rank.mu.Unlock()
+	if hook != nil {
+		if err := hook(c); err != nil {
+			return nil, err
+		}
+	}
 	return s.rank.CloseSession(c, r)
 }
 
@@ -488,8 +504,29 @@ func TestCreateSessionTP(t *testing.T) {
 	ctx := t.Context()
 	r0 := &mockTPRankServer{rank: newMockTPRank("r0-sid", 100), device: "cuda:0", props: &pb.DeviceProperties{Name: "NVIDIA H100", Major: 9}}
 	r1 := &mockTPRankServer{rank: newMockTPRank("r1-sid", 200), device: "cuda:0", props: &pb.DeviceProperties{Name: "NVIDIA L4", Major: 8}}
+	addr0, addr1 := startFakeWorkerServer(t, r0), startFakeWorkerServer(t, r1)
+	r0Returned := make(chan struct{})
+	conn0, err := grpc.NewClient(addr0,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithUnaryInterceptor(func(c context.Context, m string, req, reply any, cc *grpc.ClientConn, inv grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+			err := inv(c, m, req, reply, cc, opts...)
+			if m == pb.TensorWorker_CreateSession_FullMethodName && err == nil {
+				select {
+				case <-r0Returned:
+				default:
+					close(r0Returned)
+				}
+			}
+			return err
+		}),
+	)
+	if err != nil {
+		t.Fatalf("grpc.NewClient(addr0): %v", err)
+	}
+	t.Cleanup(func() { _ = conn0.Close() })
 	srv := NewServer(nil, "", "", "")
-	srv.UseExternalExecutors(ctx, []string{startFakeWorkerServer(t, r0), startFakeWorkerServer(t, r1)})
+	srv.conns = map[string]*grpc.ClientConn{addr0: conn0}
+	srv.UseExternalExecutors(ctx, []string{addr0, addr1})
 	client := startRouterGRPC(t, srv)
 
 	if _, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:tp=1"}); status.Code(err) != codes.InvalidArgument {
@@ -497,6 +534,9 @@ func TestCreateSessionTP(t *testing.T) {
 	}
 	if _, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:tp=3"}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("cuda:tp=3 code=%v, want FailedPrecondition", status.Code(err))
+	}
+	if _, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:tp=9223372036854775807"}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("huge world_size code=%v, want FailedPrecondition", status.Code(err))
 	}
 	blockUntilCancel := func(c context.Context) error { <-c.Done(); return c.Err() }
 	// Default createWorkerTimeout bounds hung ranks when caller ctx has no deadline.
@@ -516,7 +556,7 @@ func TestCreateSessionTP(t *testing.T) {
 	// Partial failure rolls back already-opened rank sessions and registers nothing.
 	r0.setOnCreate(nil)
 	r1.setOnCreate(func(context.Context) error {
-		time.Sleep(20 * time.Millisecond)
+		<-r0Returned
 		return status.Error(codes.Unavailable, "rank1 late fail")
 	})
 	if _, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:tp=2"}); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "tp rank 1") {
@@ -561,5 +601,24 @@ func TestCreateSessionTP(t *testing.T) {
 	}
 	if !r0.rank.closed || !r1.rank.closed || len(srv.tpSessions.Snapshot()) != 0 {
 		t.Fatalf("CloseSession did not clean up: r0.closed=%v r1.closed=%v tpSessions=%d", r0.rank.closed, r1.rank.closed, len(srv.tpSessions.Snapshot()))
+	}
+
+	// Partial CloseSession failure still closes healthy siblings and removes the group.
+	r0.rank.closed, r1.rank.closed = false, false
+	sess2, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:tp=2"})
+	if err != nil {
+		t.Fatalf("second CreateSession(cuda:tp=2): %v", err)
+	}
+	r1CloseFailed := make(chan struct{})
+	r1.setOnClose(func(context.Context) error {
+		close(r1CloseFailed)
+		return status.Error(codes.Unavailable, "rank1 disconnected")
+	})
+	r0.setOnClose(func(c context.Context) error { <-r1CloseFailed; return c.Err() })
+	if _, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sess2.GetSessionId()}); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "tp rank 1") {
+		t.Fatalf("partial CloseSession err=%v, want Unavailable from tp rank 1", err)
+	}
+	if !r0.rank.closed || len(srv.tpSessions.Snapshot()) != 0 {
+		t.Fatalf("partial CloseSession leaked: r0.closed=%v tpSessions=%d", r0.rank.closed, len(srv.tpSessions.Snapshot()))
 	}
 }
