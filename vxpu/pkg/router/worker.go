@@ -655,6 +655,7 @@ func (r resolvedWorkerSession) touch(s *Server) {
 func (r resolvedWorkerSession) onNotFound(ctx context.Context, s *Server, sessionID string) {
 	s.speculativeLoops.forgetSession(sessionID)
 	s.functionPlans.forgetSession(sessionID)
+	s.planFeedback.forgetSession(sessionID)
 	if r.isServingSession {
 		s.removeInstanceSession(r.servingModelKey, r.backendSessionID)
 		return
@@ -1015,16 +1016,39 @@ func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionReque
 		fwd = proto.CloneOf(req)
 		fwd.SessionId = rs.backendSessionID
 	}
-	rewritten, rewrites := rewriteDefineFunctionForDevice(fwd, rs.device, s.resolveAcceleratorMemoryBytes(rs))
-	if len(rewrites) > 0 {
+	accel, hw := s.resolveRooflineHardware(rs)
+	feedbackKey := planFeedbackKey{
+		device:         planFeedbackDeviceKey(rs, accel),
+		graphSignature: functionGraphSignature(fwd),
+	}
+	var (
+		rewrites      []*pb.FunctionRewriteRuleInfo
+		planVariant   = planVariantBaseline
+		backoffReason string
+	)
+	if backedOff, reason := s.planFeedback.shouldBackoff(feedbackKey); backedOff {
+		backoffReason = reason
 		klog.FromContext(ctx).V(1).Info(
-			"Fused DefineFunction op graph",
+			"Backed off DefineFunction rewrites to baseline plan",
 			"session_id", sessionID,
 			"device", rs.device,
 			"name", fwd.GetName(),
-			"fused_ops", countRewrites(rewrites),
+			"reason", reason,
 		)
-		fwd = rewritten
+	} else {
+		var rewritten *pb.DefineFunctionRequest
+		rewritten, rewrites = rewriteDefineFunctionForDevice(fwd, rs.device, s.resolveAcceleratorMemoryBytes(rs))
+		if len(rewrites) > 0 {
+			klog.FromContext(ctx).V(1).Info(
+				"Fused DefineFunction op graph",
+				"session_id", sessionID,
+				"device", rs.device,
+				"name", fwd.GetName(),
+				"fused_ops", countRewrites(rewrites),
+			)
+			fwd = rewritten
+			planVariant = planVariantRewritten
+		}
 	}
 	resp, err := rs.client.DefineFunction(ctx, fwd)
 	if err != nil {
@@ -1034,7 +1058,7 @@ func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionReque
 		return nil, err
 	}
 	rs.touch(s)
-	s.recordDefinedFunctionPlan(sessionID, rs, fwd, rewrites, resp.GetHandle())
+	s.recordDefinedFunctionPlan(sessionID, accel, hw, fwd, rewrites, resp.GetHandle(), feedbackKey, planVariant, backoffReason)
 	if plan := firstSpeculativePlan(fwd.GetOps()); plan != nil {
 		s.speculativeLoops.register(
 			sessionID,
@@ -1154,6 +1178,7 @@ func (s *Server) FreeFunctions(ctx context.Context, req *pb.FreeFunctionsRequest
 	}
 	s.speculativeLoops.forgetFunctions(req.GetSessionId(), req.GetHandles())
 	s.functionPlans.forgetFunctions(req.GetSessionId(), req.GetHandles())
+	s.planFeedback.forgetFunctions(req.GetSessionId(), req.GetHandles())
 	return resp, nil
 }
 
@@ -1180,6 +1205,8 @@ func (s *Server) GetSessionStats(ctx context.Context, req *pb.GetSessionStatsReq
 	if rs.isServingSession {
 		resp.SessionId = sessionID
 	}
+	s.observeSessionPlanHealth(sessionID, resp.GetFunctions())
+	s.annotateFunctionPlanStats(sessionID, resp.GetFunctions())
 	if tracer := s.functionTracer.Load(); tracer != nil {
 		tracer.recordSessionStats(ctx, sessionID, resp, s.workerSessionNowTime())
 	}

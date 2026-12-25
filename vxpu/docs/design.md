@@ -1535,7 +1535,15 @@ Because `slot_meta` is advisory and
 `CallFunction` does not re-check it at runtime, mislabeled graphs rely on
 `validate_fused_add_rmsnorm_args` failing closed with `ValueError` at runtime,
 and hoisting RMSNorm across pure intervening ops can shift runtime error
-ordering. Operators opt in to capturing `DefineFunction` opstreams and observed
+ordering. The router also feeds live `GetSessionStats` observations into a
+bounded Go plan-feedback controller keyed by device and canonical graph
+signature. When a rewritten graph repeatedly triggers an eager compile fallback
+or low roofline utilization after enough warm calls, the router backs off to the
+unrewritten baseline graph on subsequent `DefineFunction` calls for that
+signature. The controller retains warm mean latency for both variants so it
+recovers to the rewritten plan if the baseline proves measurably slower. It
+annotates `FunctionStatsInfo` with `plan_variant` and `plan_backoff_reason` and
+surfaces active backoff in the management UI Function Health table. Operators opt in to capturing `DefineFunction` opstreams and observed
 timings with `--function-trace-dir`, `VXPU_FUNCTION_TRACE_DIR`, or
 `Server.UseFunctionTraceDir`. When enabled, the router atomically writes one
 `FunctionTraceArtifact` `protojson` file for each defined function. Each

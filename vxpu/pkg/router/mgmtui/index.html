@@ -472,13 +472,14 @@
     <div class="card">
       <table>
         <thead>
-          <tr><th>Function</th><th>Device</th><th>Compile Status</th><th class="num">Predicted Min</th><th class="num">Warm Mean</th><th class="num">Utilization</th><th>Health</th></tr>
+          <tr><th>Function</th><th>Device</th><th>Plan</th><th>Compile Status</th><th class="num">Predicted Min</th><th class="num">Warm Mean</th><th class="num">Utilization</th><th>Health</th></tr>
         </thead>
         <tbody>
           {{range .FunctionHealth}}
           <tr>
             <td class="mono"><strong>{{.Name}}</strong></td>
             <td class="mono">{{if .Device}}{{.Device}}{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+            <td class="mono">{{if .BackoffReason}}<span class="badge phase-active">{{if .PlanVariant}}{{.PlanVariant}}{{else}}baseline{{end}} · backoff: {{.BackoffReason}}</span>{{else if .PlanVariant}}{{.PlanVariant}}{{else}}<span class="muted">&mdash;</span>{{end}}</td>
             <td class="mono">{{if .CompileStatus}}{{.CompileStatus}}{{else}}<span class="muted">&mdash;</span>{{end}}</td>
             <td class="num mono">{{if gt .PredictedMinMs 0.0}}{{formatFloat .PredictedMinMs 2}} ms{{else}}<span class="muted">&mdash;</span>{{end}}</td>
             <td class="num mono">{{if gt .ActualWarmMs 0.0}}{{formatFloat .ActualWarmMs 2}} ms{{else}}<span class="muted">&mdash;</span>{{end}}</td>

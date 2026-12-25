@@ -149,7 +149,7 @@ func TestFunctionTraceCapture_RewrittenDefineAndGetSessionStats(t *testing.T) {
 		t.Fatalf("rewrites = %v, want [{rule:%q applied_count:1}]", artifact.GetRewrites(), fusedAddRMSNormRuleName)
 	}
 
-	wantStats := &pb.FunctionStatsInfo{
+	workerStats := &pb.FunctionStatsInfo{
 		Handle:        defResp.GetHandle(),
 		Name:          "residual_norm",
 		CallCount:     11,
@@ -166,7 +166,7 @@ func TestFunctionTraceCapture_RewrittenDefineAndGetSessionStats(t *testing.T) {
 		SessionId:     sid,
 		Device:        "cuda:0",
 		LiveFunctions: 1,
-		Functions:     []*pb.FunctionStatsInfo{wantStats},
+		Functions:     []*pb.FunctionStatsInfo{workerStats},
 	}
 	worker.mu.Unlock()
 
@@ -174,6 +174,8 @@ func TestFunctionTraceCapture_RewrittenDefineAndGetSessionStats(t *testing.T) {
 		t.Fatalf("GetSessionStats: %v", err)
 	}
 
+	wantStats := proto.CloneOf(workerStats)
+	wantStats.PlanVariant = planVariantRewritten
 	updated := readTraceArtifact(t, files[0])
 	if !proto.Equal(updated.GetStats(), wantStats) {
 		t.Fatalf("stats after GetSessionStats:\ngot:  %v\nwant: %v", updated.GetStats(), wantStats)

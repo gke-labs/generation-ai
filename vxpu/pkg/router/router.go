@@ -189,6 +189,8 @@ type Server struct {
 	functionTracer atomic.Pointer[functionTraceCapture]
 	// functionPlans caches analytical roofline estimates and rewrite summaries for active DefineFunction handles.
 	functionPlans functionPlanCache
+	// planFeedback tracks BADPLAN observations and automatic rewrite backoff per (device, graph_signature).
+	planFeedback planFeedbackController
 	// speculativeLoops tracks live acceptance counts and chooses draft depths in Go for speculative WhileLoopOp functions.
 	speculativeLoops speculativeLoopController
 	// pricingOptions holds the default owned-hardware pricing assumptions used in hardware estimates.

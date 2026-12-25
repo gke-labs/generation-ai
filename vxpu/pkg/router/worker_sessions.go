@@ -333,6 +333,7 @@ func (s *Server) releaseSessionState(sessionID string) {
 	}
 	s.speculativeLoops.forgetSession(sessionID)
 	s.functionPlans.forgetSession(sessionID)
+	s.planFeedback.forgetSession(sessionID)
 }
 
 func (s *Server) releaseSessionStatePrefix(prefix string) {
@@ -341,6 +342,7 @@ func (s *Server) releaseSessionStatePrefix(prefix string) {
 	}
 	s.speculativeLoops.forgetSessionPrefix(prefix)
 	s.functionPlans.forgetSessionPrefix(prefix)
+	s.planFeedback.forgetSessionPrefix(prefix)
 }
 
 func (s *Server) deleteCachedWorkerSession(sessionID string) {
