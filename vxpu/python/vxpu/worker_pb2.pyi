@@ -654,7 +654,7 @@ class GetSessionStatsRequest(_message.Message):
     def __init__(self, session_id: _Optional[str] = ...) -> None: ...
 
 class FunctionStatsInfo(_message.Message):
-    __slots__ = ("handle", "name", "call_count", "total_ms", "mean_ms", "last_ms", "freed", "compile_ms", "warm_call_count", "warm_total_ms", "warm_mean_ms", "compile_status", "compile_backend", "compile_error", "speculation")
+    __slots__ = ("handle", "name", "call_count", "total_ms", "mean_ms", "last_ms", "freed", "compile_ms", "warm_call_count", "warm_total_ms", "warm_mean_ms", "compile_status", "compile_backend", "compile_error", "speculation", "plan_variant", "plan_backoff_reason")
     HANDLE_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     CALL_COUNT_FIELD_NUMBER: _ClassVar[int]
@@ -670,6 +670,8 @@ class FunctionStatsInfo(_message.Message):
     COMPILE_BACKEND_FIELD_NUMBER: _ClassVar[int]
     COMPILE_ERROR_FIELD_NUMBER: _ClassVar[int]
     SPECULATION_FIELD_NUMBER: _ClassVar[int]
+    PLAN_VARIANT_FIELD_NUMBER: _ClassVar[int]
+    PLAN_BACKOFF_REASON_FIELD_NUMBER: _ClassVar[int]
     handle: int
     name: str
     call_count: int
@@ -685,7 +687,9 @@ class FunctionStatsInfo(_message.Message):
     compile_backend: str
     compile_error: str
     speculation: SpeculationRunStats
-    def __init__(self, handle: _Optional[int] = ..., name: _Optional[str] = ..., call_count: _Optional[int] = ..., total_ms: _Optional[float] = ..., mean_ms: _Optional[float] = ..., last_ms: _Optional[float] = ..., freed: _Optional[bool] = ..., compile_ms: _Optional[float] = ..., warm_call_count: _Optional[int] = ..., warm_total_ms: _Optional[float] = ..., warm_mean_ms: _Optional[float] = ..., compile_status: _Optional[_Union[FunctionCompileStatus, str]] = ..., compile_backend: _Optional[str] = ..., compile_error: _Optional[str] = ..., speculation: _Optional[_Union[SpeculationRunStats, _Mapping[_Any, _Any]]] = ...) -> None: ...
+    plan_variant: str
+    plan_backoff_reason: str
+    def __init__(self, handle: _Optional[int] = ..., name: _Optional[str] = ..., call_count: _Optional[int] = ..., total_ms: _Optional[float] = ..., mean_ms: _Optional[float] = ..., last_ms: _Optional[float] = ..., freed: _Optional[bool] = ..., compile_ms: _Optional[float] = ..., warm_call_count: _Optional[int] = ..., warm_total_ms: _Optional[float] = ..., warm_mean_ms: _Optional[float] = ..., compile_status: _Optional[_Union[FunctionCompileStatus, str]] = ..., compile_backend: _Optional[str] = ..., compile_error: _Optional[str] = ..., speculation: _Optional[_Union[SpeculationRunStats, _Mapping[_Any, _Any]]] = ..., plan_variant: _Optional[str] = ..., plan_backoff_reason: _Optional[str] = ...) -> None: ...
 
 class TierOccupancyInfo(_message.Message):
     __slots__ = ("tier", "handle_count", "bytes")

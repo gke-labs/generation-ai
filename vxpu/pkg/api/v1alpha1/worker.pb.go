@@ -4366,9 +4366,17 @@ type FunctionStatsInfo struct {
 	// Speculation holds cumulative raw speculative decoding counts and timings
 	// recorded across invocations of this function when it executes a
 	// speculative WhileLoopOp.
-	Speculation   *SpeculationRunStats `protobuf:"bytes,15,opt,name=speculation,proto3" json:"speculation,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Speculation *SpeculationRunStats `protobuf:"bytes,15,opt,name=speculation,proto3" json:"speculation,omitempty"`
+	// PlanVariant identifies the router-selected rewrite variant for this
+	// function ("rewritten" or "baseline"), or is empty when not tracked by the
+	// router.
+	PlanVariant string `protobuf:"bytes,16,opt,name=plan_variant,json=planVariant,proto3" json:"plan_variant,omitempty"`
+	// PlanBackoffReason explains why the router backed off from a degraded
+	// rewritten plan for this function (for example "eager_fallback" or
+	// "low_roofline_utilization"), or is empty when backoff is inactive.
+	PlanBackoffReason string `protobuf:"bytes,17,opt,name=plan_backoff_reason,json=planBackoffReason,proto3" json:"plan_backoff_reason,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *FunctionStatsInfo) Reset() {
@@ -4504,6 +4512,20 @@ func (x *FunctionStatsInfo) GetSpeculation() *SpeculationRunStats {
 		return x.Speculation
 	}
 	return nil
+}
+
+func (x *FunctionStatsInfo) GetPlanVariant() string {
+	if x != nil {
+		return x.PlanVariant
+	}
+	return ""
+}
+
+func (x *FunctionStatsInfo) GetPlanBackoffReason() string {
+	if x != nil {
+		return x.PlanBackoffReason
+	}
+	return ""
 }
 
 // TierOccupancyInfo reports live tensor handle count and byte occupancy for one
@@ -7252,7 +7274,7 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\aweights\x18\x01 \x03(\v2\x15.vxpu.NamedTensorMetaR\aweights\"7\n" +
 	"\x16GetSessionStatsRequest\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\"\x9d\x04\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\"\xf0\x04\n" +
 	"\x11FunctionStatsInfo\x12\x16\n" +
 	"\x06handle\x18\x01 \x01(\x04R\x06handle\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1d\n" +
@@ -7272,7 +7294,9 @@ const file_proto_worker_proto_rawDesc = "" +
 	"\x0ecompile_status\x18\f \x01(\x0e2\x1b.vxpu.FunctionCompileStatusR\rcompileStatus\x12'\n" +
 	"\x0fcompile_backend\x18\r \x01(\tR\x0ecompileBackend\x12#\n" +
 	"\rcompile_error\x18\x0e \x01(\tR\fcompileError\x12;\n" +
-	"\vspeculation\x18\x0f \x01(\v2\x19.vxpu.SpeculationRunStatsR\vspeculation\"`\n" +
+	"\vspeculation\x18\x0f \x01(\v2\x19.vxpu.SpeculationRunStatsR\vspeculation\x12!\n" +
+	"\fplan_variant\x18\x10 \x01(\tR\vplanVariant\x12.\n" +
+	"\x13plan_backoff_reason\x18\x11 \x01(\tR\x11planBackoffReason\"`\n" +
 	"\x11TierOccupancyInfo\x12\x12\n" +
 	"\x04tier\x18\x01 \x01(\tR\x04tier\x12!\n" +
 	"\fhandle_count\x18\x02 \x01(\x04R\vhandleCount\x12\x14\n" +
