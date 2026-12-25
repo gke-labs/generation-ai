@@ -127,6 +127,21 @@ class BF16IndexedMatvecTest(unittest.TestCase):
             op_mod.validate_bf16_indexed_matvec_args(x[:, :-1], w, idx)
         with self.assertRaises(ValueError):
             op_mod.validate_bf16_indexed_matvec_args(x.unsqueeze(1).expand(2, 3, 64), w, idx)
+        with self.assertRaises(ValueError):
+            op_mod.inputs("2x64->32 e=8 k=4 2d 3d", device="cpu", seed=5)
+
+    def test_context_shape_round_trip_2d_and_3d(self) -> None:
+        for spec, want_key, want_x_shape in (
+            ("2x64->32 e=8 k=4", "2x64->32 e=8 k=4 2d", (2, 64)),
+            ("2x64->32 e=8 k=4 2d", "2x64->32 e=8 k=4 2d", (2, 64)),
+            ("2x64->32 e=8 k=4 3d", "2x64->32 e=8 k=4 3d", (2, 4, 64)),
+        ):
+            x, w, idx = op_mod.inputs(spec, device="cpu", seed=3)
+            self.assertEqual(tuple(x.shape), want_x_shape)
+            dev, key, ctx = ops.context("vxpu::bf16_indexed_matvec", x, w, idx)
+            self.assertEqual((dev, key, ctx), ("cpu", want_key, {"dtype": torch.bfloat16, "rows": 2}))
+            x2, w2, idx2 = op_mod.inputs(key, device="cpu", seed=3)
+            self.assertEqual((x2.shape, w2.shape, idx2.shape), (x.shape, w.shape, idx.shape))
 
     @testutil.requires_cuda_triton
     def test_gpu_triton_matches_naive_and_reference(self) -> None:

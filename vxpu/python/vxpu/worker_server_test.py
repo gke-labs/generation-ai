@@ -10768,7 +10768,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         self.assertTrue(torch.equal(compiled_step(weight, indices), torch.ops.aten.embedding.default(weight, indices) + 1.0))
         self.assertGreaterEqual(compiled_graphs, 1)
 
-        # Shared weight offloaded once to host RAM: no repeated disk reads, fast-table stays active, budget respected.
+        # Shared weight offloaded once to host RAM: no repeated disk reads, fast-table falls back cleanly, budget respected.
         with tempfile.TemporaryDirectory() as tmp:
             blob_path = os.path.join(tmp, "w.bin")
             raw = worker_server.tensor_to_bytes(weight)
@@ -10805,9 +10805,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                     self.assertTrue(torch.equal(pf.await_handle(1).tensor, weight))
                 self.assertEqual(load_spy.call_count, 1)
             self.assertEqual((mem.stats().device_bytes, mem.stats().host_bytes), (indices.nbytes, len(raw)))
-            exported = mem.export_resident_entries("s")
-            assert exported is not None
-            self.assertEqual([h for h, *_ in exported[1]], [2])
+            self.assertIsNone(mem.export_resident_entries("s"))
             mem_tight = worker_memory.TensorMemoryManager(worker_memory.SwapConfig(host_budget_bytes=len(raw) - 1))
             mem_tight.store_shared_weight("s", 1, src, torch.device("cpu"))
             tight_e = mem_tight._entries[("s", 1)]  # pyright: ignore[reportPrivateUsage]
@@ -14463,6 +14461,76 @@ class TestFastTableFlushAndOOMRetry(unittest.TestCase):
             self.assertEqual(empty_cache_calls, 1)
         finally:
             session.device = orig_device
+
+    def test_host_resident_tensor_stream_fallback(self) -> None:
+        if not stream_exec.available():
+            self.skipTest(f"C++ stream_exec unavailable: {stream_exec.why_not()}")
+        stream_exec.set_enabled(True)
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        ext = stream_exec.load()
+        assert ext is not None
+
+        def _run_add(src: int, val: float, out: int, free: Sequence[int] = ()) -> list[worker_pb2.StreamResponse]:
+            return self._run_stream(
+                [
+                    worker_pb2.StreamRequest(open_stream=worker_pb2.StreamOpen(session_id=sid)),
+                    worker_pb2.StreamRequest(
+                        run_ops_batch=worker_pb2.StreamRunOpsBatch(
+                            ops=[
+                                worker_pb2.StreamRunOp(
+                                    op="aten.add.Scalar",
+                                    args=[worker_pb2.OpArg(tensor_handle=src), worker_pb2.OpArg(float_val=val)],
+                                    output_handles=[out],
+                                    free_handles=list(free),
+                                )
+                            ]
+                        )
+                    ),
+                ]
+            )
+
+        h0 = 1 << 63
+        h_other, h_host_read, h_host_free, h_warm, h_read_out, h_free_out = (h0 + i for i in range(1, 7))
+        t_read = torch.tensor([3.0, 4.0], dtype=torch.float32)
+        with session.lock:
+            session.store_tensor_no_meta(torch.tensor([1.0, 2.0], dtype=torch.float32), handle=h_other)
+            session.store_tensor_no_meta(t_read, handle=h_host_read)
+            session.store_tensor_no_meta(torch.tensor([5.0, 6.0], dtype=torch.float32), handle=h_host_free)
+
+        # Warm the C++ fast-table before offloading handles to host RAM.
+        self.assertEqual([r.WhichOneof("frame") for r in _run_add(h_other, 1.0, h_warm)], ["stream_opened"])
+
+        # Offload both handles to Tier.HOST as host_resident, keeping CPU as target device so CPU faulting works.
+        with session.lock:
+            for h in (h_host_read, h_host_free):
+                entry = session.memory._entries[(sid, h)]  # pyright: ignore[reportPrivateUsage]
+                entry.device = torch.device("cuda", 0)
+                session.memory.offload_to_host(sid, h)
+                entry.device = torch.device("cpu")
+            self.assertIsNone(session.memory.export_resident_entries(sid))
+            self.assertIsNone(session.ensure_fast_table(ext))
+
+        # 1. Overwriting a host_resident handle without freeing it must fail with INVALID_ARGUMENT.
+        collide_replies = _run_add(h_other, 2.0, h_host_free)
+        self.assertEqual([r.WhichOneof("frame") for r in collide_replies], ["stream_opened", "error_reply"])
+        self.assertEqual(collide_replies[1].error_reply.code, int(grpc.StatusCode.INVALID_ARGUMENT.value[0]))
+        self.assertEqual(session.memory.handle_tier(sid, h_host_free), worker_memory.Tier.HOST)
+
+        # 2. Freeing a host_resident handle via TensorStream must remove it rather than leaking it.
+        self.assertEqual(
+            [r.WhichOneof("frame") for r in _run_add(h_other, 3.0, h_free_out, free=(h_host_free,))],
+            ["stream_opened"],
+        )
+        self.assertIsNone(session.memory.handle_tier(sid, h_host_free))
+
+        # 3. Reading a host_resident handle via TensorStream must fault cleanly instead of returning NOT_FOUND.
+        self.assertEqual([r.WhichOneof("frame") for r in _run_add(h_host_read, 1.0, h_read_out)], ["stream_opened"])
+        got = self.stub.GetTensor(worker_pb2.GetTensorRequest(session_id=sid, handle=h_read_out))
+        out_t = worker_server.bytes_to_tensor(got.data, list(got.tensor.shape), got.tensor.dtype, torch.device("cpu"))
+        self.assertTrue(torch.equal(out_t, t_read + 1.0))
+        with session.lock:
+            self.assertIsNotNone(session.memory.export_resident_entries(sid))
 
 
 if __name__ == "__main__":
