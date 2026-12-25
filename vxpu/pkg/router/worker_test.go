@@ -3229,7 +3229,7 @@ func startRouterWithRealWorkerAndTrace(t *testing.T, checkImport string, traceDi
 	return startRouterWithRealWorkerOptions(t, checkImport, "", traceDir)
 }
 
-func startRouterWithRealWorkerOptions(t *testing.T, checkImport string, modelstoreURL string, traceDir string) (string, string, string) {
+func startRouterWithRealWorkerOptions(t *testing.T, checkImport string, modelstoreURL string, traceDir string, configure ...func(*Server)) (string, string, string) {
 	t.Helper()
 	root := findRouterTestGitRoot()
 	if root == "" {
@@ -3280,6 +3280,11 @@ func startRouterWithRealWorkerOptions(t *testing.T, checkImport string, modelsto
 	}
 	if traceDir != "" {
 		routerSrv.UseFunctionTraceDir(traceDir)
+	}
+	for _, fn := range configure {
+		if fn != nil {
+			fn(routerSrv)
+		}
 	}
 	routerSrv.UseLocalAgent(agentAddr)
 	routerAddr := startTestGRPC(t, func(s *grpc.Server) {

@@ -299,6 +299,8 @@ type ssaGraph struct {
 	nodes []ssaNode
 	// slots stores per-slot metadata, producer node index, and consumer indices.
 	slots []ssaSlotInfo
+	// allowUnboundedGQARows permits gqa_attention matching beyond gqaAttentionMaxRows during speculative paged KV lowering.
+	allowUnboundedGQARows bool
 }
 
 type ssaSlotInfo struct {

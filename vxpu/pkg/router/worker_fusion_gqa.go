@@ -184,7 +184,7 @@ func (m *gqaAttentionMatch) rewrite(g *ssaGraph, rw *ssaRewrite) bool {
 	}
 	bsz, hq, qLen, headDim, hk, sMax := qs[0], qs[1], qs[2], qs[3], ks[1], ks[2]
 	if bsz <= 0 || hq <= 0 || qLen <= 0 || headDim <= 0 || hk <= 0 || sMax <= 0 || ks[0] != bsz || ks[3] != headDim ||
-		(hk != hq && (!enableGQA || hq%hk != 0)) || qLen > gqaAttentionMaxRows || bsz > gqaAttentionMaxRows/qLen || headDim > gqaAttentionMaxHeadDim {
+		(hk != hq && (!enableGQA || hq%hk != 0)) || (!g.allowUnboundedGQARows && (qLen > gqaAttentionMaxRows || bsz > gqaAttentionMaxRows/qLen)) || headDim > gqaAttentionMaxHeadDim {
 		return false
 	}
 	kCache, vCache := m.Key, m.Value
