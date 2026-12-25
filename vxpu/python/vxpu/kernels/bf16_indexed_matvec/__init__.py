@@ -99,8 +99,8 @@ def inputs(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Builds synthetic inputs for vxpu::bf16_indexed_matvec.
 
-    Parses '{M}x{K}->{N} e={E} k={top_k}' with an optional '3d' modifier to produce
-    per-expert activations [M, top_k, K] instead of shared activations [M, K].
+    Parses '{M}x{K}->{N} e={E} k={top_k}' with an optional '2d' or '3d' modifier
+    to produce shared activations [M, K] (default) or per-expert activations [M, top_k, K].
     """
     tokens = shapes.strip().split()
     if not tokens or "->" not in tokens[0] or "x" not in tokens[0]:
@@ -113,22 +113,23 @@ def inputs(
 
     num_experts: int | None = None
     top_k: int | None = None
-    per_expert_x = False
+    rank_tag: str | None = None
     for tok in tokens[1:]:
         if tok.startswith("e="):
             num_experts = int(tok[2:])
         elif tok.startswith("k="):
             top_k = int(tok[2:])
-        elif tok == "3d":
-            per_expert_x = True
+        elif tok in ("2d", "3d"):
+            if rank_tag is not None and rank_tag != tok:
+                raise ValueError(f"conflicting bf16_indexed_matvec rank modifiers in {shapes!r}")
+            rank_tag = tok
         else:
             raise ValueError(f"unknown bf16_indexed_matvec modifier {tok!r} in {shapes!r}")
-
     if num_experts is None or top_k is None or num_experts <= 0 or top_k <= 0 or M < 0 or K <= 0 or N <= 0:
         raise ValueError(f"invalid bf16_indexed_matvec parameters in {shapes!r}")
 
     gen = torch.Generator(device="cpu").manual_seed(seed)
-    x_shape: tuple[int, ...] = (M, top_k, K) if per_expert_x else (M, K)
+    x_shape: tuple[int, ...] = (M, top_k, K) if rank_tag == "3d" else (M, K)
     x = torch.randn(x_shape, generator=gen, dtype=torch.float32).to(device=device, dtype=torch.bfloat16)
     weight = (torch.randn((num_experts, N, K), generator=gen, dtype=torch.float32) * 0.02).to(
         device=device, dtype=torch.bfloat16
