@@ -56,6 +56,7 @@ type tpFunction struct {
 // behind one logical session ID.
 type TPSessionGroup struct {
 	sessionID       string
+	device          string
 	ranks           []TPRankSession
 	requireSharding bool
 
@@ -66,9 +67,11 @@ type TPSessionGroup struct {
 }
 
 // NewTPSessionGroup binds worldSize >= 2 backend TensorWorker rank sessions
-// behind one logical session ID. When requireSharding is false, DefineFunction
-// falls back to replicated execution if a graph has no shardable TP blocks.
-func NewTPSessionGroup(sessionID string, ranks []TPRankSession, requireSharding bool) (*TPSessionGroup, error) {
+// behind one logical session ID. The device string identifies the target worker
+// hardware (for example "cuda:0" or "cpu"), or is empty when unknown. When
+// requireSharding is false, DefineFunction falls back to replicated execution
+// if a graph has no shardable TP blocks.
+func NewTPSessionGroup(sessionID string, ranks []TPRankSession, device string, requireSharding bool) (*TPSessionGroup, error) {
 	if sessionID == "" {
 		return nil, status.Error(codes.InvalidArgument, "session_id is required")
 	}
@@ -81,13 +84,16 @@ func NewTPSessionGroup(sessionID string, ranks []TPRankSession, requireSharding 
 		}
 	}
 	return &TPSessionGroup{
-		sessionID: sessionID, ranks: slices.Clone(ranks), requireSharding: requireSharding,
+		sessionID: sessionID, device: device, ranks: slices.Clone(ranks), requireSharding: requireSharding,
 		tensorHandles: make(map[uint64][]uint64), functions: make(map[uint64]*tpFunction),
 	}, nil
 }
 
 // SessionID returns the logical session ID for this group.
 func (g *TPSessionGroup) SessionID() string { return g.sessionID }
+
+// Device returns the target worker device string for this group, or empty when unknown.
+func (g *TPSessionGroup) Device() string { return g.device }
 
 // WorldSize returns the number of backend ranks in this group.
 func (g *TPSessionGroup) WorldSize() int { return len(g.ranks) }
@@ -208,7 +214,11 @@ func (s *Server) createTPSession(ctx context.Context, req *pb.CreateSessionReque
 	for r := range worldSize {
 		ranks[r] = TPRankSession{Client: clients[r], SessionID: resps[r].GetSessionId()}
 	}
-	group, err := NewTPSessionGroup(sessionID, ranks, false)
+	device := resps[0].GetDevice()
+	if device == "" {
+		device = baseDevice
+	}
+	group, err := NewTPSessionGroup(sessionID, ranks, device, false)
 	if err != nil {
 		rollbackTPRankSessions(ctx, clients, resps)
 		return nil, err
@@ -216,10 +226,6 @@ func (s *Server) createTPSession(ctx context.Context, req *pb.CreateSessionReque
 	if err := s.RegisterTPSession(group); err != nil {
 		rollbackTPRankSessions(ctx, clients, resps)
 		return nil, err
-	}
-	device := resps[0].GetDevice()
-	if device == "" {
-		device = baseDevice
 	}
 	klog.FromContext(ctx).Info("Created TP TensorWorker session", "session_id", sessionID, "device", device, "world_size", worldSize, "endpoints", endpoints)
 	return &pb.CreateSessionResponse{SessionId: sessionID, Device: device, Mesh: resps[0].GetMesh(), DeviceProperties: resps[0].GetDeviceProperties()}, nil
@@ -361,8 +367,9 @@ func (g *TPSessionGroup) Sync(ctx context.Context, req *pb.SyncRequest) (*pb.Syn
 }
 
 // DefineFunction runs ShardDefineFunctionTP, slices sharded bound weights onto each rank
-// via aten.narrow.default, and defines per-rank functions concurrently. Graphs without
-// shardable TP blocks fall back to replicated execution unless requireSharding is set.
+// via aten.narrow.default, applies per-rank device fusion rewrites, and defines per-rank
+// functions concurrently. Graphs without shardable TP blocks fall back to replicated
+// execution unless requireSharding is set.
 func (g *TPSessionGroup) DefineFunction(ctx context.Context, req *pb.DefineFunctionRequest) (*pb.DefineFunctionResponse, error) {
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "define function request is required")
@@ -377,6 +384,14 @@ func (g *TPSessionGroup) DefineFunction(ctx context.Context, req *pb.DefineFunct
 	if err != nil {
 		return nil, err
 	}
+	log := klog.FromContext(ctx)
+	shardedBlocks, reason := 0, ""
+	if shardErr != nil {
+		reason = shardErr.Error()
+	} else {
+		shardedBlocks = plan.ShardedBlocks
+	}
+	log.V(1).Info("TP DefineFunction sharding outcome", "session_id", g.sessionID, "name", req.GetName(), "device", g.device, "world_size", len(g.ranks), "sharded_blocks", shardedBlocks, "replicated", shardErr != nil, "reason", reason)
 	rankReqs, boundByRank := make([]*pb.DefineFunctionRequest, len(g.ranks)), srcHandles
 	var shardHandles [][]uint64
 	if shardErr != nil {
@@ -390,6 +405,12 @@ func (g *TPSessionGroup) DefineFunction(ctx context.Context, req *pb.DefineFunct
 	}
 	for r, rs := range g.ranks {
 		rankReqs[r].SessionId, rankReqs[r].BoundInputHandles = rs.SessionID, boundByRank[r]
+		if rewritten, rewrites := rewriteDefineFunctionForDevice(rankReqs[r], g.device); len(rewrites) > 0 {
+			rankReqs[r] = rewritten
+			if r == 0 {
+				log.V(1).Info("Fused TP DefineFunction op graph", "session_id", g.sessionID, "device", g.device, "name", req.GetName(), "world_size", len(g.ranks), "fused_ops", countRewrites(rewrites))
+			}
+		}
 	}
 	resps, err := fanOutRanks(ctx, g.ranks, func(c context.Context, r int, rs TPRankSession) (*pb.DefineFunctionResponse, error) {
 		return rs.Client.DefineFunction(c, rankReqs[r])
