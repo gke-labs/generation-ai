@@ -21,6 +21,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -315,6 +317,261 @@ func TestCheckSource(t *testing.T) {
 	} {
 		if err := im.CheckSource(u); (err == nil) != ok {
 			t.Errorf("%s: allowed=%v, want %v (%v)", u, err == nil, ok, err)
+		}
+	}
+}
+
+func makePattern(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte((i*31 + 17) & 0xff)
+	}
+	return b
+}
+
+func readStoredBlob(t *testing.T, store blobstore.Store, sha string) []byte {
+	t.Helper()
+	rc, err := store.Open(t.Context(), sha, 0, -1)
+	if err != nil {
+		t.Fatalf("Open(%s): %v", sha, err)
+	}
+	defer func() { _ = rc.Close() }()
+	got, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("ReadAll(%s): %v", sha, err)
+	}
+	return got
+}
+
+func TestFetchConcurrentRanges(t *testing.T) {
+	const (
+		chunkSize = 4 << 10
+		workers   = 4
+	)
+	payload := makePattern(4*chunkSize + 1234) // 5 chunks including partial tail
+	sha := shaHex(payload)
+
+	var (
+		inFlight, maxInFlight, arrived, rangeReqs atomic.Int32
+		barrier                                   = make(chan struct{})
+		chunk1Done                                = make(chan struct{})
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rng := r.Header.Get("Range")
+		if rng != "" {
+			rangeReqs.Add(1)
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for prev := maxInFlight.Load(); cur > prev && !maxInFlight.CompareAndSwap(prev, cur); prev = maxInFlight.Load() {
+			}
+			if arrived.Add(1) == workers {
+				close(barrier)
+			}
+			select {
+			case <-barrier:
+			case <-r.Context().Done():
+				return
+			}
+			// Delay chunk 0 until chunk 1 finishes to exercise out-of-order reassembly.
+			if strings.HasPrefix(rng, "bytes=0-") {
+				select {
+				case <-chunk1Done:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			if strings.HasPrefix(rng, fmt.Sprintf("bytes=%d-", chunkSize)) {
+				defer close(chunk1Done)
+			}
+		}
+		http.ServeContent(w, r, "weights.safetensors", time.Time{}, bytes.NewReader(payload))
+	}))
+	defer srv.Close()
+
+	store, err := blobstore.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	im := New(store, srv.URL)
+	tr, ok := im.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Transport is %T, want *http.Transport", im.client.Transport)
+	}
+	minConns := defaultImportConcurrency * defaultRangeConcurrency
+	if tr.MaxIdleConnsPerHost < minConns || tr.MaxConnsPerHost != 0 || tr.ForceAttemptHTTP2 {
+		t.Fatalf("transport = (MaxIdleConnsPerHost=%d, MaxConnsPerHost=%d, ForceAttemptHTTP2=%v), want MaxIdleConnsPerHost>=%d, MaxConnsPerHost=0, and HTTP/1.1",
+			tr.MaxIdleConnsPerHost, tr.MaxConnsPerHost, tr.ForceAttemptHTTP2, minConns)
+	}
+	im.rangeThreshold = 2 * chunkSize
+	im.rangeChunkSize = chunkSize
+	im.rangeConcurrency = workers
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := im.EnsureBlob(ctx, sha, srv.URL+"/weights.safetensors"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := im.Wait(ctx, sha)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if n != int64(len(payload)) {
+		t.Fatalf("imported %d bytes, want %d", n, len(payload))
+	}
+	if got := maxInFlight.Load(); got < workers {
+		t.Errorf("max concurrent range requests = %d, want >= %d", got, workers)
+	}
+	if got := rangeReqs.Load(); got != 5 {
+		t.Errorf("range requests = %d, want 5", got)
+	}
+	if got := readStoredBlob(t, store, sha); !bytes.Equal(got, payload) {
+		t.Errorf("stored bytes differ from payload (len=%d, want %d)", len(got), len(payload))
+	}
+}
+
+func TestFetchRangeFallback(t *testing.T) {
+	const chunkSize = 4 << 10
+	large := makePattern(3*chunkSize + 77)
+	small := makePattern(chunkSize + 13)
+
+	cases := []struct {
+		name           string
+		payload        []byte
+		acceptRanges   bool
+		chunked        bool
+		rejectStatus   int
+		wantRangeTried bool
+	}{
+		{name: "no_accept_ranges", payload: large},
+		{name: "unknown_content_length", payload: large, acceptRanges: true, chunked: true},
+		{name: "below_threshold", payload: small, acceptRanges: true},
+		{name: "range_rejected_416", payload: large, acceptRanges: true, rejectStatus: http.StatusRequestedRangeNotSatisfiable, wantRangeTried: true},
+		{name: "range_ignored_200", payload: large, acceptRanges: true, wantRangeTried: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var rangeReqs atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Range") != "" {
+					rangeReqs.Add(1)
+					if tc.rejectStatus != 0 {
+						http.Error(w, "rejected", tc.rejectStatus)
+						return
+					}
+				}
+				if tc.acceptRanges {
+					w.Header().Set("Accept-Ranges", "bytes")
+				}
+				if !tc.chunked {
+					w.Header().Set("Content-Length", fmt.Sprintf("%d", len(tc.payload)))
+				}
+				w.WriteHeader(http.StatusOK)
+				if tc.chunked {
+					w.(http.Flusher).Flush()
+				}
+				_, _ = w.Write(tc.payload)
+			}))
+			defer srv.Close()
+
+			store, err := blobstore.NewLocal(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			im := New(store, srv.URL)
+			im.rangeThreshold = 2 * chunkSize
+			im.rangeChunkSize = chunkSize
+			im.rangeConcurrency = 4
+
+			sha := shaHex(tc.payload)
+			if _, err := im.EnsureBlob(t.Context(), sha, srv.URL+"/file.bin"); err != nil {
+				t.Fatal(err)
+			}
+			n, err := im.Wait(t.Context(), sha)
+			if err != nil {
+				t.Fatalf("Wait: %v", err)
+			}
+			if n != int64(len(tc.payload)) {
+				t.Fatalf("imported %d bytes, want %d", n, len(tc.payload))
+			}
+			if got := rangeReqs.Load() > 0; got != tc.wantRangeTried {
+				t.Errorf("range requests sent = %d, wantRangeTried = %v", rangeReqs.Load(), tc.wantRangeTried)
+			}
+			if got := readStoredBlob(t, store, sha); !bytes.Equal(got, tc.payload) {
+				t.Errorf("stored bytes differ from payload")
+			}
+		})
+	}
+}
+
+func TestFetchRangeChunkFailureCancelsSiblings(t *testing.T) {
+	const chunkSize = 4 << 10
+	payload := makePattern(4 * chunkSize)
+	sha := shaHex(payload)
+
+	var (
+		slowStarted   = make(chan struct{})
+		slowCancelled = make(chan struct{})
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Range") {
+		case fmt.Sprintf("bytes=%d-%d", chunkSize, 2*chunkSize-1):
+			close(slowStarted)
+			<-r.Context().Done()
+			close(slowCancelled)
+			return
+		case fmt.Sprintf("bytes=%d-%d", 2*chunkSize, 3*chunkSize-1):
+			select {
+			case <-slowStarted:
+			case <-r.Context().Done():
+				return
+			}
+			http.Error(w, "chunk failed", http.StatusInternalServerError)
+			return
+		}
+		http.ServeContent(w, r, "weights.safetensors", time.Time{}, bytes.NewReader(payload))
+	}))
+	defer srv.Close()
+
+	store, err := blobstore.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	im := New(store, srv.URL)
+	im.rangeThreshold = 2 * chunkSize
+	im.rangeChunkSize = chunkSize
+	im.rangeConcurrency = 3
+
+	if _, err := im.EnsureBlob(t.Context(), sha, srv.URL+"/weights.safetensors"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = im.Wait(t.Context(), sha)
+	if err == nil || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("Wait err = %v, want 500 error", err)
+	}
+	select {
+	case <-slowCancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight sibling range request was not cancelled after chunk error")
+	}
+	if st, _, err := im.Stat(t.Context(), sha); err != nil || st != Absent {
+		t.Errorf("Stat after failure = (%v, %v), want (Absent, nil)", st, err)
+	}
+}
+
+func TestValidContentRange(t *testing.T) {
+	for header, want := range map[string]bool{
+		"bytes 0-9/100": true,
+		"BYTES 0-9/100": true,
+		"Bytes 0-9/*":   true,
+		"items 0-9/100": false,
+		"bytes 0-8/100": false,
+		"bytes 0-9/101": false,
+		"bytes0-9/100":  false,
+		"":              false,
+	} {
+		if got := validContentRange(header, 0, 9, 100); got != want {
+			t.Errorf("validContentRange(%q) = %v, want %v", header, got, want)
 		}
 	}
 }
