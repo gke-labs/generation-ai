@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Callable, Sequence
 import math
 import sys
@@ -24,6 +25,7 @@ from typing import Any, Protocol, cast
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 __all__ = ["CausalLM", "StaticCache", "WhileLoopDecoder", "WhileLoopGenerator", "resolve_compile_mode", "trim_eos"]
 
@@ -174,6 +176,18 @@ class WhileLoopDecoder(nn.Module):
         return final_tokens
 
 
+def _normalize_prompt_buckets(prompt_buckets: Sequence[int], max_prompt_len: int) -> tuple[int, ...]:
+    raw = tuple(int(bucket) for bucket in prompt_buckets)
+    if not raw:
+        raise ValueError("prompt_buckets must not be empty")
+    if any(bucket < 1 for bucket in raw):
+        raise ValueError(f"prompt_buckets values must be >= 1, got {raw}")
+    valid = tuple(bucket for bucket in sorted(set(raw)) if bucket <= max_prompt_len)
+    if not valid:
+        raise ValueError(f"no prompt_buckets fit max_prompt_len ({max_prompt_len}); got {raw}")
+    return valid
+
+
 class WhileLoopGenerator:
     """Compiles a WhileLoopDecoder and caches sampling tensors to avoid recompilations."""
 
@@ -181,6 +195,7 @@ class WhileLoopGenerator:
         self, model: CausalLM, max_new_tokens: int, eos_token_ids: Sequence[int] = (), *, cache: StaticCache | None = None,
         batch_size: int | None = None, max_cache_len: int | None = None, pad_token_id: int | None = None,
         reset_cache: bool = True, compile: bool = True, compile_mode: str | None = None, device: torch.device | None = None,
+        prompt_buckets: Sequence[int] | None = None,
     ) -> None:
         if cache is None:
             if batch_size is None or max_cache_len is None:
@@ -195,6 +210,11 @@ class WhileLoopGenerator:
         self.decoder = WhileLoopDecoder(
             model, resolved_cache, max_new_tokens, eos_token_ids, pad_token_id=pad_token_id, reset_cache=reset_cache, device=self.device
         )
+        self.prompt_buckets: tuple[int, ...] | None = (
+            _normalize_prompt_buckets(prompt_buckets, max(0, resolved_cache.max_cache_len - max_new_tokens + 1))
+            if prompt_buckets is not None
+            else None
+        )
         self.compile_mode = compile_mode if compile_mode is not None else resolve_compile_mode(self.device)
         self._mark_cudagraph_step = compile and self.device.type == "cuda"
         self._clone_cudagraph_out = self._mark_cudagraph_step and self.compile_mode == "reduce-overhead"
@@ -206,6 +226,34 @@ class WhileLoopGenerator:
         self._sample_false = torch.tensor(False, dtype=torch.bool, device=self.device)
         self._sample_true = torch.tensor(True, dtype=torch.bool, device=self.device)
         self._temp_tensors: dict[float, torch.Tensor] = {}
+
+    def _bucket_prompt(
+        self, prompt_ids: torch.Tensor, attention_mask: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.prompt_buckets is not None
+        if prompt_ids.ndim != 2 or prompt_ids.shape[0] < 1 or prompt_ids.shape[1] < 1:
+            raise ValueError(f"prompt_ids must have shape [B, P] with B >= 1 and P >= 1, got {tuple(prompt_ids.shape)}")
+        bsz, prompt_len = prompt_ids.shape
+        if attention_mask is not None and tuple(attention_mask.shape) != (bsz, prompt_len):
+            raise ValueError(f"attention_mask shape {tuple(attention_mask.shape)} must match prompt_ids {(bsz, prompt_len)}")
+        idx = bisect_left(self.prompt_buckets, prompt_len)
+        if idx >= len(self.prompt_buckets):
+            raise ValueError(
+                f"prompt length {prompt_len} exceeds largest valid prompt bucket {self.prompt_buckets[-1]} "
+                f"(valid buckets: {self.prompt_buckets})"
+            )
+        pad_len = self.prompt_buckets[idx] - prompt_len
+        mask_bool = (
+            torch.ones((bsz, prompt_len), dtype=torch.bool, device=prompt_ids.device)
+            if attention_mask is None
+            else attention_mask.bool()
+        )
+        if pad_len > 0:
+            return (
+                F.pad(prompt_ids, (pad_len, 0), value=self.decoder.pad_token_id),
+                F.pad(mask_bool, (pad_len, 0), value=False),
+            )
+        return prompt_ids.contiguous(), mask_bool.contiguous()
 
     def _temperature_tensor(self, temperature: float) -> torch.Tensor:
         if not math.isfinite(temperature) or temperature < 0.0:
@@ -225,6 +273,8 @@ class WhileLoopGenerator:
         sample_tensor = self._sample_true if do_sample else self._sample_false
         temp_tensor = self._temperature_tensor(temperature)
         with torch.no_grad():
+            if self.prompt_buckets is not None:
+                prompt_ids, attention_mask = self._bucket_prompt(prompt_ids, attention_mask)
             if self._mark_cudagraph_step:
                 torch.compiler.cudagraph_mark_step_begin()
             out = (

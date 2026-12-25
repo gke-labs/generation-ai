@@ -453,6 +453,92 @@ class GenerateTest(unittest.TestCase):
         self.assertIsNot(out_cuda, fixed_out)
         self.assertTrue(torch.equal(out_cuda, fixed_out))
 
+    def test_prompt_bucketing_reuses_compiled_graph_and_matches_unbucketed(self) -> None:
+        model = _tiny_qwen25(seed=29)
+        max_new, max_cache = 6, 20
+        captured_graphs: list[torch.fx.GraphModule] = []
+
+        def _capture_backend(gm: torch.fx.GraphModule, example_inputs: list[Any]) -> Callable[..., Any]:
+            del example_inputs
+            captured_graphs.append(gm)
+            return gm.forward
+
+        # Drop buckets above max_cache - max_new + 1 (= 15) and sort unique entries.
+        bucketed = generate.WhileLoopGenerator(
+            model,
+            max_new_tokens=max_new,
+            eos_token_ids=(),
+            batch_size=2,
+            max_cache_len=max_cache,
+            pad_token_id=2,
+            compile=False,
+            prompt_buckets=(12, 6, 12, 32),
+        )
+        self.assertEqual(bucketed.prompt_buckets, (6, 12))
+        setattr(
+            bucketed,
+            "_runner",
+            cast(
+                Callable[..., torch.Tensor],
+                torch.compile(bucketed.decoder, backend=_capture_backend, fullgraph=True, dynamic=False),
+            ),
+        )
+        unbucketed = generate.WhileLoopGenerator(
+            model, max_new_tokens=max_new, eos_token_ids=(), batch_size=2, max_cache_len=max_cache, compile=False
+        )
+
+        # Variable-length prompts in bucket 6 (len 3, 5, exact 6, and pre-masked len 5) compile once.
+        p3 = torch.tensor([[3, 12, 25], [5, 18, 9]], dtype=torch.long)
+        p5 = torch.tensor([[3, 12, 25, 7, 1], [5, 18, 9, 41, 2]], dtype=torch.long)
+        p6 = torch.tensor([[3, 12, 25, 7, 1, 14], [5, 18, 9, 41, 2, 19]], dtype=torch.long)
+        masked_p5 = torch.tensor([[0, 0, 12, 25, 7], [5, 18, 9, 41, 2]], dtype=torch.long)
+        mask5 = torch.tensor([[0, 0, 1, 1, 1], [1, 1, 1, 1, 1]], dtype=torch.long)
+
+        for prompt, mask in ((p3, None), (p5, None), (p6, None), (masked_p5, mask5)):
+            got = bucketed.generate(prompt, attention_mask=mask, do_sample=False)
+            ref = unbucketed.generate(prompt, attention_mask=mask, do_sample=False)
+            self.assertTrue(torch.equal(got, ref))
+        self.assertEqual(len(captured_graphs), 1)
+
+        # Crossing into bucket 12 compiles a second graph and reuses it across lengths 9 and 11.
+        p9 = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9], [9, 8, 7, 6, 5, 4, 3, 2, 1]], dtype=torch.long)
+        p11 = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], [9, 8, 7, 6, 5, 4, 3, 2, 1, 12, 13]], dtype=torch.long)
+        for prompt in (p9, p11):
+            self.assertTrue(torch.equal(bucketed.generate(prompt), unbucketed.generate(prompt)))
+        self.assertEqual(len(captured_graphs), 2)
+
+        # Real torch.compile path matches unbucketed output bit-for-bit as well.
+        compiled_bucketed = generate.WhileLoopGenerator(
+            model, max_new_tokens=max_new, batch_size=2, max_cache_len=max_cache, compile=True, prompt_buckets=(6, 12)
+        )
+        self.assertTrue(torch.equal(compiled_bucketed.generate(p3), unbucketed.generate(p3)))
+        self.assertTrue(
+            torch.equal(
+                compiled_bucketed.generate(masked_p5, attention_mask=mask5),
+                unbucketed.generate(masked_p5, attention_mask=mask5),
+            )
+        )
+
+    def test_prompt_bucketing_validation(self) -> None:
+        model = _tiny_qwen25(seed=31)
+        with self.assertRaisesRegex(ValueError, "must not be empty"):
+            generate.WhileLoopGenerator(model, max_new_tokens=4, batch_size=1, max_cache_len=16, compile=False, prompt_buckets=())
+        with self.assertRaisesRegex(ValueError, ">= 1"):
+            generate.WhileLoopGenerator(model, max_new_tokens=4, batch_size=1, max_cache_len=16, compile=False, prompt_buckets=(0, 8))
+        with self.assertRaisesRegex(ValueError, "fit max_prompt_len"):
+            generate.WhileLoopGenerator(model, max_new_tokens=4, batch_size=1, max_cache_len=16, compile=False, prompt_buckets=(16, 32))
+
+        gen = generate.WhileLoopGenerator(
+            model, max_new_tokens=4, batch_size=1, max_cache_len=16, compile=False, prompt_buckets=(4, 8, 32)
+        )
+        self.assertEqual(gen.prompt_buckets, (4, 8))
+        with self.assertRaisesRegex(ValueError, "exceeds largest valid prompt bucket 8"):
+            gen.generate(torch.ones((1, 9), dtype=torch.long))
+        with self.assertRaisesRegex(ValueError, "prompt_ids"):
+            gen.generate(torch.empty((1, 0), dtype=torch.long))
+        with self.assertRaisesRegex(ValueError, "attention_mask shape"):
+            gen.generate(torch.ones((1, 5), dtype=torch.long), attention_mask=torch.ones((1, 4), dtype=torch.long))
+
 
 if __name__ == "__main__":
     unittest.main()
