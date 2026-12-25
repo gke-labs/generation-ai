@@ -551,7 +551,7 @@ func probeDevice(p *pb.Probe) string {
 		if strings.Contains(gpu, "tpu") {
 			return "tpu"
 		}
-		if strings.Contains(gpu, "apple") || strings.Contains(gpu, "m4") {
+		if strings.Contains(gpu, "apple") || strings.Contains(gpu, "mps") || strings.Contains(gpu, "m4 pro") {
 			return "mps"
 		}
 		return "cuda"

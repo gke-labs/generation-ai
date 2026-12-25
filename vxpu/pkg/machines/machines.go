@@ -770,10 +770,13 @@ func ParseAccelerator(raw string) (AcceleratorSpec, bool) {
 		}, true
 	}
 	if isMPSLabel(label) {
+		if hasTopo {
+			return AcceleratorSpec{}, false
+		}
 		var memGB float64
 		if m, ok := lookupCatalog(label); ok && m.GPU != nil {
 			memGB = float64(m.GPU.MemoryBytes) / float64(int64(1)<<30)
-		} else if isM4Pro(label) {
+		} else if isExplicitM4Pro(label) {
 			if m := catalog.Machines["mac-m4-pro"]; m != nil && m.GPU != nil {
 				memGB = float64(m.GPU.MemoryBytes) / float64(int64(1)<<30)
 			}
@@ -793,6 +796,10 @@ func ParseAccelerator(raw string) (AcceleratorSpec, bool) {
 		Hosts:    1,
 		MemoryGB: acceleratorMemoryGB[label],
 	}, true
+}
+
+func isExplicitM4Pro(label string) bool {
+	return strings.Contains(label, "m4-pro") || strings.Contains(label, "m4 pro")
 }
 
 func isMPSLabel(label string) bool {

@@ -867,3 +867,28 @@ func TestLookupCardMemoryBytes(t *testing.T) {
 		}
 	}
 }
+
+func TestParseAcceleratorMPS(t *testing.T) {
+	for _, tc := range []struct {
+		raw        string
+		wantOK     bool
+		wantDevice string
+		wantMemGB  float64
+	}{
+		{"mac-m4-pro", true, "mps", 48},
+		{"m4-pro", true, "mps", 48},
+		{"apple-m4-pro", true, "mps", 48},
+		{"apple-m4", true, "mps", 0},
+		{"apple-m4-max", true, "mps", 0},
+		{"apple-m4-ultra", true, "mps", 0},
+		{"mps", true, "mps", 0},
+		{"mps:2x2", false, "", 0},
+		{"mps:garbage", false, "", 0},
+	} {
+		spec, ok := ParseAccelerator(tc.raw)
+		if ok != tc.wantOK || spec.Device != tc.wantDevice || spec.MemoryGB != tc.wantMemGB {
+			t.Errorf("ParseAccelerator(%q) = (%+v, %v), want (Device=%q MemoryGB=%g, %v)",
+				tc.raw, spec, ok, tc.wantDevice, tc.wantMemGB, tc.wantOK)
+		}
+	}
+}

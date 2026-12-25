@@ -246,6 +246,7 @@ def _cuda_device_properties(device: torch.device) -> worker_pb2.DeviceProperties
     )
 
 
+@functools.lru_cache(maxsize=1)
 def _mps_device_name() -> str:
     """Returns the Apple Silicon GPU name on macOS, or a generic Apple MPS label."""
     if platform.system() == "Darwin":
@@ -9873,12 +9874,14 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         if torchtpu_runtime.should_use_torch_tpu(spec) or (
             not spec
             and not torch.cuda.is_available()
+            and not _mps_is_available()
             and torchtpu_runtime.is_torch_tpu_available()
         ):
             return torchtpu_runtime.format_tpu_device_name(spec)
         if xla_runtime.is_xla_device_name(spec) or (
             not spec
             and not torch.cuda.is_available()
+            and not _mps_is_available()
             and xla_runtime.is_torch_xla_available()
         ):
             return xla_runtime.format_xla_device_name(spec)
