@@ -119,12 +119,13 @@ def validate_fp4_indexed_matvec_args(
 def active_bytes(args: tuple[Any, ...], out: Any) -> int:
     """Computes active HBM bytes read and written for vxpu::fp4_indexed_matvec."""
     x, packed_weight, scale, expert_indices = args
+    num_experts = int(packed_weight.shape[0])
     if expert_indices.numel() > 0:
         torch_mod: Any = torch
-        n_active = int(torch_mod.unique(expert_indices).numel())
+        clamped = expert_indices.clamp(0, num_experts - 1)
+        n_active = int(torch_mod.unique(clamped).numel())
     else:
         n_active = 0
-    num_experts = int(packed_weight.shape[0])
     per_expert = (
         (packed_weight.numel() // num_experts) * packed_weight.element_size()
         + (scale.numel() // num_experts) * scale.element_size()

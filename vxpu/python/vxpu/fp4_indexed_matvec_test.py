@@ -101,6 +101,12 @@ class FP4IndexedMatvecTest(unittest.TestCase):
         expected = x.numel() * 2 + dup_idx.numel() * 8 + want.numel() * 2 + 3 * per_expert
         self.assertEqual(ab, expected)
 
+        # Out-of-range indices clamp to [0, E - 1] before counting unique active experts (here {0, 15}).
+        oob_idx = torch.tensor([[-3, -1, 0, 16, 42, 99]], dtype=torch.int64)
+        ab_oob = op_mod.active_bytes((x, w, s, oob_idx), want)
+        expected_oob = x.numel() * 2 + oob_idx.numel() * 8 + want.numel() * 2 + 2 * per_expert
+        self.assertEqual(ab_oob, expected_oob)
+
     def test_reference_cpu_parity_across_dtypes_ranks_block_sizes_and_edge_cases(self) -> None:
         cases = (
             "1x256->192 e=16 k=6",
