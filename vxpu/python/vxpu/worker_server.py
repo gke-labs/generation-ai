@@ -80,6 +80,7 @@ from . import (
     speculative_loop,
     stream_exec,
     torchtpu_runtime,
+    tp_runtime,
     worker_memory,
     worker_pb2,
     worker_pb2_grpc,
@@ -280,7 +281,7 @@ def _is_op_overload(obj: object) -> TypeGuard[_OpOverload]:
     return isinstance(obj, torch._ops.OpOverload)  # pyright: ignore[reportPrivateUsage]
 
 
-_NON_REMAT_VXPU_OPS: frozenset[str] = frozenset({"allreduce"})
+_NON_REMAT_VXPU_OPS: frozenset[str] = frozenset({"allreduce", "tp_all_reduce_sum"})
 _NONDET_TAGS: frozenset[object] = frozenset({
     torch.Tag.nondeterministic_seeded,
     torch.Tag.nondeterministic_bitwise,
@@ -8240,7 +8241,10 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         inductor_cache_dir: str = "",
         xla_cache_dir: str = "",
         torchtpu_cache_dir: str = "",
+        tp_config: tp_runtime.TPConfig | None = None,
     ) -> None:
+        if tp_config is not None:
+            tp_runtime.configure(tp_config)
         self._default_device_spec: str = default_device
         self._default_device_resolved: torch.device | None = None
         self._keep_alive_s: int = keep_alive_s
@@ -8405,6 +8409,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     freed_devices.setdefault(session.device.type, session.device)
                 session.stats.clear()
         self._memory.close()
+        tp_runtime.destroy()
         if freed_devices:
             for dev in freed_devices.values():
                 _release_device_memory(dev)
@@ -10386,6 +10391,7 @@ def create_server(
     inductor_cache_dir: str = "",
     xla_cache_dir: str = "",
     torchtpu_cache_dir: str = "",
+    tp_config: tp_runtime.TPConfig | None = None,
 ) -> tuple[grpc.Server, TensorWorkerServicer]:
     """Creates a configured gRPC server with the TensorWorker and Health services."""
     servicer = TensorWorkerServicer(
@@ -10399,6 +10405,7 @@ def create_server(
         inductor_cache_dir=inductor_cache_dir,
         xla_cache_dir=xla_cache_dir,
         torchtpu_cache_dir=torchtpu_cache_dir,
+        tp_config=tp_config,
     )
     server = mtls.new_grpc_server(max_workers, MAX_MESSAGE_BYTES, server_mtls)
     register_tensor_worker_servicer(servicer, server)
