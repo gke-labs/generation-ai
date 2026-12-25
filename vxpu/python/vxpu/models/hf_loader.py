@@ -71,6 +71,7 @@ _MODELSTORE_FALLBACK_CODES: frozenset[str] = frozenset({
     "FAILED_PRECONDITION", "UNIMPLEMENTED", "NOT_FOUND", "INVALID_ARGUMENT", "UNAVAILABLE",
 })
 _DEEPSEEK_V2_SPEC = ("deepseek_v2", "DeepSeekV2Config", "load_deepseek_v2_from_hf")
+_DEEPSEEK_V41_SPEC = ("deepseek_v41", "DeepSeekV41Config", "load_deepseek_v41_from_hf")
 _GEMMA4_SPEC = ("gemma4", "Gemma4Config", "load_gemma4_from_hf")
 _LLAMA_SPEC = ("llama", "LlamaConfig", "load_llama_from_hf")
 _MUSE_GLIMMER_SPEC = ("muse_glimmer", "MuseGlimmerConfig", "load_muse_glimmer_from_hf")
@@ -79,6 +80,7 @@ _QWEN3_SPEC = ("qwen3", "Qwen3Config", "load_qwen3_from_hf")
 _QWEN4_SPEC = ("qwen4", "Qwen4Config", "load_qwen4_from_hf")
 _MODEL_DISPATCH: dict[str, tuple[str, str, str]] = {
     "deepseek_v2": _DEEPSEEK_V2_SPEC,
+    "deepseek_v41": _DEEPSEEK_V41_SPEC, "deepseek_v41_text": _DEEPSEEK_V41_SPEC,
     "gemma4": _GEMMA4_SPEC, "gemma4_text": _GEMMA4_SPEC,
     "llama": _LLAMA_SPEC, "mistral": _LLAMA_SPEC,
     "muse_glimmer": _MUSE_GLIMMER_SPEC, "muse_glimmer_text": _MUSE_GLIMMER_SPEC,
@@ -89,6 +91,7 @@ _MODEL_DISPATCH: dict[str, tuple[str, str, str]] = {
 }
 _CONFIG_MODEL_TYPES: dict[str, str] = {
     "DeepSeekV2Config": "deepseek_v2",
+    "DeepSeekV41Config": "deepseek_v41_text",
     "Gemma4Config": "gemma4_text",
     "LlamaConfig": "llama",
     "MuseGlimmerConfig": "muse_glimmer_text",
@@ -498,6 +501,12 @@ def _load_configs(
         loaded_cfg, loaded_bytes = _read_json("config.json", required=True)
         assert loaded_cfg is not None and loaded_bytes is not None
         cfg_dict, cfg_bytes = loaded_cfg, loaded_bytes
+        if is_local and "text_config" not in cfg_dict and "hidden_size" not in cfg_dict and "dim" not in cfg_dict:
+            args_dict, _ = _read_json("model_args.json", required=False)
+            if args_dict is not None:
+                merged = dict(args_dict)
+                merged.update(cfg_dict)
+                cfg_dict = merged
     if generation_config is not None:
         gen_dict: dict[str, Any] | None = dict(generation_config)
         gen_bytes: bytes | None = json.dumps(gen_dict, indent=2).encode("utf-8")
