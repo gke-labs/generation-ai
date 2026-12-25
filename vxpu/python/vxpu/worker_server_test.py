@@ -10860,6 +10860,73 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         )
         self.assertEqual(spec_fn.host_bound_handles, frozenset({10}))
 
+    def test_op_graph_module_graph_breaks_around_host_embedding(self) -> None:
+        self.addCleanup(torch.compiler.reset)
+        req = worker_pb2.DefineFunctionRequest(
+            name="host_embed_graph_break",
+            num_inputs=2,  # slot 0=indices, slot 1=weight
+            ops=[
+                worker_pb2.FunctionOp(
+                    op="aten.unsqueeze.default",
+                    args=[worker_pb2.OpArg(value_slot=0), worker_pb2.OpArg(int_val=0)],
+                ),
+                worker_pb2.FunctionOp(
+                    op="vxpu.host_embedding.default",
+                    args=[
+                        worker_pb2.OpArg(value_slot=1),
+                        worker_pb2.OpArg(value_slot=2),
+                        worker_pb2.OpArg(int_val=0),
+                    ],
+                ),
+                worker_pb2.FunctionOp(
+                    op="aten.add.Scalar",
+                    args=[worker_pb2.OpArg(value_slot=3), worker_pb2.OpArg(float_val=1.0)],
+                ),
+            ],
+            output_slots=[4],
+        )
+        fn = worker_server.compile_function(req, torch.device("cpu"))
+        module = worker_server._build_op_graph_module(fn)  # pyright: ignore[reportPrivateUsage]
+
+        captured: list[torch.fx.GraphModule] = []
+
+        def capturing_backend(gm: torch.fx.GraphModule, _ex: object) -> Callable[..., object]:
+            captured.append(gm)
+            return gm.forward
+
+        gen = torch.Generator().manual_seed(0)
+        weight = torch.randn(16, 8, generator=gen, dtype=torch.float32)
+        indices = torch.tensor([0, 3, 7, 15], dtype=torch.int64)
+        expected = torch.ops.aten.embedding.default(weight, indices.unsqueeze(0), 0) + 1.0
+
+        compiled = torch.compile(module, backend=capturing_backend)
+        got = compiled(indices, weight)
+        assert isinstance(got, tuple) and isinstance(got[0], torch.Tensor)
+        self.assertTrue(torch.equal(got[0], expected))
+
+        self.assertEqual(len(captured), 2)
+        targets = [
+            [n.target for n in gm.graph.nodes if n.op == "call_function"]
+            for gm in captured
+        ]
+        self.assertEqual(targets[0], [torch.ops.aten.unsqueeze.default])
+        self.assertEqual(targets[1], [torch.ops.aten.add.Scalar])
+        for graph_targets in targets:
+            self.assertNotIn(torch.ops.vxpu.host_embedding.default, graph_targets)
+            self.assertNotIn(
+                worker_server._call_host_embedding_eager,  # pyright: ignore[reportPrivateUsage]
+                graph_targets,
+            )
+
+        compiled_inductor = torch.compile(
+            worker_server._build_op_graph_module(fn),  # pyright: ignore[reportPrivateUsage]
+            backend="inductor",
+            fullgraph=False,
+        )
+        got_inductor = compiled_inductor(indices, weight)
+        assert isinstance(got_inductor, tuple) and isinstance(got_inductor[0], torch.Tensor)
+        self.assertTrue(torch.equal(got_inductor[0], expected))
+
 
 @unittest.skipUnless(_has_torch, "requires torch")
 class TestWorkerServicerXLA(unittest.TestCase):

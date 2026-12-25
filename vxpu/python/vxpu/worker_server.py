@@ -6676,6 +6676,31 @@ def _emit_fx_while_loop(
         nodes.append(graph.call_function(operator.getitem, args=(loop_node, out_offset + offset)))
 
 
+class _CompilerDisable(Protocol):
+    def __call__(self, fn: _T, *, reason: str = ...) -> _T: ...
+
+
+def _host_embedding_eager_impl(
+    weight: torch.Tensor,
+    indices: torch.Tensor,
+    padding_idx: int = -1,
+    scale_grad_by_freq: bool = False,
+    sparse: bool = False,
+) -> torch.Tensor:
+    """Executes vxpu::host_embedding eagerly so TorchDynamo graph-breaks around it."""
+    out: torch.Tensor = torch.ops.vxpu.host_embedding.default(
+        weight, indices, padding_idx, scale_grad_by_freq, sparse
+    )
+    return out
+
+
+_disable_compiler: _CompilerDisable = getattr(torch.compiler, "disable")
+_call_host_embedding_eager = _disable_compiler(
+    _host_embedding_eager_impl,
+    reason="vxpu::host_embedding runs eagerly on host CPU",
+)
+
+
 def _build_fx_graph_module(
     fn: _CompiledFunction,
     *,
@@ -6716,6 +6741,9 @@ def _build_fx_graph_module(
             fx_kwargs = {
                 ("shape" if k == "size" else k): _arg_to_fx(v, nodes) for k, v in op.kwargs
             }
+        elif op.op_name == "vxpu.host_embedding.default":
+            fx_fn = _call_host_embedding_eager
+            fx_kwargs = {k: _arg_to_fx(v, nodes) for k, v in op.kwargs}
         else:
             fx_fn = op_fn
             fx_kwargs = {k: _arg_to_fx(v, nodes) for k, v in op.kwargs}

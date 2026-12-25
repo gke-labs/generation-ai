@@ -2242,6 +2242,7 @@ def _host_embedding_fake(
     return indices.new_empty((*indices.shape, weight.shape[1]), dtype=weight.dtype)
 
 
+torch._dynamo.disallow_in_graph(torch.ops.vxpu.host_embedding)
 torch._dynamo.disallow_in_graph(torch.ops.vxpu.host_embedding.default)
 
 kernels.discover()
