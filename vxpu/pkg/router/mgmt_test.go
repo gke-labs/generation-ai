@@ -1851,3 +1851,47 @@ func TestMgmtIndexWorkerStatusAndGracefulDegradation(t *testing.T) {
 		}
 	}
 }
+
+func TestMgmtIndexFunctionHealthAndBadPlanLink(t *testing.T) {
+	worker := newFakeTensorWorker()
+	worker.statsResp["sess-health"] = &pb.GetSessionStatsResponse{
+		SessionId: "sess-health", Device: "cuda:0", LiveFunctions: 2,
+		Functions: []*pb.FunctionStatsInfo{
+			{Handle: 1, Name: "fast_decode", CallCount: 12, WarmCallCount: 10, WarmMeanMs: 6.25, CompileStatus: pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_COMPILED, CompileBackend: "inductor"},
+			{Handle: 2, Name: "slow_decode", CallCount: 12, WarmCallCount: 10, WarmMeanMs: 25.0, CompileStatus: pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_COMPILED, CompileBackend: "inductor"},
+		},
+	}
+	workerAddr := startFakeWorkerServer(t, worker)
+
+	s, _ := newTestMgmtServer(t)
+	now := time.Now()
+	s.workerSessions.Put("sess-health", newWorkerSession(workerAddr, "10.0.0.1", "vxpu-worker-0", "cuda:0", time.Hour, now, now))
+	for _, entry := range []struct {
+		handle uint64
+		name   string
+	}{{1, "fast_decode"}, {2, "slow_decode"}} {
+		s.functionPlans.Put(functionPlanKey{sessionID: "sess-health", handle: entry.handle}, DefinedFunctionPlan{
+			Name: entry.name, Accelerator: "NVIDIA L4",
+			Roofline: FunctionRoofline{PredictedMinMs: 5.0, HBMBytes: 1_500_000_000, Bottleneck: RooflineBottleneckMemory},
+		})
+	}
+
+	rec := httptest.NewRecorder()
+	s.ManagementHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / HTML status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"Function Health", "fast_decode", "slow_decode", "cuda:0", "compiled",
+		"5.00 ms", "6.25 ms", "80.0%", "25.00 ms", "20.0%", "healthy",
+		"https://github.com/gke-labs/generation-ai/issues/new?labels=BADPLAN", "Report BADPLAN: slow_decode",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET / HTML missing %q", want)
+		}
+	}
+	if strings.Contains(body, "Report BADPLAN: fast_decode") {
+		t.Errorf("GET / HTML unexpectedly rendered Report BADPLAN link for healthy function fast_decode")
+	}
+}
