@@ -495,6 +495,51 @@ class BenchmarkTest(unittest.TestCase):
             self.assertTrue(report["passed"])
             self.assertEqual(report["accuracy"]["exact_match_pct"], 100.0)
 
+    def test_badplan_report_on_eager_fallback_and_low_roofline(self) -> None:
+        from vxpu import remote
+
+        def make_stats(device: str, fn: remote.FunctionStats) -> remote.SessionStats:
+            return remote.SessionStats(session_id="private-sid", device=device, live_tensors=4, live_functions=1, tiers=(), functions=(fn,))
+
+        model = _build_tiny_model(seed=17)
+        prompt = torch.tensor([[3, 7, 11, 15]], dtype=torch.long)
+        cpu = torch.device("cpu")
+        trace = benchmark.record_golden(model, prompt, num_steps=4, device=cpu, top_k=5)
+
+        healthy_stats = make_stats(
+            "cuda:0",
+            remote.FunctionStats(handle=1, name="decode_step", call_count=8, total_ms=32.0, mean_ms=4.0, last_ms=4.0, freed=False, compile_ms=12.0, warm_call_count=6, warm_mean_ms=4.0, compile_status="compiled", compile_backend="inductor"),
+        )
+        healthy = benchmark.replay_benchmark(model, trace, device=cpu, warmup_steps=1, hbm_gbps=1e-6, session_stats=healthy_stats)
+        self.assertIsNone(healthy["badplan"])
+        self.assertEqual(healthy["perf"]["worker_functions"][0]["compile_status"], "compiled")
+
+        secret_err = "compile failed on secret-pod.default.svc.cluster.local 10.128.0.4:50052 projects/private-proj gke_private-cluster"
+        fb_stats = make_stats(
+            "tpu:0",
+            remote.FunctionStats(handle=2, name="decode_step", call_count=8, total_ms=64.0, mean_ms=8.0, last_ms=8.0, freed=False, compile_status="eager_fallback", compile_backend="tpu", compile_error=secret_err),
+        )
+        bp = benchmark.replay_benchmark(model, trace, device=cpu, warmup_steps=1, hbm_gbps=1e-6, session_stats=fb_stats)["badplan"]
+        assert bp is not None
+        self.assertEqual(bp["reasons"], ["eager_fallback"])
+        self.assertEqual(bp["eager_fallback_functions"], ["decode_step"])
+        self.assertIn("## BADPLAN Diagnostic", bp["markdown"])
+        self.assertIn("`decode_step` (`tpu`)", bp["markdown"])
+        self.assertIn("<redacted>", bp["markdown"])
+        for secret in ("private-sid", "secret-pod", "cluster.local", "10.128.0.4", "private-proj", "gke_private-cluster"):
+            self.assertNotIn(secret, bp["markdown"])
+
+        low_report = benchmark.replay_benchmark(model, trace, device=cpu, warmup_steps=1, hbm_gbps=10000.0, session_stats=healthy_stats, badplan_min_roofline_pct=40.0)
+        low_bp = low_report["badplan"]
+        assert low_bp is not None and low_bp["roofline_utilization_pct"] is not None
+        self.assertEqual(low_bp["reasons"], ["low_roofline_utilization"])
+        self.assertLess(low_bp["roofline_utilization_pct"], 40.0)
+        self.assertIn("Roofline:", low_bp["markdown"])
+        json.dumps(low_report, allow_nan=False)
+
+        suppressed = benchmark.replay_benchmark(model, trace, device=cpu, warmup_steps=1, hbm_gbps=10000.0, session_stats=healthy_stats, badplan_min_roofline_pct=0.0)
+        self.assertIsNone(suppressed["badplan"])
+
 
 if __name__ == "__main__":
     unittest.main()

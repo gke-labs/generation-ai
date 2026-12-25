@@ -25,17 +25,29 @@ import gzip
 import importlib
 import json
 import math
+import re
 import sys
 import time
-from typing import Any, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
 
 import torch
 import torch.nn as nn
 
 from .hf_loader import HF_DTYPES, PretrainedSession, load_pretrained
 
+if TYPE_CHECKING:
+    from vxpu.remote import SessionStats
+
 SCHEMA_VERSION: int = 1
 DEFAULT_VXPU_TIMEOUT_S: float = 600.0
+DEFAULT_BADPLAN_MIN_ROOFLINE_PCT: float = 40.0
+_BADPLAN_MAX_NAME_CHARS: int = 64
+_BADPLAN_MAX_ERROR_CHARS: int = 200
+_BADPLAN_PRIVATE_RE: re.Pattern[str] = re.compile(
+    r"\b(?:(?:projects|clusters)/[A-Za-z0-9_.-]+|gke_[A-Za-z0-9_-]+"
+    r"|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:cluster\.local|internal|localdomain)"
+    r"|(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?)\b"
+)
 _GAP_EDGES: tuple[tuple[float, str], ...] = (
     (0.01, "<0.01"), (0.05, "0.01-0.05"), (0.1, "0.05-0.1"),
     (0.25, "0.1-0.25"), (0.5, "0.25-0.5"), (1.0, "0.5-1.0"), (2.0, "1.0-2.0"),
@@ -109,6 +121,17 @@ class WorkerFunctionSummary(TypedDict):
     compile_ms: float
     warm_call_count: int
     warm_mean_ms: float
+    compile_status: str
+
+
+class BadPlanReport(TypedDict):
+    """Privacy-safe BADPLAN diagnostic attached when compile or roofline health degrades."""
+
+    reasons: list[str]
+    eager_fallback_functions: list[str]
+    roofline_utilization_pct: float | None
+    min_roofline_pct: float
+    markdown: str
 
 
 class AccuracyMetrics(TypedDict):
@@ -154,6 +177,7 @@ class ReplayReport(TypedDict):
     failures: list[str]
     perf: PerfMetrics
     accuracy: AccuracyMetrics
+    badplan: BadPlanReport | None
 
 
 @dataclass(frozen=True)
@@ -229,17 +253,61 @@ def _sync(device: torch.device) -> None:
         torch_vxpu.synchronize()
 
 
-def _worker_functions(device: torch.device) -> list[WorkerFunctionSummary]:
+def _sanitize_badplan_text(raw: str, max_chars: int) -> str:
+    collapsed = " ".join(_BADPLAN_PRIVATE_RE.sub("<redacted>", raw).split()).replace("`", "'")
+    return collapsed if len(collapsed) <= max_chars else collapsed[: max_chars - 3] + "..."
+
+
+def _active_session_stats(device: torch.device) -> SessionStats | None:
     if device.type != "vxpu":
-        return []
+        return None
     import torch_vxpu
 
-    if torch_vxpu.active_session() is None:
+    return None if torch_vxpu.active_session() is None else torch_vxpu.worker_stats()
+
+
+def _summarize_worker_functions(session_stats: SessionStats | None) -> list[WorkerFunctionSummary]:
+    if session_stats is None:
         return []
     return [
-        {"name": fn.name, "call_count": fn.call_count, "compile_ms": fn.compile_ms, "warm_call_count": fn.warm_call_count, "warm_mean_ms": fn.warm_mean_ms}
-        for fn in torch_vxpu.worker_stats().functions
+        {"name": fn.name, "call_count": fn.call_count, "compile_ms": fn.compile_ms, "warm_call_count": fn.warm_call_count, "warm_mean_ms": fn.warm_mean_ms, "compile_status": fn.compile_status}
+        for fn in session_stats.functions
     ]
+
+
+def build_badplan_report(
+    perf: PerfMetrics, session_stats: SessionStats | None, *, min_roofline_pct: float = DEFAULT_BADPLAN_MIN_ROOFLINE_PCT,
+) -> BadPlanReport | None:
+    """Builds a privacy-safe BADPLAN report on eager fallback or low roofline utilization."""
+    fallbacks = [fn for fn in session_stats.functions if fn.compile_status == "eager_fallback"] if session_stats is not None else []
+    roofline_pct = perf["roofline_utilization_pct"]
+    reasons = (["eager_fallback"] if fallbacks else []) + (["low_roofline_utilization"] if (roofline_pct is not None and roofline_pct < min_roofline_pct) else [])
+    if not reasons:
+        return None
+
+    fallback_names = [_sanitize_badplan_text(fn.name, _BADPLAN_MAX_NAME_CHARS) or "unnamed_function" for fn in fallbacks]
+    dev_label = _sanitize_badplan_text((session_stats.device if session_stats is not None and session_stats.device else perf["device"]), _BADPLAN_MAX_NAME_CHARS) or "unknown"
+    lines = [
+        "## BADPLAN Diagnostic",
+        "",
+        f"- **Reasons:** {', '.join(f'`{r}`' for r in reasons)}",
+        f"- **Device:** `{dev_label}` (compiled=`{perf['compiled']}`)",
+        f"- **Shape:** batch=`{perf['batch_size']}`, prompt_len=`{perf['prompt_len']}`, decode_steps=`{perf['decode_steps']}`",
+    ]
+    if perf["warm_decode_ms_per_step"] > 0.0:
+        lines.append(f"- **Decode latency:** {perf['warm_decode_ms_per_step']:.3f} ms/step ({perf['decode_tok_per_s']:.1f} tok/s)")
+    if roofline_pct is not None and perf["achieved_gbps"] is not None and perf["measured_hbm_gbps"] is not None:
+        lines.append(f"- **Roofline:** {roofline_pct:.1f}% utilization ({perf['achieved_gbps']:.1f} / {perf['measured_hbm_gbps']:.1f} GB/s, threshold {min_roofline_pct:.1f}%)")
+    if fallbacks:
+        lines.append("- **Eager fallback functions:**")
+        for name, fn in zip(fallback_names, fallbacks):
+            backend = _sanitize_badplan_text(fn.compile_backend, _BADPLAN_MAX_NAME_CHARS)
+            err = _sanitize_badplan_text(fn.compile_error, _BADPLAN_MAX_ERROR_CHARS)
+            lines.append(f"  - `{name}`" + (f" (`{backend}`)" if backend else "") + (f": `{err}`" if err else ""))
+    return {
+        "reasons": reasons, "eager_fallback_functions": fallback_names,
+        "roofline_utilization_pct": roofline_pct, "min_roofline_pct": min_roofline_pct, "markdown": "\n".join(lines) + "\n",
+    }
 
 
 def measure_hbm_bandwidth_gbps(
@@ -475,10 +543,13 @@ def replay_benchmark(
     model: CausalLM, trace: GoldenTrace, *, device: torch.device, compile_model: bool = False,
     compile_mode: str = "", max_steps: int = 0, warmup_steps: int = 3, num_buckets: int = 4,
     max_worst_mismatches: int = 10, hbm_gbps: float | None = None, thresholds: Thresholds | None = None,
+    session_stats: SessionStats | None = None, badplan_min_roofline_pct: float = DEFAULT_BADPLAN_MIN_ROOFLINE_PCT,
 ) -> ReplayReport:
     """Replays a GoldenTrace with teacher forcing and returns correctness and roofline metrics."""
     if max_steps < 0:
         raise ValueError(f"max_steps must be >= 0, got {max_steps}")
+    if not math.isfinite(badplan_min_roofline_pct) or badplan_min_roofline_pct < 0.0:
+        raise ValueError(f"badplan_min_roofline_pct must be a finite non-negative number, got {badplan_min_roofline_pct}")
     bsz, prompt_len = len(trace["input_ids"]), len(trace["input_ids"][0])
     steps = min(max_steps, len(trace["golden_tokens"][0])) if max_steps > 0 else len(trace["golden_tokens"][0])
     max_len = prompt_len + steps
@@ -512,16 +583,19 @@ def replay_benchmark(
     measured_bw = hbm_gbps if hbm_gbps is not None else measure_hbm_bandwidth_gbps(device)
     achieved_gbps = (active_bytes / (res.warm_decode_ms_per_step * 1e-3)) / 1e9 if res.warm_decode_ms_per_step > 0.0 else None
     roofline_pct = (achieved_gbps / measured_bw) * 100.0 if (achieved_gbps is not None and measured_bw is not None and measured_bw > 0.0) else None
+    stats = session_stats if session_stats is not None else _active_session_stats(device)
     perf: PerfMetrics = {
         "device": str(device), "compiled": compile_model, "batch_size": bsz, "prompt_len": prompt_len,
         "decode_steps": steps - 1, "warmup_steps": res.warmup_steps, "cold_prefill_ms": res.cold_prefill_ms,
         "warm_prefill_ms": res.warm_prefill_ms, "cold_decode_ms": res.cold_decode_ms,
         "warm_decode_ms_per_step": res.warm_decode_ms_per_step, "decode_tok_per_s": res.decode_tok_per_s,
         "active_weight_bytes": active_bytes, "measured_hbm_gbps": measured_bw,
-        "achieved_gbps": achieved_gbps, "roofline_utilization_pct": roofline_pct, "worker_functions": _worker_functions(device),
+        "achieved_gbps": achieved_gbps, "roofline_utilization_pct": roofline_pct,
+        "worker_functions": _summarize_worker_functions(stats),
     }
+    badplan = build_badplan_report(perf, stats, min_roofline_pct=badplan_min_roofline_pct)
     failures = check_thresholds(accuracy, thresholds) if thresholds is not None else []
-    return {"schema_version": SCHEMA_VERSION, "passed": not failures, "failures": failures, "perf": perf, "accuracy": accuracy}
+    return {"schema_version": SCHEMA_VERSION, "passed": not failures, "failures": failures, "perf": perf, "accuracy": accuracy, "badplan": badplan}
 
 
 def _parse_prompt_ids(spec: str) -> torch.Tensor:
@@ -566,6 +640,7 @@ def _build_parser() -> argparse.ArgumentParser:
             p.add_argument("--warmup-steps", type=int, default=3, help="Decode warmup steps excluded from steady-state timing.")
             p.add_argument("--buckets", type=int, default=4, help="Number of position buckets for drift diagnostics.")
             p.add_argument("--hbm-gbps", type=float, default=None, help="Manual HBM bandwidth override in GB/s.")
+            p.add_argument("--badplan-min-roofline-pct", type=float, default=DEFAULT_BADPLAN_MIN_ROOFLINE_PCT, help="Emit a BADPLAN report below this roofline %%.")
             p.add_argument("--min-exact-pct", type=float, default=None, help="Fail if exact-match %% falls below this value.")
             p.add_argument("--min-top2-pct", type=float, default=None, help="Fail if top-2 match %% falls below this value.")
             p.add_argument("--min-top5-pct", type=float, default=None, help="Fail if top-5 match %% falls below this value.")
@@ -637,6 +712,7 @@ def main(argv: list[str] | None = None) -> int:
             model, loaded_trace, device=device, compile_model=bool(args.compile),
             compile_mode=str(args.compile_mode), max_steps=int(args.max_steps), warmup_steps=int(args.warmup_steps),
             num_buckets=int(args.buckets), hbm_gbps=cast(float | None, args.hbm_gbps),
+            badplan_min_roofline_pct=float(args.badplan_min_roofline_pct),
             thresholds=Thresholds(
                 cast(float | None, args.min_exact_pct), cast(float | None, args.min_top2_pct),
                 cast(float | None, args.min_top5_pct), cast(float | None, args.max_bucket_drop_pct),
