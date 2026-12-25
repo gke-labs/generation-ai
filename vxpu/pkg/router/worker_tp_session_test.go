@@ -411,9 +411,24 @@ type mockTPRankServer struct {
 	device                         string
 	props                          *pb.DeviceProperties
 	createDev, tpRank, tpWorldSize string
+	onCreate                       func(context.Context) error
+}
+
+func (s *mockTPRankServer) setOnCreate(fn func(context.Context) error) {
+	s.rank.mu.Lock()
+	s.onCreate = fn
+	s.rank.mu.Unlock()
 }
 
 func (s *mockTPRankServer) CreateSession(ctx context.Context, req *pb.CreateSessionRequest) (*pb.CreateSessionResponse, error) {
+	s.rank.mu.Lock()
+	hook := s.onCreate
+	s.rank.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return nil, err
+		}
+	}
 	s.rank.mu.Lock()
 	defer s.rank.mu.Unlock()
 	if err, ok := s.rank.failErr["CreateSession"]; ok {
@@ -483,7 +498,27 @@ func TestCreateSessionTP(t *testing.T) {
 	if _, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:tp=3"}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("cuda:tp=3 code=%v, want FailedPrecondition", status.Code(err))
 	}
+	blockUntilCancel := func(c context.Context) error { <-c.Done(); return c.Err() }
+	// Default createWorkerTimeout bounds hung ranks when caller ctx has no deadline.
+	srv.workerCreateTimeout = 50 * time.Millisecond
+	r0.setOnCreate(blockUntilCancel)
+	r1.setOnCreate(blockUntilCancel)
+	if _, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:tp=2"}); status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("hung CreateSession err=%v, want DeadlineExceeded", err)
+	}
+	srv.workerCreateTimeout = 0
+	// First rank failure cancels hung sibling ranks instead of blocking.
+	r1.setOnCreate(nil)
 	r1.rank.failErr["CreateSession"] = status.Error(codes.Unavailable, "rank1 down")
+	if _, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:tp=2"}); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "tp rank 1") {
+		t.Fatalf("hung-sibling CreateSession err=%v, want Unavailable from tp rank 1", err)
+	}
+	// Partial failure rolls back already-opened rank sessions and registers nothing.
+	r0.setOnCreate(nil)
+	r1.setOnCreate(func(context.Context) error {
+		time.Sleep(20 * time.Millisecond)
+		return status.Error(codes.Unavailable, "rank1 late fail")
+	})
 	if _, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:tp=2"}); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "tp rank 1") {
 		t.Fatalf("partial CreateSession err=%v, want Unavailable from tp rank 1", err)
 	}
@@ -491,6 +526,7 @@ func TestCreateSessionTP(t *testing.T) {
 		t.Fatalf("partial failure did not roll back: r0.closed=%v tpSessions=%d", r0.rank.closed, len(srv.tpSessions.Snapshot()))
 	}
 	r0.rank.closed = false
+	r1.setOnCreate(nil)
 
 	sess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:tp=2"})
 	if err != nil {

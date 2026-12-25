@@ -163,6 +163,11 @@ func (s *Server) createTPSession(ctx context.Context, req *pb.CreateSessionReque
 		clients[r] = pb.NewTensorWorkerClient(conn)
 	}
 
+	callCtx, cancelTimeout := withDefaultTimeout(ctx, s.createWorkerTimeout())
+	defer cancelTimeout()
+	rankBaseCtx, cancelRanks := context.WithCancel(callCtx)
+	defer cancelRanks()
+
 	resps := make([]*pb.CreateSessionResponse, worldSize)
 	var wg sync.WaitGroup
 	var firstOnce sync.Once
@@ -173,14 +178,17 @@ func (s *Server) createTPSession(ctx context.Context, req *pb.CreateSessionReque
 			defer wg.Done()
 			rankReq := proto.CloneOf(req)
 			rankReq.Device = baseDevice
-			rankCtx := metadata.AppendToOutgoingContext(ctx, tpRankMetadataKey, strconv.Itoa(rank), tpWorldSizeMetadataKey, strconv.Itoa(worldSize))
+			rankCtx := metadata.AppendToOutgoingContext(rankBaseCtx, tpRankMetadataKey, strconv.Itoa(rank), tpWorldSizeMetadataKey, strconv.Itoa(worldSize))
 			resp, err := c.CreateSession(rankCtx, rankReq)
 			resps[rank] = resp
 			if err == nil && resp.GetSessionId() == "" {
 				err = status.Error(codes.Internal, "empty session_id")
 			}
 			if err != nil {
-				firstOnce.Do(func() { firstErr = tpRankStatusError(rank, err) })
+				firstOnce.Do(func() {
+					firstErr = tpRankStatusError(rank, err)
+					cancelRanks()
+				})
 			}
 		}(r, client)
 	}
