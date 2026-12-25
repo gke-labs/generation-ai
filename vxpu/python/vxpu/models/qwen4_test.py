@@ -143,6 +143,9 @@ class Qwen4Test(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._tmpdir.cleanup()
 
+    def tearDown(self) -> None:
+        torch.compiler.reset()
+
     def test_no_vxpu_imports(self) -> None:
         sibling_modules = {"hf_loader", "layers"}
         for mod_obj in (qwen4, layers, hf_loader):

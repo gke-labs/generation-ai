@@ -113,6 +113,9 @@ def _tiny_mistral_config(*, sliding_window: int | None = 4) -> llama.LlamaConfig
 
 
 class LlamaTest(unittest.TestCase):
+    def tearDown(self) -> None:
+        torch.compiler.reset()
+
     def test_no_vxpu_imports(self) -> None:
         sibling_modules = {"hf_loader", "layers"}
         tree = ast.parse(inspect.getsource(llama))

@@ -19,9 +19,12 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections.abc import Callable, Sequence
+import itertools
 import math
 import sys
+import types
 from typing import Any, Protocol, cast
+import weakref
 
 import torch
 import torch.nn as nn
@@ -30,6 +33,56 @@ import torch.nn.functional as F
 __all__ = ["CausalLM", "StaticCache", "WhileLoopDecoder", "WhileLoopGenerator", "resolve_compile_mode", "trim_eos"]
 
 _while_loop: Callable[..., tuple[torch.Tensor, ...]] = getattr(getattr(torch, "_higher_order_ops"), "while_loop")
+_compiled_decoder_seq = itertools.count()
+
+
+class _DynamoCodeContext(Protocol):
+    def has_context(self, code: types.CodeType) -> bool: ...
+    def pop_context(self, code: types.CodeType) -> object: ...
+
+
+def _release_compiled_code(code: types.CodeType) -> None:
+    """Clears TorchDynamo cache state for a compiled WhileLoopDecoder code object."""
+    dynamo_c: object = getattr(getattr(torch, "_C", None), "_dynamo", None)
+    eval_frame: object = getattr(dynamo_c, "eval_frame", None)
+    reset_code = cast(Callable[[types.CodeType], None] | None, getattr(eval_frame, "reset_code", None))
+    if reset_code is not None:
+        reset_code(code)
+    code_ctx_mod = sys.modules.get("torch._dynamo.code_context")
+    code_ctx = cast(_DynamoCodeContext | None, getattr(code_ctx_mod, "code_context", None))
+    if code_ctx is not None and code_ctx.has_context(code):
+        code_ctx.pop_context(code)
+
+
+class _CompiledDecoder(nn.Module):
+    """Wraps a WhileLoopDecoder with a unique forward code object per instance.
+
+    Giving each compiled WhileLoopGenerator its own forward CodeType prevents
+    distinct models or generator instances from sharing TorchDynamo's
+    per-code-object recompile_limit.
+    """
+
+    def __init__(self, decoder: WhileLoopDecoder) -> None:
+        super().__init__()
+        self.decoder = decoder
+
+        def _forward(
+            prompt_ids: torch.Tensor,
+            do_sample: torch.Tensor,
+            temperature: torch.Tensor,
+            attention_mask: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            return decoder(prompt_ids, do_sample, temperature, attention_mask)
+
+        code = _forward.__code__.replace(co_name=f"_while_loop_decoder_forward_{next(_compiled_decoder_seq)}")
+        self.forward_code: types.CodeType = code
+        self.forward = types.FunctionType(
+            code,
+            _forward.__globals__,
+            code.co_name,
+            _forward.__defaults__,
+            _forward.__closure__,
+        )
 
 
 class StaticCache(Protocol):
@@ -218,11 +271,14 @@ class WhileLoopGenerator:
         self.compile_mode = compile_mode if compile_mode is not None else resolve_compile_mode(self.device)
         self._mark_cudagraph_step = compile and self.device.type == "cuda"
         self._clone_cudagraph_out = self._mark_cudagraph_step and self.compile_mode == "reduce-overhead"
-        self._runner: Callable[..., torch.Tensor] = (
-            cast(Callable[..., torch.Tensor], torch.compile(self.decoder, mode=self.compile_mode, fullgraph=True, dynamic=False))
-            if compile
-            else self.decoder
-        )
+        if compile:
+            wrapper = _CompiledDecoder(self.decoder)
+            compiled = torch.compile(wrapper, mode=self.compile_mode, fullgraph=True, dynamic=False)
+            finalizer = weakref.finalize(compiled, _release_compiled_code, wrapper.forward_code)
+            finalizer.atexit = False
+            self._runner: Callable[..., torch.Tensor] = cast(Callable[..., torch.Tensor], compiled)
+        else:
+            self._runner = self.decoder
         self._sample_false = torch.tensor(False, dtype=torch.bool, device=self.device)
         self._sample_true = torch.tensor(True, dtype=torch.bool, device=self.device)
         self._temp_tensors: dict[float, torch.Tensor] = {}
