@@ -10642,6 +10642,86 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         assert isinstance(mut_fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
         self.assertIsNone(mut_fn.fold_plan)
 
+    def test_constant_fold_demotes_dead_source_weights_to_host_tier(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        def sl(i: int) -> worker_pb2.OpArg: return worker_pb2.OpArg(value_slot=i)
+        def sq(*xs: worker_pb2.OpArg) -> worker_pb2.OpArg: return worker_pb2.OpArg(sequence_val=worker_pb2.OpArgList(items=list(xs)))
+        def tbytes(name: str) -> int:
+            return next(t.bytes for t in self.stub.GetSessionStats(worker_pb2.GetSessionStatsRequest(session_id=sid)).tiers if t.tier == name)
+        def tier(h: int) -> worker_memory.Tier | None: return self.servicer.memory.handle_tier(sid, h)
+        def call(fn_id: int, x_h: int) -> worker_pb2.CallFunctionResponse:
+            return self.stub.CallFunction(worker_pb2.CallFunctionRequest(session_id=sid, handle=fn_id, input_handles=[x_h]))
+
+        w_q, w_k, w_sh = (torch.arange(i, i + 16, dtype=torch.float32).reshape(4, 4) for i in (0, 16, 32))
+        w_res = torch.linspace(-1.0, 1.0, 12, dtype=torch.float32).reshape(1, 12)
+        h_q, h_k, h_sh, h_res = (self._put_tensor(sid, w).handle for w in (w_q, w_k, w_sh, w_res))
+        fn_h = self.stub.DefineFunction(worker_pb2.DefineFunctionRequest(
+            session_id=sid, name="fold_prefill", num_inputs=1, bound_input_handles=[h_q, h_k, h_sh, h_res],
+            ops=[
+                worker_pb2.FunctionOp(op="aten.cat.default", args=[sq(sl(1), sl(2), sl(3)), worker_pb2.OpArg(int_val=0)]),
+                worker_pb2.FunctionOp(op="aten.t.default", args=[sl(5)]),
+                worker_pb2.FunctionOp(op="aten.mm.default", args=[sl(0), sl(6)]),
+                worker_pb2.FunctionOp(op="aten.add.Tensor", args=[sl(7), sl(4)]),
+                worker_pb2.FunctionOp(op="aten.mm.default", args=[sl(0), sl(3)]),
+            ], output_slots=[8, 9], compile=True,
+        )).handle
+        fn_dec_h = self._define_packed_qkv_mm(sid, [h_q, h_k, h_sh], name="fold_decode", compile_fn=False)
+        fn, fn_dec = self.servicer._sessions[sid].functions[fn_h], self.servicer._sessions[sid].functions[fn_dec_h]  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(fn, worker_server._CompiledFunction) and fn.fold_plan is not None  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(fn_dec, worker_server._CompiledFunction) and fn_dec.fold_plan is not None  # pyright: ignore[reportPrivateUsage]
+
+        x1, x2 = torch.tensor([[1.0, -0.5, 0.25, 2.0]]), torch.tensor([[-1.0, 0.5, 1.5, -0.25]])
+        h_x1, h_x2 = self._put_tensor(sid, x1).handle, self._put_tensor(sid, x2).handle
+        dev_before, host_before = tbytes("device"), tbytes("host")
+        out1 = call(fn_h, h_x1)
+        dead_bytes = w_q.nbytes + w_k.nbytes
+        self.assertEqual((tier(h_q), tier(h_k), tier(h_sh), tier(h_res)),
+                         (worker_memory.Tier.HOST, worker_memory.Tier.HOST, worker_memory.Tier.DEVICE, worker_memory.Tier.DEVICE))
+        self.assertEqual(tbytes("host") - host_before, dead_bytes)
+        self.assertEqual(tbytes("device"), dev_before + sum(self.servicer.memory.tensor_meta(sid, o.handle)[2] for o in out1.outputs) - dead_bytes)
+
+        # Two folded functions sharing source weights coexist without ping-pong faulting.
+        assert fn.fold_plan.cached_folded is not None
+        folded1 = fn.fold_plan.cached_folded[0].tensor
+        dec1 = call(fn_dec_h, h_x1)
+        assert fn_dec.fold_plan.cached_folded is not None
+        folded_dec = fn_dec.fold_plan.cached_folded[0].tensor
+        self.assertIs(fn.fold_plan.cached_folded[0].tensor, folded1)
+        faults_before = self.servicer.memory.stats().faults_from_host
+        out2, dec2 = call(fn_h, h_x2), call(fn_dec_h, h_x2)
+        self.assertEqual(self.servicer.memory.stats().faults_from_host, faults_before)
+        self.assertEqual((tier(h_q), tier(h_k)), (worker_memory.Tier.HOST, worker_memory.Tier.HOST))
+        self.assertIs(fn.fold_plan.cached_folded[0].tensor, folded1)
+        self.assertIs(fn_dec.fold_plan.cached_folded[0].tensor, folded_dec)
+        want_cat_t = torch.cat([w_q, w_k, w_sh], dim=0).t()
+        for out, dec, x in ((out1, dec1, x1), (out2, dec2, x2)):
+            torch.testing.assert_close(self._get_tensor(sid, out.outputs[0].handle), x @ want_cat_t + w_res)
+            torch.testing.assert_close(self._get_tensor(sid, out.outputs[1].handle), x @ w_sh)
+            torch.testing.assert_close(self._get_tensor(sid, dec.outputs[0].handle), x @ want_cat_t)
+
+        # Eager GetTensor and RunOp reads restore demoted weights; FreeFunctions releases folded tensors.
+        torch.testing.assert_close(self._get_tensor(sid, h_q), w_q)
+        ones_h = self._put_tensor(sid, torch.ones_like(w_k)).handle
+        eager_h = self.stub.RunOp(worker_pb2.RunOpRequest(
+            session_id=sid, op="aten.add.Tensor", args=[worker_pb2.OpArg(tensor_handle=h_k), worker_pb2.OpArg(tensor_handle=ones_h)],
+        )).result.tensor.handle
+        torch.testing.assert_close(self._get_tensor(sid, eager_h), w_k + 1.0)
+        folded_ref = weakref.ref(folded1)
+        del folded1, folded_dec, fn, fn_dec
+        self.stub.FreeFunctions(worker_pb2.FreeFunctionsRequest(session_id=sid, handles=[fn_h, fn_dec_h]))
+        gc.collect()
+        self.assertIsNone(folded_ref())
+
+        # Aliased weights and weights bound by another active un-folded function stay on device.
+        h_dead, h_alias, h_other = (self._put_tensor(sid, torch.full((4, 4), v)).handle for v in (2.0, 3.0, 4.0))
+        self.stub.RunOp(worker_pb2.RunOpRequest(session_id=sid, op="aten.view.default", args=[worker_pb2.OpArg(tensor_handle=h_alias), sq(worker_pb2.OpArg(int_val=16))]))
+        self.stub.DefineFunction(worker_pb2.DefineFunctionRequest(
+            session_id=sid, name="unfolded_reader", num_inputs=1, bound_input_handles=[h_other],
+            ops=[worker_pb2.FunctionOp(op="aten.mm.default", args=[sl(0), sl(1)])], output_slots=[2],
+        ))
+        call(self._define_packed_qkv_mm(sid, [h_dead, h_alias, h_other], name="qkv_guards", compile_fn=False), h_x1)
+        self.assertEqual((tier(h_dead), tier(h_alias), tier(h_other)), (worker_memory.Tier.HOST, worker_memory.Tier.DEVICE, worker_memory.Tier.DEVICE))
+
 
 @unittest.skipUnless(_has_torch, "requires torch")
 class TestWorkerServicerXLA(unittest.TestCase):

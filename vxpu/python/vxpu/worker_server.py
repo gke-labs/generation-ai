@@ -1722,7 +1722,7 @@ _MAX_FOLD_SOURCE_MULTIPLICITY = 2
 _FoldSourceRef = tuple[weakref.ref[torch.Tensor], int, int]
 _FoldCache = tuple[
     tuple[worker_memory.ResidentTensor, ...],
-    tuple[_FoldSourceRef, ...],
+    tuple[_FoldSourceRef | None, ...],
     frozenset[worker_memory.StorageKey],
     frozenset[int],
 ]
@@ -1741,12 +1741,49 @@ class _ConstantFoldPlan:
     source_bound_slots: tuple[int, ...]
     kept_bound_slots: tuple[int, ...]
     source_bound_handles: frozenset[int] = frozenset()
+    kept_bound_handles: frozenset[int] = frozenset()
+    fold_only_bound_handles: frozenset[int] = frozenset()
     _cache: _FoldCache | None = field(default=None, init=False, repr=False)
 
     @property
     def cached_folded(self) -> tuple[worker_memory.ResidentTensor, ...] | None:
         entry = self._cache
         return entry[0] if entry is not None else None
+
+    def demoted_slot_mask(self) -> tuple[bool, ...] | None:
+        entry = self._cache
+        return tuple(r is None for r in entry[1]) if entry is not None else None
+
+    def _cache_matches(self, source_entries: Sequence[worker_memory.ResidentTensor | None]) -> bool:
+        entry = self._cache
+        return entry is not None and len(entry[1]) == len(source_entries) and all(
+            (e is None) if ref is None else (
+                e is not None and ref[0]() is e.tensor and _fold_source_ptr(e.tensor) == ref[1] and int(e.tensor._version) == ref[2]  # pyright: ignore[reportPrivateUsage]
+            )
+            for ref, e in zip(entry[1], source_entries, strict=True)
+        )
+
+    def _mutated_conflicts(
+        self, skeys: frozenset[worker_memory.StorageKey], tids: frozenset[int],
+        mut_entries: Sequence[worker_memory.ResidentTensor], mut_handles: Sequence[int],
+    ) -> bool:
+        return (bool(self.source_bound_handles) and any(h in self.source_bound_handles for h in mut_handles)) or any(
+            id(m.tensor) in tids or ((k := worker_memory.storage_key(m.tensor)) is not None and k in skeys)
+            for m in mut_entries
+        )
+
+    def resolve_cached_folded(
+        self, source_entries: Sequence[worker_memory.ResidentTensor | None], *,
+        check_mutated: bool = False, mutated_entries: Sequence[worker_memory.ResidentTensor] = (), mutated_handles: Sequence[int] = (),
+    ) -> tuple[bool, tuple[worker_memory.ResidentTensor, ...] | None]:
+        """Checks the active fold cache without faulting demoted source slots."""
+        entry = self._cache
+        if entry is None or not self._cache_matches(source_entries):
+            return False, None
+        if check_mutated and self._mutated_conflicts(entry[2], entry[3], mutated_entries, mutated_handles):
+            self._cache = None
+            return True, None
+        return True, entry[0]
 
     def resolve_folded(
         self,
@@ -1758,10 +1795,7 @@ class _ConstantFoldPlan:
     ) -> tuple[worker_memory.ResidentTensor, ...] | None:
         """Returns folded constants, or None when a mutated input aliases a folded source."""
         entry = self._cache
-        cache_hit = entry is not None and len(entry[1]) == len(source_entries) and all(
-            ref() is e.tensor and _fold_source_ptr(e.tensor) == ptr and int(e.tensor._version) == ver  # pyright: ignore[reportPrivateUsage]
-            for (ref, ptr, ver), e in zip(entry[1], source_entries, strict=True)
-        )
+        cache_hit = self._cache_matches(source_entries)
         source_skeys: frozenset[worker_memory.StorageKey] = frozenset()
         source_ids: frozenset[int] = frozenset()
         if check_mutated:
@@ -1770,10 +1804,7 @@ class _ConstantFoldPlan:
             else:
                 source_skeys = frozenset(k for e in source_entries if (k := worker_memory.storage_key(e.tensor)) is not None)
                 source_ids = frozenset(id(e.tensor) for e in source_entries)
-            if (self.source_bound_handles and any(h in self.source_bound_handles for h in mutated_handles)) or any(
-                id(m.tensor) in source_ids or ((k := worker_memory.storage_key(m.tensor)) is not None and k in source_skeys)
-                for m in mutated_entries
-            ):
+            if self._mutated_conflicts(source_skeys, source_ids, mutated_entries, mutated_handles):
                 self._cache = None
                 return None
         if cache_hit and entry is not None:
@@ -1784,9 +1815,21 @@ class _ConstantFoldPlan:
             worker_memory.ResidentTensor(e.tensor, read_only=True, shared_weight_ids=e.shared_weight_ids)
             for e in execute_function(self.fold_fn, source_entries)
         )
-        sig = tuple((weakref.ref(e.tensor), _fold_source_ptr(e.tensor), int(e.tensor._version)) for e in source_entries)  # pyright: ignore[reportPrivateUsage]
+        sig: tuple[_FoldSourceRef | None, ...] = tuple(
+            (weakref.ref(e.tensor), _fold_source_ptr(e.tensor), int(e.tensor._version)) for e in source_entries  # pyright: ignore[reportPrivateUsage]
+        )
         self._cache = (folded, sig, source_skeys, source_ids)
         return folded
+
+    def mark_demoted(self, demoted_handles: frozenset[int], input_handles: Sequence[int]) -> None:
+        """Clears live device-tensor checks for source slots demoted off device."""
+        entry = self._cache
+        if entry is None or not demoted_handles:
+            return
+        folded, sig, _, _ = entry
+        new_sig = tuple(None if input_handles[s] in demoted_handles else r for s, r in zip(self.source_bound_slots, sig, strict=True))
+        live = [t for r in new_sig if r is not None and (t := r[0]()) is not None]
+        self._cache = (folded, new_sig, frozenset(k for t in live if (k := worker_memory.storage_key(t)) is not None), frozenset(id(t) for t in live))
 
     def clear_cache(self) -> None:
         self._cache = None
@@ -2650,6 +2693,54 @@ class _CompiledFunction:
             compiled_or_waited,
         )
 
+    def _demote_after_fold(
+        self, fold_plan: _ConstantFoldPlan, input_handles: Sequence[int],
+        source_entries: list[worker_memory.ResidentTensor], folded: tuple[worker_memory.ResidentTensor, ...],
+        prefetcher: worker_memory.CallPrefetcher, demote_sources: Callable[[frozenset[int]], frozenset[int]],
+    ) -> None:
+        folded_skeys = {k for e in folded if (k := worker_memory.storage_key(e.tensor)) is not None}
+        folded_ids = {id(e.tensor) for e in folded}
+        aliased = {
+            input_handles[s] for s, e in zip(fold_plan.source_bound_slots, source_entries, strict=True)
+            if id(e.tensor) in folded_ids or ((k := worker_memory.storage_key(e.tensor)) is not None and k in folded_skeys)
+        }
+        candidates = fold_plan.fold_only_bound_handles - aliased - set(input_handles[: self.num_inputs])
+        source_entries.clear()
+        if candidates:
+            prefetcher.unpin(list(candidates))
+            if demoted := demote_sources(candidates):
+                fold_plan.mark_demoted(demoted, input_handles)
+
+    def _resolve_folded_inputs(
+        self, fold_plan: _ConstantFoldPlan, input_handles: Sequence[int], prefetcher: worker_memory.CallPrefetcher,
+        input_skeys: set[worker_memory.StorageKey] | None, bound_entries: Sequence[worker_memory.ResidentTensor],
+        kept_idx: dict[int, int], has_kept: bool, demote_sources: Callable[[frozenset[int]], frozenset[int]] | None,
+    ) -> tuple[worker_memory.ResidentTensor, ...] | None:
+        def fetch(s: int) -> worker_memory.ResidentTensor:
+            return bound_entries[kept_idx[s]] if (has_kept and s in kept_idx) else prefetcher.await_handle(input_handles[s])
+
+        check_mut = bool(self.mutates_input_slots)
+        mut_h = [input_handles[s] for s in self.mutates_input_slots] if check_mut else []
+        mut_e = [fetch(s) for s in self.mutates_input_slots] if check_mut else []
+        if (mask := fold_plan.demoted_slot_mask()) is not None:
+            prefetcher.schedule([input_handles[s] for s, d in zip(fold_plan.source_bound_slots, mask, strict=True) if not d and not (has_kept and s in kept_idx)])
+            cached_src: list[worker_memory.ResidentTensor | None] = [None if d else fetch(s) for s, d in zip(fold_plan.source_bound_slots, mask, strict=True)]
+            hit, folded = fold_plan.resolve_cached_folded(cached_src, check_mutated=check_mut, mutated_entries=mut_e, mutated_handles=mut_h)
+            if hit:
+                if folded is not None and input_skeys is not None:
+                    input_skeys.update(k for e in cached_src if e is not None and (k := worker_memory.storage_key(e.tensor)) is not None)
+                return folded
+            cached_src.clear()
+        prefetcher.schedule([input_handles[s] for s in fold_plan.source_bound_slots if not (has_kept and s in kept_idx)])
+        src = [fetch(s) for s in fold_plan.source_bound_slots]
+        folded = fold_plan.resolve_folded(src, check_mutated=check_mut, mutated_entries=mut_e, mutated_handles=mut_h)
+        if folded is not None:
+            if input_skeys is not None:
+                input_skeys.update(k for e in src if (k := worker_memory.storage_key(e.tensor)) is not None)
+            if demote_sources is not None and fold_plan.fold_only_bound_handles:
+                self._demote_after_fold(fold_plan, input_handles, src, folded, prefetcher, demote_sources)
+        return folded
+
     def _execute_folded_with_prefetch(
         self,
         fold_plan: _ConstantFoldPlan,
@@ -2659,29 +2750,15 @@ class _CompiledFunction:
         input_skeys: set[worker_memory.StorageKey] | None,
         bound_entries: Sequence[worker_memory.ResidentTensor],
         *,
+        demote_sources: Callable[[frozenset[int]], frozenset[int]] | None = None,
         speculation_depth: int | None = None,
         speculation_drafter: int | None = None,
         speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
     ) -> tuple[list[worker_memory.ResidentTensor], bool]:
-        has_bound = bool(bound_entries)
-        if has_bound:
-            source_entries = [bound_entries[s - self.num_inputs] for s in fold_plan.source_bound_slots]
-        else:
-            src_h = [input_handles[s] for s in fold_plan.source_bound_slots]
-            prefetcher.schedule(src_h)
-            source_entries = [prefetcher.await_handle(h) for h in src_h]
-        check_mutated = bool(self.mutates_input_slots)
-        mut_entries: list[worker_memory.ResidentTensor] = []
-        mut_handles: list[int] = []
-        if check_mutated:
-            mut_handles = [input_handles[s] for s in self.mutates_input_slots]
-            mut_entries = [
-                bound_entries[s - self.num_inputs] if (has_bound and s >= self.num_inputs)
-                else prefetcher.await_handle(input_handles[s])
-                for s in self.mutates_input_slots
-            ]
-        folded = fold_plan.resolve_folded(
-            source_entries, check_mutated=check_mutated, mutated_entries=mut_entries, mutated_handles=mut_handles
+        kept_idx = {s: i for i, s in enumerate(fold_plan.kept_bound_slots)}
+        has_kept = bool(bound_entries) and len(bound_entries) == len(fold_plan.kept_bound_slots)
+        folded = self._resolve_folded_inputs(
+            fold_plan, input_handles, prefetcher, input_skeys, bound_entries, kept_idx, has_kept, demote_sources
         )
         if folded is None:
             def run_eager(xs: Sequence[worker_memory.ResidentTensor]) -> tuple[list[worker_memory.ResidentTensor], bool]:
@@ -2694,12 +2771,8 @@ class _CompiledFunction:
                         speculation_stats=speculation_stats,
                     )
                 return execute_function(self, xs), False
-            if has_bound:
-                return _execute_with_bound_entries(run_eager, input_handles[: self.num_inputs], bound_entries, prefetcher, input_skeys)
             return _execute_all_inputs_with_prefetch(run_eager, input_handles, prefetcher, input_skeys)
-        if input_skeys is not None:
-            input_skeys.update(k for e in source_entries if (k := worker_memory.storage_key(e.tensor)) is not None)
-        res_bound = (*(bound_entries[s - self.num_inputs] for s in fold_plan.kept_bound_slots), *folded) if has_bound else folded
+        res_bound = (*bound_entries, *folded) if has_kept else folded
         res_handles = [*input_handles[: self.num_inputs], *(input_handles[s] for s in fold_plan.kept_bound_slots), *([0] * fold_plan.fold_fn.num_outputs)]
         return fold_plan.residual_fn.execute_with_prefetch(
             res_handles,
@@ -2720,6 +2793,7 @@ class _CompiledFunction:
         input_skeys: set[worker_memory.StorageKey] | None,
         bound_entries: Sequence[worker_memory.ResidentTensor] = (),
         *,
+        demote_sources: Callable[[frozenset[int]], frozenset[int]] | None = None,
         speculation_depth: int | None = None,
         speculation_drafter: int | None = None,
         speculation_stats: list[worker_pb2.SpeculationRunStats] | None = None,
@@ -2732,6 +2806,7 @@ class _CompiledFunction:
                 lookahead,
                 input_skeys,
                 bound_entries,
+                demote_sources=demote_sources,
                 speculation_depth=speculation_depth,
                 speculation_drafter=speculation_drafter,
                 speculation_stats=speculation_stats,
@@ -3708,7 +3783,7 @@ class _Session:
         self, ext: stream_exec.StreamExecModule
     ) -> stream_exec.SessionHandleTable | None:
         """Returns an up-to-date C++ handle table for this session, or None when fallback is required."""
-        if self.memory.has_lineage():
+        if self.memory.has_lineage() or self.memory.has_watched_bound_caches(self.session_id):
             return None
         current_epoch = self.memory.session_epoch(self.session_id)
         if self._fast_table is None:
@@ -4873,6 +4948,23 @@ def _execute_run_op(
         shared_sources.clear()
 
 
+def _demote_dead_fold_sources(
+    session: _Session, fn: _CompiledFunction, candidates: frozenset[int]
+) -> frozenset[int]:
+    """Demotes folded-only source handles not needed on device by any other active session function."""
+    if not candidates or not worker_memory.is_swappable_device(session.device):
+        return frozenset()
+    needed = {
+        h for other in session.functions.values() if other is not fn
+        for h in (other.fold_plan.kept_bound_handles if isinstance(other, _CompiledFunction) and other.fold_plan is not None else other.bound_input_handles)
+    }
+    eligible = [h for h in candidates if h not in needed]
+    if not eligible:
+        return frozenset()
+    session.invalidate_fast_table()
+    return session.memory.demote_to_host(session.session_id, eligible)
+
+
 def _execute_call_function(
     session: _Session,
     fn: _SessionFunction,
@@ -4893,7 +4985,8 @@ def _execute_call_function(
     """Runs one session function with lookahead prefetching, returning outputs, timer, and cold-compile flag."""
     input_skeys: set[worker_memory.StorageKey] = set()
     out_entries: list[worker_memory.ResidentTensor] = []
-    has_bound_cache = bool(bound_entries)
+    fold_plan = fn.fold_plan if isinstance(fn, _CompiledFunction) else None
+    has_bound_cache = bool(bound_entries) and fold_plan is None
 
     def resolve_slot(slot: int) -> worker_memory.ResidentTensor:
         if has_bound_cache and slot >= fn.num_inputs:
@@ -4921,7 +5014,12 @@ def _execute_call_function(
         input_versions = session.handle_versions(unique_inputs) if can_record else ()
 
         timer = worker_stats.OpTimer(session.device)
-        out_entries, ran_cold = fn.execute_with_prefetch(
+        exec_fn = (
+            functools.partial(fn.execute_with_prefetch, demote_sources=functools.partial(_demote_dead_fold_sources, session, fn))
+            if isinstance(fn, _CompiledFunction) and fold_plan is not None
+            else fn.execute_with_prefetch
+        )
+        out_entries, ran_cold = exec_fn(
             input_handles,
             prefetcher,
             session.memory.config.prefetch_ops,
@@ -5903,6 +6001,8 @@ def _build_constant_fold_plan(
     )
     kept_bound_slots = tuple(sorted(s for s in residual_used if fn.num_inputs <= s < total_inputs))
     source_bound_handles = frozenset(fn.bound_input_handles[s - fn.num_inputs] for s in source_bound_slots)
+    kept_bound_handles = frozenset(fn.bound_input_handles[s - fn.num_inputs] for s in kept_bound_slots)
+    fold_only_bound_handles = source_bound_handles - kept_bound_handles
     fold_fn = _build_remapped_subgraph(
         fn, op_used_slots, name=f"{fn.name}$fold" if fn.name else "$fold",
         num_inputs=len(source_bound_slots), input_slots=source_bound_slots,
@@ -5913,7 +6013,9 @@ def _build_constant_fold_plan(
         input_slots=(*range(fn.num_inputs), *kept_bound_slots, *boundary_slots),
         selected_indices=residual_ops, orig_output_slots=fn.output_slots, is_residual=True,
     )
-    return _ConstantFoldPlan(fold_fn, residual_fn, source_bound_slots, kept_bound_slots, source_bound_handles)
+    return _ConstantFoldPlan(
+        fold_fn, residual_fn, source_bound_slots, kept_bound_slots, source_bound_handles, kept_bound_handles, fold_only_bound_handles
+    )
 
 
 def _compile_subgraph(
@@ -8850,11 +8952,19 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                             f"bound tensor handle {missing} not found in session {session.session_id!r}",
                         )
                     fold_plan = fn.fold_plan
+                    cached_handles = (
+                        tuple(fn.bound_input_handles[s - fn.num_inputs] for s in fold_plan.kept_bound_slots)
+                        if fold_plan is not None else fn.bound_input_handles
+                    )
+                    watched: frozenset[int] = (
+                        fold_plan.source_bound_handles | (frozenset(fn.bound_input_handles) - fold_plan.kept_bound_handles)
+                        if fold_plan is not None else frozenset()
+                    )
                     fn.attach_bound_cache(
                         session.memory.register_bound_cache(
                             session.session_id,
-                            fn.bound_input_handles,
-                            watched_handles=fold_plan.source_bound_handles if fold_plan is not None else frozenset(),
+                            cached_handles,
+                            watched_handles=watched,
                             on_invalidate=fold_plan.clear_cache if fold_plan is not None else None,
                         ),
                         session.memory.unregister_bound_cache,
@@ -8984,6 +9094,9 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 cached_bound = session.memory.resolve_bound_cache(bound_cache)
                 if cached_bound is not None:
                     bound_entries = cached_bound
+                if cached_bound is not None and not (
+                    isinstance(fn, _CompiledFunction) and fn.fold_plan is not None and fn.fold_plan.cached_folded is None
+                ):
                     mutated_bound = [
                         all_input_handles[s]
                         for s in fn.mutates_input_slots
