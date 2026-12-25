@@ -1425,6 +1425,13 @@ func (s *Server) openBackendTensorStream(
 	}
 
 	sessionID := open.GetSessionId()
+	if tp, ok := s.tpSessions.Get(sessionID); ok {
+		if err := tp.checkOpen(); err != nil {
+			st := status.Convert(err)
+			return nil, sendStreamErrorReply(stream, 0, st.Code(), st.Message())
+		}
+		return nil, status.Errorf(codes.Unimplemented, "TensorStream is not supported for TP session %q", sessionID)
+	}
 	rs, err := s.resolveWorkerSession(ctx, sessionID)
 	if err != nil {
 		st := status.Convert(err)
@@ -1490,7 +1497,9 @@ func (s *Server) openBackendTensorStream(
 // client and the session's assigned backend TensorWorker. It resolves the
 // session from the initial StreamOpen frame, enforces session ownership for the
 // lifetime of the stream, and tears down both directions cleanly when either
-// side closes or fails.
+// side closes or fails. For multi-rank tensor-parallel sessions registered in
+// tpSessions, TensorStream returns codes.Unimplemented so clients fall back to
+// unary TensorWorker RPCs.
 func (s *Server) TensorStream(stream grpc.BidiStreamingServer[pb.StreamRequest, pb.StreamResponse]) error {
 	opened, err := s.openBackendTensorStream(stream)
 	if err != nil || opened == nil {

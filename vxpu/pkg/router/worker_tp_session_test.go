@@ -17,6 +17,8 @@ package router
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -728,6 +730,123 @@ func TestTPSessionGroup_PostTPDeviceFusionAndShardingLogs(t *testing.T) {
 	for r, m := range cpuRanks {
 		if ops := opNamesOf(m.funcs[cpuGroup.functions[cpuResp.GetHandle()].rankHandles[r]]); !slices.Contains(ops, TPAllReduceSumOp) || slices.Contains(ops, fusedAddRMSNormWorkerOp) || slices.Contains(ops, "aten.split_with_sizes.default") {
 			t.Fatalf("cpu rank %d ops = %v, want TP all-reduce without CUDA fusions", r, ops)
+		}
+	}
+}
+
+func TestTPSessionGroup_TensorStreamUnimplemented(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	srv := NewServer(nil, "", "", "")
+	r0, r1 := newMockTPRank("r0-stream", 10), newMockTPRank("r1-stream", 200)
+	const sid = "tp-stream-1"
+	group, err := NewTPSessionGroup(sid, []TPRankSession{
+		{Client: r0, SessionID: "r0-stream"},
+		{Client: r1, SessionID: "r1-stream"},
+	}, "", false)
+	if err != nil {
+		t.Fatalf("NewTPSessionGroup: %v", err)
+	}
+	if err := srv.RegisterTPSession(group); err != nil {
+		t.Fatalf("RegisterTPSession: %v", err)
+	}
+
+	// Register a second TP session with a colon to verify TensorStream checks
+	// tpSessions before parsing serving session IDs.
+	const colonSID = "tp:stream-2"
+	closedDirectly, err := NewTPSessionGroup(colonSID, []TPRankSession{
+		{Client: newMockTPRank("c0", 10), SessionID: "c0"},
+		{Client: newMockTPRank("c1", 200), SessionID: "c1"},
+	}, "", false)
+	if err != nil {
+		t.Fatalf("NewTPSessionGroup(colon): %v", err)
+	}
+	if err := srv.RegisterTPSession(closedDirectly); err != nil {
+		t.Fatalf("RegisterTPSession(colon): %v", err)
+	}
+
+	client := startRouterGRPC(t, srv)
+
+	openStream := func(sessionID string) pb.TensorWorker_TensorStreamClient {
+		t.Helper()
+		stream, err := client.TensorStream(ctx)
+		if err != nil {
+			t.Fatalf("TensorStream(%q): %v", sessionID, err)
+		}
+		if err := stream.Send(&pb.StreamRequest{
+			Frame: &pb.StreamRequest_OpenStream{OpenStream: &pb.StreamOpen{SessionId: sessionID}},
+		}); err != nil {
+			t.Fatalf("Send(OpenStream %q): %v", sessionID, err)
+		}
+		return stream
+	}
+
+	// Active TP sessions return gRPC Unimplemented so clients fall back to unary RPCs.
+	for _, id := range []string{sid, colonSID} {
+		stream := openStream(id)
+		resp, err := stream.Recv()
+		if status.Code(err) != codes.Unimplemented {
+			t.Fatalf("TensorStream(%q) Recv = (%v, %v), want gRPC Unimplemented", id, resp, err)
+		}
+	}
+
+	// Unary RPCs succeed cleanly over gRPC on the same TP session after fallback.
+	put := func(shape ...int64) uint64 {
+		t.Helper()
+		resp, err := client.PutTensor(ctx, &pb.PutTensorRequest{SessionId: sid, Shape: shape, Dtype: "float32"})
+		if err != nil {
+			t.Fatalf("PutTensor(%v): %v", shape, err)
+		}
+		return resp.GetTensor().GetHandle()
+	}
+	hWU, hWD, hBD := put(8, 6), put(6, 8), put(6)
+	runResp, err := client.RunOp(ctx, &pb.RunOpRequest{SessionId: sid, Op: "aten.zeros.default"})
+	if err != nil {
+		t.Fatalf("RunOp: %v", err)
+	}
+	hX := runResp.GetResult().GetTensor().GetHandle()
+	defReq := testTPMLPGraph(t, []uint64{hWU, hWD, hBD})
+	defReq.SessionId = sid
+	defResp, err := client.DefineFunction(ctx, defReq)
+	if err != nil {
+		t.Fatalf("DefineFunction: %v", err)
+	}
+	callResp, err := client.CallFunction(ctx, &pb.CallFunctionRequest{
+		SessionId:    sid,
+		Handle:       defResp.GetHandle(),
+		InputHandles: []uint64{hX},
+	})
+	if err != nil || len(callResp.GetOutputs()) != 1 {
+		t.Fatalf("CallFunction = (%v, %v), want 1 output", callResp, err)
+	}
+	if _, err := client.GetTensor(ctx, &pb.GetTensorRequest{
+		SessionId: sid,
+		Handle:    callResp.GetOutputs()[0].GetHandle(),
+	}); err != nil {
+		t.Fatalf("GetTensor: %v", err)
+	}
+	if _, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sid}); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+
+	// Both Server.CloseSession and direct TPSessionGroup.CloseSession cause
+	// subsequent TensorStream opens to return a frame-0 NotFound ErrorReply.
+	if _, err := closedDirectly.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: colonSID}); err != nil {
+		t.Fatalf("closedDirectly.CloseSession: %v", err)
+	}
+	for _, id := range []string{sid, colonSID} {
+		stream := openStream(id)
+		resp, err := stream.Recv()
+		if err != nil {
+			t.Fatalf("TensorStream(%q after close) Recv err = %v, want ErrorReply", id, err)
+		}
+		er := resp.GetErrorReply()
+		if er == nil || codes.Code(er.GetCode()) != codes.NotFound || er.GetFrameIndex() != 0 {
+			t.Fatalf("TensorStream(%q after close) ErrorReply = %v, want NotFound at frame 0", id, resp)
+		}
+		if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
+			t.Fatalf("TensorStream(%q after close) trailing Recv err = %v, want EOF", id, err)
 		}
 	}
 }
