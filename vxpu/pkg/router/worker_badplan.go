@@ -144,8 +144,29 @@ func (s *Server) resolveSessionMachine(rs resolvedWorkerSession) *machines.Machi
 		}
 	}
 	if m == nil && s.accelerator != "" && kernelplan.NormalizeDeviceType(rs.device) != "cpu" {
-		m, _ = machines.Find(s.accelerator)
-		m = cmp.Or(m, machines.Match(&pb.Probe{Gpu: strings.TrimSpace(s.accelerator), GpuCount: 1}))
+		accel := strings.TrimSpace(s.accelerator)
+		m, _ = machines.Find(accel)
+		if m == nil {
+			probe := &pb.Probe{Gpu: accel, GpuCount: 1}
+			if spec, ok := machines.ParseAccelerator(accel); ok {
+				probe.Gpu = spec.Label
+				if spec.Count > 0 {
+					probe.GpuCount = int32(spec.Count)
+				}
+				if spec.Device == "tpu" {
+					probe.Device = spec.Device
+				}
+				if spec.MemoryGB > 0 {
+					perDeviceGB := spec.MemoryGB / float64(max(spec.Count*spec.Hosts, 1))
+					probe.GpuMemoryBytes = int64(perDeviceGB * float64(gib))
+				}
+			}
+			m = machines.Match(probe)
+			if m == nil && probe.GpuMemoryBytes > 0 && !strings.Contains(strings.ToLower(probe.Gpu), "a100") {
+				probe.GpuMemoryBytes = 0
+				m = machines.Match(probe)
+			}
+		}
 	}
 	return m
 }
@@ -157,8 +178,18 @@ func (s *Server) resolveAcceleratorMemoryBytes(rs resolvedWorkerSession) int64 {
 	if mem := rs.deviceProperties.GetTotalMemoryBytes(); mem > 0 {
 		return int64(min(mem, math.MaxInt64))
 	}
-	if m := s.resolveSessionMachine(rs); m != nil && m.GPU != nil {
+	if m := s.resolveSessionMachine(rs); m != nil && m.GPU != nil && m.GPU.MemoryBytes > 0 {
 		return m.GPU.MemoryBytes
+	}
+	if s.accelerator != "" {
+		if gb, ok := machines.AcceleratorMemoryGB(s.accelerator); ok && gb > 0 {
+			if spec, okSpec := machines.ParseAccelerator(s.accelerator); okSpec {
+				if totalDevices := spec.Count * spec.Hosts; totalDevices > 1 {
+					gb /= float64(totalDevices)
+				}
+			}
+			return int64(gb * float64(gib))
+		}
 	}
 	return 0
 }

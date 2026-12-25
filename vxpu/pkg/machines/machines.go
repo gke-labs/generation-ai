@@ -347,19 +347,29 @@ var cardAliases = map[string]string{
 	"tpu-v5e":                                      "cloud tpu v5e",
 	"v5e":                                          "cloud tpu v5e",
 	"tpu v5 lite":                                  "cloud tpu v5e",
+	"tpu-v5-lite":                                  "cloud tpu v5e",
+	"tpu-v5-lite-podslice":                         "cloud tpu v5e",
+	"tpu-v5-lite-device":                           "cloud tpu v5e",
 	"tpu v6e":                                      "cloud tpu v6e",
 	"tpu-v6e":                                      "cloud tpu v6e",
 	"v6e":                                          "cloud tpu v6e",
 	"trillium":                                     "cloud tpu v6e",
+	"tpu-v6e-slice":                                "cloud tpu v6e",
 }
 
-// NormalizeCardName normalizes a GPU card or driver string (such as
-// "NVIDIA RTX PRO 6000 Blackwell Server Edition") to its canonical lowercase
-// catalog GPU name using cardAliases.
+// NormalizeCardName normalizes a GPU or TPU card string or GKE accelerator
+// label (such as "NVIDIA RTX PRO 6000 Blackwell Server Edition" or
+// "tpu-v5-lite-podslice:2x2") to its canonical lowercase catalog name using
+// cardAliases.
 func NormalizeCardName(name string) string {
 	target := strings.ToLower(strings.TrimSpace(name))
 	if alias, ok := cardAliases[target]; ok {
 		return alias
+	}
+	if spec, ok := ParseAccelerator(target); ok && spec.Device == "tpu" {
+		if alias, ok := cardAliases[spec.Label]; ok {
+			return alias
+		}
 	}
 	return target
 }
@@ -460,10 +470,19 @@ func Match(p *pb.Probe) *Machine {
 }
 
 func matchGPU(p *pb.Probe, at func(string) *Machine) *Machine {
-	gpu := strings.ToLower(p.Gpu)
+	gpu := strings.ToLower(strings.TrimSpace(p.Gpu))
+	gpuCount := p.GpuCount
+	if spec, ok := ParseAccelerator(gpu); ok && spec.Device == "tpu" {
+		gpu = spec.Label
+		if gpuCount == 0 {
+			gpuCount = int32(spec.Count)
+		}
+	} else if base, _, hasTopo := strings.Cut(gpu, ":"); hasTopo && isTPULabel(base) {
+		return nil
+	}
 	switch {
-	case strings.Contains(gpu, "tpu") && (strings.Contains(gpu, "v5e") || strings.Contains(gpu, "v5 lite")):
-		switch p.GpuCount {
+	case strings.Contains(gpu, "tpu") && (strings.Contains(gpu, "v5e") || strings.Contains(gpu, "v5 lite") || strings.Contains(gpu, "v5-lite")):
+		switch gpuCount {
 		case 0, 1:
 			return at("ct5lp-hightpu-1t")
 		case 4:
@@ -472,7 +491,7 @@ func matchGPU(p *pb.Probe, at func(string) *Machine) *Machine {
 			return at("ct5lp-hightpu-8t")
 		}
 	case strings.Contains(gpu, "tpu") && (strings.Contains(gpu, "v6e") || strings.Contains(gpu, "trillium")):
-		switch p.GpuCount {
+		switch gpuCount {
 		case 0, 1:
 			return at("ct6e-standard-1t")
 		case 4:
@@ -481,21 +500,21 @@ func matchGPU(p *pb.Probe, at func(string) *Machine) *Machine {
 			return at("ct6e-standard-8t")
 		}
 	case strings.Contains(gpu, "rtx pro 6000"): // not an RTX A6000, not an L4
-		if p.GpuCount <= 1 {
+		if gpuCount <= 1 {
 			return at("g4-standard-48")
 		}
 		return at("g4-standard-96")
-	case strings.Contains(gpu, "h100") && p.GpuCount == 8:
+	case strings.Contains(gpu, "h100") && gpuCount == 8:
 		return at("a3-highgpu-8g")
-	case strings.Contains(gpu, "a100") && p.GpuCount <= 1:
+	case strings.Contains(gpu, "a100") && gpuCount <= 1:
 		return at("a2-highgpu-1g")
-	case strings.Contains(gpu, "l4") && p.GpuCount <= 1:
+	case strings.Contains(gpu, "l4") && gpuCount <= 1:
 		return at("g2-standard-8")
-	case strings.Contains(gpu, "l4") && p.GpuCount == 2:
+	case strings.Contains(gpu, "l4") && gpuCount == 2:
 		return at("g2-standard-24")
-	case strings.Contains(gpu, "l4") && p.GpuCount == 4:
+	case strings.Contains(gpu, "l4") && gpuCount == 4:
 		return at("g2-standard-48")
-	case strings.Contains(gpu, "t4") && p.GpuCount <= 1:
+	case strings.Contains(gpu, "t4") && gpuCount <= 1:
 		return at("n1-standard-8-t4")
 	case isM4Pro(gpu):
 		return at("mac-m4-pro")
@@ -715,7 +734,7 @@ func ParseAccelerator(raw string) (AcceleratorSpec, bool) {
 		return AcceleratorSpec{}, false
 	}
 	label, topo, hasTopo := strings.Cut(trimmed, ":")
-	label = strings.TrimSpace(label)
+	label = strings.ToLower(strings.TrimSpace(label))
 	topo = strings.ToLower(strings.TrimSpace(topo))
 	if label == "" {
 		return AcceleratorSpec{}, false
@@ -761,10 +780,11 @@ func IsTPUAccelerator(label string) bool {
 }
 
 func isTPULabel(label string) bool {
-	if _, ok := tpuChipMemoryGB[label]; ok {
+	lower := strings.ToLower(strings.TrimSpace(label))
+	if _, ok := tpuChipMemoryGB[lower]; ok {
 		return true
 	}
-	return strings.HasPrefix(strings.ToLower(label), "tpu-")
+	return strings.HasPrefix(lower, "tpu-")
 }
 
 // AcceleratorMemoryGB is the total on-board memory of a GKE accelerator across

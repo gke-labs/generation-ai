@@ -171,3 +171,49 @@ func TestRouterDefineFunctionRooflineCacheAndBadPlanReport(t *testing.T) {
 		t.Fatalf("plan not evicted on CloseSession")
 	}
 }
+
+func TestResolveSessionMachineRooflineAndHBM(t *testing.T) {
+	cases := []struct {
+		accelerator string
+		device      string
+		wantMachine string
+		wantAccel   string
+		wantHBMGBps float64
+		wantBF16    float64
+		wantHBM     int64
+	}{
+		{"tpu-v5-lite-podslice", "tpu:0", "ct5lp-hightpu-1t", "Cloud TPU v5e", 819, 197, 16 << 30},
+		{"tpu-v5-lite-podslice:2x2", "tpu:0", "ct5lp-hightpu-4t", "Cloud TPU v5e", 819, 197, 16 << 30},
+		{"tpu-v5-lite-podslice:2x4", "tpu:0", "ct5lp-hightpu-8t", "Cloud TPU v5e", 819, 197, 16 << 30},
+		{"tpu-v5-lite-device", "tpu:0", "ct5lp-hightpu-1t", "Cloud TPU v5e", 819, 197, 16 << 30},
+		{"tpu-v6e-slice", "tpu:0", "ct6e-standard-1t", "Cloud TPU v6e", 1600, 918, 32 << 30},
+		{"tpu-v6e-slice:2x2", "tpu:0", "ct6e-standard-4t", "Cloud TPU v6e", 1600, 918, 32 << 30},
+		{"tpu-v6e-slice:2x4", "tpu:0", "ct6e-standard-8t", "Cloud TPU v6e", 1600, 918, 32 << 30},
+		{"nvidia-l4", "cuda:0", "g2-standard-8", "NVIDIA L4", 258, 121, 23659151360},
+		{"nvidia-tesla-a100", "cuda:0", "a2-highgpu-1g", "NVIDIA A100-SXM4-40GB", 1555, 312, 40 << 30},
+		{"nvidia-a100-80gb", "cuda:0", "", "cuda", 0, 0, 80 << 30},
+		{"nvidia-h200-141gb", "cuda:0", "", "cuda", 0, 0, 141 << 30},
+		{"NVIDIA-H200-141GB", "cuda:0", "", "cuda", 0, 0, 141 << 30},
+		{"TPU-V5-LITE-DEVICE:4x4", "tpu:0", "", "tpu", 0, 0, 0},
+		{"tpu-v5-lite-podslice", "cpu", "", "cpu", 0, 0, 0},
+	}
+	for _, tc := range cases {
+		srv := &Server{accelerator: tc.accelerator}
+		rs := resolvedWorkerSession{device: tc.device}
+		gotMachine := ""
+		if m := srv.resolveSessionMachine(rs); m != nil {
+			gotMachine = m.Name
+		}
+		if gotMachine != tc.wantMachine {
+			t.Errorf("%s (%s): resolveSessionMachine = %q, want %q", tc.accelerator, tc.device, gotMachine, tc.wantMachine)
+		}
+		accel, hw := srv.resolveRooflineHardware(rs)
+		if accel != tc.wantAccel || hw.HBMGBps != tc.wantHBMGBps || hw.BF16TFLOPS != tc.wantBF16 {
+			t.Errorf("%s (%s): resolveRooflineHardware = (%q, %+v), want (%q, HBM=%g BF16=%g)",
+				tc.accelerator, tc.device, accel, hw, tc.wantAccel, tc.wantHBMGBps, tc.wantBF16)
+		}
+		if gotHBM := srv.resolveAcceleratorMemoryBytes(rs); gotHBM != tc.wantHBM {
+			t.Errorf("%s (%s): resolveAcceleratorMemoryBytes = %d, want %d", tc.accelerator, tc.device, gotHBM, tc.wantHBM)
+		}
+	}
+}
