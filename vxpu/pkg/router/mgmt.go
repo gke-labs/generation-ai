@@ -205,6 +205,17 @@ type mgmtIndexBenchmark struct {
 	ModelHref string
 }
 
+type mgmtFunctionHealthRow struct {
+	// FunctionPlanHealth holds the evaluated roofline metrics and optional BADPLAN link.
+	FunctionPlanHealth
+	// Device is the target device or generic accelerator label for the session.
+	Device string
+	// CompileStatus is the lowercase compilation state reported by the worker.
+	CompileStatus string
+	// HasUtilization reports whether roofline utilization was computed from warm calls.
+	HasUtilization bool
+}
+
 type mgmtIndexView struct {
 	// Status is the RouterStatus protobuf payload.
 	Status *pb.RouterStatus
@@ -220,8 +231,8 @@ type mgmtIndexView struct {
 	StatusJSONHref string
 	// SnapshotJSONHref is the relative static link to snapshot.json in static export mode.
 	SnapshotJSONHref string
-	// SessionBadPlans maps each active session ID to flagged BADPLAN diagnostics for its functions.
-	SessionBadPlans map[string][]FunctionPlanHealth
+	// FunctionHealth lists evaluated roofline health and optional BADPLAN links for active DefineFunctions.
+	FunctionHealth []mgmtFunctionHealthRow
 }
 
 func renderMgmtIndexHTML(view mgmtIndexView) ([]byte, error) {
@@ -332,7 +343,7 @@ func (s *Server) handleMgmtIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	view := liveMgmtIndexView(st)
-	view.SessionBadPlans = s.collectSessionBadPlans(st.GetSessions())
+	view.FunctionHealth = s.collectSessionFunctionHealth(st.GetSessions())
 	htmlBytes, err := renderMgmtIndexHTML(view)
 	if err != nil {
 		klog.FromContext(r.Context()).Error(err, "Failed to render management index page")
@@ -345,16 +356,40 @@ func (s *Server) handleMgmtIndex(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) collectSessionBadPlans(sessions []*pb.SessionFunctionStats) map[string][]FunctionPlanHealth {
-	out := make(map[string][]FunctionPlanHealth)
+func formatCompileStatus(st pb.FunctionCompileStatus) string {
+	if st == pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_UNSPECIFIED {
+		return ""
+	}
+	return strings.ToLower(strings.TrimPrefix(st.String(), "FUNCTION_COMPILE_STATUS_"))
+}
+
+func (s *Server) collectSessionFunctionHealth(sessions []*pb.SessionFunctionStats) []mgmtFunctionHealthRow {
+	var rows []mgmtFunctionHealthRow
 	for _, sess := range sessions {
-		if sess != nil && !sess.GetStatsUnavailable() {
-			if bad := s.EvaluateSessionPlanHealth(sess.GetSessionId(), sess.GetFunctions()); len(bad) > 0 {
-				out[sess.GetSessionId()] = bad
+		if sess == nil || sess.GetStatsUnavailable() {
+			continue
+		}
+		for _, fn := range sess.GetFunctions() {
+			if fn == nil {
+				continue
 			}
+			plan, ok := s.functionPlans.Get(functionPlanKey{sessionID: sess.GetSessionId(), handle: fn.GetHandle()})
+			if !ok && fn.GetCompileStatus() != pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_EAGER_FALLBACK {
+				continue
+			}
+			h := EvaluateFunctionPlanHealth(plan, fn)
+			if h.Name == "" {
+				h.Name = fmt.Sprintf("#%d", fn.GetHandle())
+			}
+			rows = append(rows, mgmtFunctionHealthRow{
+				FunctionPlanHealth: h,
+				Device:             cmp.Or(sess.GetDevice(), plan.Accelerator),
+				CompileStatus:      formatCompileStatus(fn.GetCompileStatus()),
+				HasUtilization:     h.PredictedMinMs > 0 && h.ActualWarmMs > 0 && fn.GetWarmCallCount() > 0,
+			})
 		}
 	}
-	return out
+	return rows
 }
 
 func (s *Server) handleMgmtInstancePlan(w http.ResponseWriter, r *http.Request) {

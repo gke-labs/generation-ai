@@ -190,6 +190,7 @@
     <a class="nav-pill" href="#models">Models <span class="nav-count">{{len .Models}}</span></a>
     <a class="nav-pill" href="#executors">Active Executors <span class="nav-count">{{len .Instances}}</span></a>
     <a class="nav-pill" href="#workers">Tensor Workers <span class="nav-count">{{if .Status}}{{len .Status.Workers}}{{else}}0{{end}}</span></a>
+    {{if .FunctionHealth}}<a class="nav-pill" href="#function-health">Function Health <span class="nav-count">{{len .FunctionHealth}}</span></a>{{end}}
     {{if .Benchmarks}}<a class="nav-pill" href="#benchmarks">Measured Benchmarks <span class="nav-count">{{len .Benchmarks}}</span></a>{{end}}
   </nav>
 
@@ -456,8 +457,33 @@
             </td>
             <td class="mono">
               {{if .StatsUnavailable}}<span class="muted">&mdash;</span>{{else if sessionFunctions .Functions}}{{sessionFunctions .Functions}}{{else}}<span class="muted">no functions called</span>{{end}}
-              {{if $.SessionBadPlans}}{{range index $.SessionBadPlans .SessionId}}<div style="margin-top:4px;"><a class="badge phase-refused" href="{{.IssueURL}}" target="_blank" rel="noopener">Report BADPLAN{{if .Name}}: {{.Name}}{{end}}</a></div>{{end}}{{end}}
             </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {{end}}
+
+  {{if .FunctionHealth}}
+  <section id="function-health">
+    <h2>Function Health</h2>
+    <div class="card">
+      <table>
+        <thead>
+          <tr><th>Function</th><th>Device</th><th>Compile Status</th><th class="num">Predicted Min</th><th class="num">Warm Mean</th><th class="num">Utilization</th><th>Health</th></tr>
+        </thead>
+        <tbody>
+          {{range .FunctionHealth}}
+          <tr>
+            <td class="mono"><strong>{{.Name}}</strong></td>
+            <td class="mono">{{if .Device}}{{.Device}}{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+            <td class="mono">{{if .CompileStatus}}{{.CompileStatus}}{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+            <td class="num mono">{{if gt .PredictedMinMs 0.0}}{{formatFloat .PredictedMinMs 2}} ms{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+            <td class="num mono">{{if gt .ActualWarmMs 0.0}}{{formatFloat .ActualWarmMs 2}} ms{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+            <td class="num mono">{{if .HasUtilization}}{{formatFloat .UtilizationPct 1}}%{{else}}<span class="muted">&mdash;</span>{{end}}</td>
+            <td>{{if .BadPlan}}<a class="badge phase-refused" href="{{.IssueURL}}" target="_blank" rel="noopener">Report BADPLAN{{if .Name}}: {{.Name}}{{end}}</a>{{else}}<span class="badge phase-passed">healthy</span>{{end}}</td>
           </tr>
           {{end}}
         </tbody>
