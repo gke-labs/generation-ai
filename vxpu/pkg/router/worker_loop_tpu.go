@@ -91,7 +91,7 @@ func applyTPUWhileLoops(g *loopGraph, insideWholeGraph bool) (scanCount, subgrap
 		nestedHasSub := cHasSub || bHasSub
 		if lw != pb.WhileLoopLowering_WHILE_LOOP_LOWERING_UNSPECIFIED {
 			hasSubgraphs = hasSubgraphs || nestedHasSub || lw == pb.WhileLoopLowering_WHILE_LOOP_LOWERING_SUBGRAPHS
-		} else if iters, ok := detectFixedWhileLoopIterations(g, i); !nestedHasSub && ok {
+		} else if iters, ok := detectFixedWhileLoopIterations(g, i); !nestedHasSub && !hasHostEmbeddingOp(g.ops[i].cond) && !hasHostEmbeddingOp(g.ops[i].body) && ok {
 			wl.Lowering, wl.FixedIterations = pb.WhileLoopLowering_WHILE_LOOP_LOWERING_SCAN, iters
 			scanCount++
 		} else if !insideWholeGraph {

@@ -1015,7 +1015,7 @@ func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionReque
 		fwd = proto.CloneOf(req)
 		fwd.SessionId = rs.backendSessionID
 	}
-	rewritten, rewrites := rewriteDefineFunctionForDevice(fwd, rs.device)
+	rewritten, rewrites := rewriteDefineFunctionForDevice(fwd, rs.device, s.resolveAcceleratorMemoryBytes(rs))
 	if len(rewrites) > 0 {
 		klog.FromContext(ctx).V(1).Info(
 			"Fused DefineFunction op graph",

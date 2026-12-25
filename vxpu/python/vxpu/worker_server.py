@@ -1865,6 +1865,7 @@ class _CompiledFunction:
     has_while_loop: bool = False
     dynamic_input_slots: frozenset[int] = frozenset()
     static_input_slots: frozenset[int] = frozenset()
+    host_bound_handles: frozenset[int] = frozenset()
     fold_plan: _ConstantFoldPlan | None = None
     _compiled_entry: _CompiledGraphCacheEntry | None = None
     _compiled_succeeded: bool = False
@@ -3847,12 +3848,14 @@ class _Session:
         handles: Sequence[int],
         *,
         enforce_on_exit: bool = True,
+        host_handles: frozenset[int] = frozenset(),
     ) -> contextlib.AbstractContextManager[worker_memory.CallPrefetcher]:
         self.flush_fast_table()
         return self.memory.call_prefetcher(
             self.session_id,
             handles,
             enforce_on_exit=enforce_on_exit,
+            host_handles=host_handles,
         )
 
     def get_tensor_entry(self, handle: int) -> worker_memory.ResidentTensor:
@@ -6238,10 +6241,66 @@ def _compile_subgraph(
         compile_mode=compile_mode,
         has_while_loop=has_while_loop,
     )
+    fn.host_bound_handles = _collect_host_embedding_bound_handles(fn)
     fn.fold_plan = _build_constant_fold_plan(
         fn, op_used_slots, op_has_writes, defined_at, alias_children, all_written_slots
     )
     return fn
+
+
+def _has_host_embedding_op(fn: _CompiledFunction) -> bool:
+    """Reports whether fn or any nested while-loop subgraph executes vxpu.host_embedding.default."""
+    for op in fn.ops:
+        if op.op_name == "vxpu.host_embedding.default":
+            return True
+        if (wl := op.while_loop) is not None and (_has_host_embedding_op(wl.cond) or _has_host_embedding_op(wl.body)):
+            return True
+    return False
+
+
+def _collect_host_embedding_bound_handles(fn: _CompiledFunction) -> frozenset[int]:
+    """Returns bound handles used exclusively as vxpu.host_embedding weights across fn."""
+    if not fn.bound_input_handles:
+        return frozenset()
+    used_embed: set[int] = set()
+    disqualified: set[int] = set()
+
+    def scan(sub: _CompiledFunction, slot_to_handle: Mapping[int, int]) -> None:
+        if not slot_to_handle:
+            return
+        disqualified.update(slot_to_handle[s] for s in sub.output_slots if s in slot_to_handle)
+        for op in sub.ops:
+            if (wl := op.while_loop) is not None:
+                disqualified.update(slot_to_handle[s] for s in wl.carried_slots if s in slot_to_handle)
+                inner = {len(wl.carried_slots) + j: slot_to_handle[inv] for j, inv in enumerate(wl.invariant_slots) if inv in slot_to_handle}
+                scan(wl.cond, inner)
+                scan(wl.body, inner)
+                if (sp := wl.speculation) is not None:
+                    if isinstance(sp.verify_body, _CompiledFunction):
+                        v_base = 2 + len(sp.verify_carried_indices)
+                        v_map = {
+                            v_base + offset: slot_to_handle[wl.invariant_slots[i_idx]]
+                            for offset, i_idx in enumerate(sp.verify_invariant_indices)
+                            if wl.invariant_slots[i_idx] in slot_to_handle
+                        }
+                        scan(sp.verify_body, v_map)
+                    if isinstance(sp.sample_guard, _CompiledFunction):
+                        g_map = {j: slot_to_handle[inv] for j, inv in enumerate(wl.invariant_slots) if inv in slot_to_handle}
+                        scan(sp.sample_guard, g_map)
+                continue
+            w_arg = (
+                op.args[0] if op.args else next((v for k, v in op.kwargs if k == "weight"), None)
+            ) if op.op_name == "vxpu.host_embedding.default" else None
+            other: set[int] = set()
+            for a in (*op.args, *(v for _, v in op.kwargs)):
+                if a is not w_arg:
+                    _collect_compiled_arg_slots(a, other)
+            disqualified.update(slot_to_handle[s] for s in other if s in slot_to_handle)
+            if w_arg is not None and w_arg.slot is not None and w_arg.slot in slot_to_handle and w_arg.slot not in other:
+                used_embed.add(slot_to_handle[w_arg.slot])
+
+    scan(fn, {fn.num_inputs + i: h for i, h in enumerate(fn.bound_input_handles)})
+    return frozenset(used_embed - disqualified)
 
 
 def compile_function(
@@ -6773,7 +6832,7 @@ def _make_define_aoti_build_job(
     remote_cache: modelstore.ArtifactCache | None = None,
 ) -> _DefineAOTIBuildJob | None:
     """Snapshots fn's op graph and tensor metadata for an isolated background .pt2 build."""
-    if fn.has_while_loop:
+    if fn.has_while_loop or fn.host_bound_handles or _has_host_embedding_op(fn):
         return None
     import torch._inductor.config as inductor_config
 
@@ -7462,12 +7521,13 @@ def _compile_op_graph(
         else:
             _configure_inductor_cache(inductor_cache_dir)
             compile_options = _inductor_compile_options(device, fn.compile_mode)
+            fullgraph = not _has_host_embedding_op(fn)
             if compile_options is not None:
                 compiled = torch.compile(
-                    module, backend="inductor", fullgraph=True, options=compile_options
+                    module, backend="inductor", fullgraph=fullgraph, options=compile_options
                 )
             else:
-                compiled = torch.compile(module, backend="inductor", fullgraph=True)
+                compiled = torch.compile(module, backend="inductor", fullgraph=fullgraph)
         forward_code: types.CodeType | None = None
         linecache_keys: tuple[str, ...] = ()
         if isinstance(compiled, _OptimizedModule):
@@ -8956,6 +9016,8 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                             grpc.StatusCode.NOT_FOUND,
                             f"bound tensor handle {missing} not found in session {session.session_id!r}",
                         )
+                    for h in fn.host_bound_handles:
+                        session.memory.offload_to_host(session.session_id, h)
                     fold_plan = fn.fold_plan
                     cached_handles = (
                         tuple(fn.bound_input_handles[s - fn.num_inputs] for s in fold_plan.kept_bound_slots)
@@ -8971,6 +9033,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                             cached_handles,
                             watched_handles=watched,
                             on_invalidate=fold_plan.clear_cache if fold_plan is not None else None,
+                            host_handles=fn.host_bound_handles,
                         ),
                         session.memory.unregister_bound_cache,
                     )
@@ -9111,8 +9174,13 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                         [*dynamic_handles, *mutated_bound] if mutated_bound else dynamic_handles
                     )
             spec_stats_list: list[worker_pb2.SpeculationRunStats] = []
+            host_handles: frozenset[int] = (
+                fn.host_bound_handles if isinstance(fn, _CompiledFunction) else frozenset()
+            )
             with _rollback_handles(session) as created:
-                with session.call_prefetcher(prefetch_handles) as prefetcher:
+                with session.call_prefetcher(
+                    prefetch_handles, host_handles=host_handles
+                ) as prefetcher:
                     outputs, timer, ran_cold = _execute_call_function(
                         session,
                         fn,

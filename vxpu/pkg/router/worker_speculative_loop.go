@@ -1414,7 +1414,7 @@ func findPromptOuterSlot(
 	numCarried := len(wl.GetCarriedSlots())
 	for _, useIdx := range bodyIdx.uses[inputIdsSlot] {
 		op := bodyIdx.ops[useIdx]
-		if op.GetOp() != "aten.embedding.default" {
+		if op.GetOp() != "aten.embedding.default" && op.GetOp() != hostEmbeddingWorkerOp {
 			continue
 		}
 		wSlot, okW := argAtSlot(op, 0)
@@ -1431,7 +1431,7 @@ func findPromptOuterSlot(
 	outerMeta := req.GetSlotMeta()
 	for i := range loopOpIdx {
 		op := outer.ops[i].op
-		if op.GetOp() != "aten.embedding.default" {
+		if op.GetOp() != "aten.embedding.default" && op.GetOp() != hostEmbeddingWorkerOp {
 			continue
 		}
 		wSlot, okW := argAtSlot(op, 0)

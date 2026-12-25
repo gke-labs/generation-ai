@@ -128,7 +128,7 @@ func (s *Server) recordDefinedFunctionPlan(sessionID string, rs resolvedWorkerSe
 	})
 }
 
-func (s *Server) resolveRooflineHardware(rs resolvedWorkerSession) (string, RooflineHardware) {
+func (s *Server) resolveSessionMachine(rs resolvedWorkerSession) *machines.Machine {
 	var m *machines.Machine
 	if rs.endpoint != "" {
 		s.mu.RLock()
@@ -147,6 +147,24 @@ func (s *Server) resolveRooflineHardware(rs resolvedWorkerSession) (string, Roof
 		m, _ = machines.Find(s.accelerator)
 		m = cmp.Or(m, machines.Match(&pb.Probe{Gpu: strings.TrimSpace(s.accelerator), GpuCount: 1}))
 	}
+	return m
+}
+
+func (s *Server) resolveAcceleratorMemoryBytes(rs resolvedWorkerSession) int64 {
+	if kernelplan.NormalizeDeviceType(rs.device) == "cpu" {
+		return 0
+	}
+	if mem := rs.deviceProperties.GetTotalMemoryBytes(); mem > 0 {
+		return int64(min(mem, math.MaxInt64))
+	}
+	if m := s.resolveSessionMachine(rs); m != nil && m.GPU != nil {
+		return m.GPU.MemoryBytes
+	}
+	return 0
+}
+
+func (s *Server) resolveRooflineHardware(rs resolvedWorkerSession) (string, RooflineHardware) {
+	m := s.resolveSessionMachine(rs)
 	if m == nil {
 		return cmp.Or(sanitizeBadPlanText(rs.deviceProperties.GetName(), badPlanMaxNameRunes), kernelplan.NormalizeDeviceType(rs.device), "unknown"), RooflineHardware{}
 	}

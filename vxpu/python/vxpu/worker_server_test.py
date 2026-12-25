@@ -10722,6 +10722,144 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         call(self._define_packed_qkv_mm(sid, [h_dead, h_alias, h_other], name="qkv_guards", compile_fn=False), h_x1)
         self.assertEqual((tier(h_dead), tier(h_alias), tier(h_other)), (worker_memory.Tier.HOST, worker_memory.Tier.DEVICE, worker_memory.Tier.DEVICE))
 
+    def test_host_embedding_exact_parity_and_bound_execution(self) -> None:
+        self.assertIsNotNone(ops.host_embedding)
+        gen = torch.Generator().manual_seed(0)
+        for dtype in (torch.float32, torch.bfloat16):
+            weight = torch.randn(32, 16, generator=gen, dtype=dtype)
+            indices = torch.tensor([[0, 5, 31, 3], [7, 0, 12, 19]], dtype=torch.int64)
+            expected = torch.ops.aten.embedding.default(weight, indices, 0)
+            got = torch.ops.vxpu.host_embedding.default(weight, indices, 0)
+            self.assertEqual((got.device, got.dtype), (indices.device, expected.dtype))
+            self.assertTrue(torch.equal(got, expected))
+            if torch.cuda.is_available():
+                got_cuda = torch.ops.vxpu.host_embedding.default(weight, indices.to("cuda"), 0)
+                self.assertEqual(got_cuda.device.type, "cuda")
+                self.assertTrue(torch.equal(got_cuda.cpu(), expected))
+
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest()).session_id
+        weight = torch.randn(16, 8, generator=gen, dtype=torch.bfloat16)
+        indices = torch.tensor([[1, 4, 15]], dtype=torch.int64)
+        w_h, i_h = self._put_tensor(sid, weight).handle, self._put_tensor(sid, indices).handle
+        fn_h = self.stub.DefineFunction(worker_pb2.DefineFunctionRequest(
+            session_id=sid, name="host_embed", num_inputs=1, bound_input_handles=[w_h],
+            ops=[worker_pb2.FunctionOp(op="vxpu.host_embedding.default", args=[worker_pb2.OpArg(value_slot=1), worker_pb2.OpArg(value_slot=0)])],
+            output_slots=[2],
+        )).handle
+        fn = self.servicer._sessions[sid].functions[fn_h]  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(fn.host_bound_handles, frozenset({w_h}))
+        out_h = self.stub.CallFunction(worker_pb2.CallFunctionRequest(session_id=sid, handle=fn_h, input_handles=[i_h])).outputs[0].handle
+        self.assertTrue(torch.equal(self._get_tensor(sid, out_h), torch.ops.aten.embedding.default(weight, indices)))
+        self.assertIsNone(worker_server._make_define_aoti_build_job(fn, "/tmp", "k", (indices, weight)))  # pyright: ignore[reportPrivateUsage]
+
+        # Dynamo graph-breaks around vxpu::host_embedding while compiling surrounding ops.
+        compiled_graphs = 0
+
+        def count_backend(gm: torch.fx.GraphModule, _ex: object) -> Callable[..., object]:
+            nonlocal compiled_graphs
+            compiled_graphs += 1
+            return gm.forward
+
+        def step(w: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+            return torch.ops.vxpu.host_embedding.default(w, idx) + 1.0
+
+        compiled_step = torch.compile(step, backend=count_backend, fullgraph=False)
+        self.assertTrue(torch.equal(compiled_step(weight, indices), torch.ops.aten.embedding.default(weight, indices) + 1.0))
+        self.assertGreaterEqual(compiled_graphs, 1)
+
+        # Shared weight offloaded once to host RAM: no repeated disk reads, fast-table stays active, budget respected.
+        with tempfile.TemporaryDirectory() as tmp:
+            blob_path = os.path.join(tmp, "w.bin")
+            raw = worker_server.tensor_to_bytes(weight)
+            with open(blob_path, "wb") as f:
+                f.write(raw)
+            src = worker_memory.WeightSource(
+                blob_sha256="sha",
+                blob_path=blob_path,
+                tensor_name="w",
+                data_offset=0,
+                nbytes=len(raw),
+                shape=tuple(weight.shape),
+                dtype=weight.dtype,
+            )
+            fake_dev = torch.device("cuda", 0)
+            mem = worker_memory.TensorMemoryManager(worker_memory.SwapConfig(host_budget_bytes=len(raw)))
+            mem.store_shared_weight("s", 1, src, torch.device("cpu"))
+            entry1 = mem._entries[("s", 1)]  # pyright: ignore[reportPrivateUsage]
+            assert entry1.shared is not None
+            entry1.device = fake_dev
+            entry1.shared.device = fake_dev
+            entry1.shared.tensor = None
+            mem._release_device_bytes_locked(entry1.shared.storage_key, entry1.shared.nbytes)  # pyright: ignore[reportPrivateUsage]
+            entry1.shared.storage_key = None
+            mem.store("s", 2, indices, read_only=False)
+            with mock.patch.object(worker_memory, "_load_weight_tensor", wraps=worker_memory._load_weight_tensor) as load_spy:  # pyright: ignore[reportPrivateUsage]
+                mem.offload_to_host("s", 1)
+                cache = mem.register_bound_cache("s", (1,), host_handles=frozenset({1}))
+                resolved = mem.resolve_bound_cache(cache)
+                assert resolved is not None
+                self.assertTrue(torch.equal(resolved[0].tensor, weight))
+                with mem.call_prefetcher("s", (1,), host_handles=frozenset({1})) as pf:
+                    pf.schedule((1,))
+                    self.assertTrue(torch.equal(pf.await_handle(1).tensor, weight))
+                self.assertEqual(load_spy.call_count, 1)
+            self.assertEqual((mem.stats().device_bytes, mem.stats().host_bytes), (indices.nbytes, len(raw)))
+            exported = mem.export_resident_entries("s")
+            assert exported is not None
+            self.assertEqual([h for h, *_ in exported[1]], [2])
+            mem_tight = worker_memory.TensorMemoryManager(worker_memory.SwapConfig(host_budget_bytes=len(raw) - 1))
+            mem_tight.store_shared_weight("s", 1, src, torch.device("cpu"))
+            tight_e = mem_tight._entries[("s", 1)]  # pyright: ignore[reportPrivateUsage]
+            assert tight_e.shared is not None
+            tight_e.device = fake_dev
+            tight_e.shared.device = fake_dev
+            tight_e.shared.tensor = None
+            mem_tight.offload_to_host("s", 1)
+            self.assertEqual(mem_tight.stats().host_bytes, 0)
+
+        # Speculative while-loop verify_body slot map preserves host_bound_handles even when layout differs from body.
+        def op(name: str, *args: worker_pb2.OpArg) -> worker_pb2.FunctionOp:
+            return worker_pb2.FunctionOp(op=name, args=list(args))
+
+        def slot(s: int) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(value_slot=s)
+
+        def iv(v: int) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(int_val=v)
+
+        spec_fn = worker_server.compile_function(
+            worker_pb2.DefineFunctionRequest(
+                name="spec_host_embed",
+                num_inputs=2,  # slot 0=step, 1=tok
+                bound_input_handles=[10, 11],  # slot 2=ple_w, 3=other_w
+                ops=[worker_pb2.FunctionOp(while_loop=worker_pb2.WhileLoopOp(
+                    carried_slots=[0, 1], invariant_slots=[2, 3],
+                    cond=worker_pb2.FunctionSubgraph(num_inputs=4, ops=[op("aten.lt.Scalar", slot(0), iv(2))], output_slots=[4]),
+                    body=worker_pb2.FunctionSubgraph(num_inputs=4, ops=[op("vxpu.host_embedding.default", slot(2), slot(1)), op("aten.add.Scalar", slot(0), iv(1))], output_slots=[5, 1]),
+                    speculation=worker_pb2.WhileLoopSpeculationPlan(
+                        max_draft_depth=2, initial_draft_depth=2, max_ngram_order=2,
+                        step_carried_index=0, token_carried_index=1, output_tokens_carried_index=1,
+                        max_steps=2, max_cache_len=4,
+                        verify_carried_indices=[0], verify_invariant_indices=[1, 0],
+                        verify_body=worker_pb2.FunctionSubgraph(
+                            num_inputs=5,  # 0=draft_tok, 1=draft_pos, 2=carried[0], 3=inv[1](other_w), 4=inv[0](ple_w)
+                            ops=[op("vxpu.host_embedding.default", slot(4), slot(0)), op("aten.add.Tensor", slot(3), slot(3))],
+                            output_slots=[5, 6],
+                        ),
+                        sample_guard=worker_pb2.FunctionSubgraph(
+                            num_inputs=2,  # 0=inv[0](ple_w), 1=inv[1](other_w)
+                            ops=[op("aten.gt.Scalar", slot(1), iv(0))],
+                            output_slots=[2],
+                        ),
+                    ),
+                ))],
+                output_slots=[4, 5],
+            ),
+            torch.device("cpu"),
+        )
+        self.assertEqual(spec_fn.host_bound_handles, frozenset({10}))
+
 
 @unittest.skipUnless(_has_torch, "requires torch")
 class TestWorkerServicerXLA(unittest.TestCase):

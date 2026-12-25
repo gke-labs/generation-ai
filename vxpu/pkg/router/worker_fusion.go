@@ -189,15 +189,15 @@ func activeRewriteRulesWithLookup(device string, rules []ssaRewriteRule, lookup 
 // CallFunction, so mislabeled graphs rely on kernel argument validators failing
 // closed at runtime (and hoisting across pure intervening ops may shift runtime
 // error ordering).
-func rewriteDefineFunctionForDevice(req *pb.DefineFunctionRequest, device string) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
-	return rewriteDefineFunctionForDeviceWithRules(req, device, activeRewriteRulesForDevice(device, defaultRewriteRules))
+func rewriteDefineFunctionForDevice(req *pb.DefineFunctionRequest, device string, hbmBudgetBytes ...int64) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
+	return rewriteDefineFunctionForDeviceWithRules(req, device, activeRewriteRulesForDevice(device, defaultRewriteRules), hbmBudgetBytes...)
 }
 
-func rewriteDefineFunctionForDeviceWithRules(req *pb.DefineFunctionRequest, device string, active []ssaRewriteRule) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
-	return rewriteDefineFunctionWithPagedKV(req, device, active, 0)
+func rewriteDefineFunctionForDeviceWithRules(req *pb.DefineFunctionRequest, device string, active []ssaRewriteRule, hbmBudgetBytes ...int64) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
+	return rewriteDefineFunctionWithPagedKV(req, device, active, 0, hbmBudgetBytes...)
 }
 
-func rewriteDefineFunctionWithPagedKV(req *pb.DefineFunctionRequest, device string, active []ssaRewriteRule, pagedKVPageSize int64) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
+func rewriteDefineFunctionWithPagedKV(req *pb.DefineFunctionRequest, device string, active []ssaRewriteRule, pagedKVPageSize int64, hbmBudgetBytes ...int64) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
 	cur := req
 	var summary []*pb.FunctionRewriteRuleInfo
 	if len(active) > 0 {
@@ -211,6 +211,17 @@ func rewriteDefineFunctionWithPagedKV(req *pb.DefineFunctionRequest, device stri
 				AppliedCount: uint32(count),
 			})
 		}
+	}
+	var budget int64
+	if len(hbmBudgetBytes) > 0 {
+		budget = hbmBudgetBytes[0]
+	}
+	if offloaded, count := rewriteHostEmbeddings(cur, device, budget); count > 0 {
+		cur = offloaded
+		summary = append(summary, &pb.FunctionRewriteRuleInfo{
+			Rule:         hostEmbeddingRuleName,
+			AppliedCount: uint32(count),
+		})
 	}
 	if hasWhileLoop(cur.GetOps()) && len(cur.GetBoundInputHandles()) > 0 {
 		if hoisted, count := hoistWhileLoopBoundWeights(cur); count > 0 {
