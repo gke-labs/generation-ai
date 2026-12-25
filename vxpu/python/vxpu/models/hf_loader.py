@@ -294,7 +294,13 @@ def set_module_tensor(
     params = dict(module.named_parameters(recurse=False))
     if attr in params:
         expected_shape = tuple(params[attr].shape)
-        if tuple(tensor.shape) != expected_shape:
+        packed_fp4_match = (
+            tensor.dtype in (torch.int8, torch.uint8)
+            and tensor.ndim >= 2
+            and tuple(tensor.shape[:-1]) == expected_shape[:-1]
+            and tensor.shape[-1] * 2 == expected_shape[-1]
+        )
+        if tuple(tensor.shape) != expected_shape and not packed_fp4_match:
             raise ValueError(
                 f"Shape mismatch for parameter {key!r}: expected {expected_shape}, got {tuple(tensor.shape)}"
             )

@@ -75,10 +75,6 @@ _FP32_PRESERVE_SUFFIXES: tuple[str, ...] = (
     ".hc_attn_scale",
     ".hc_ffn_scale",
 )
-_FP4_LUT: tuple[float, ...] = (
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-)
 _EXPERT_KEY_RE = re.compile(
     r"^model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(w[123])\.(weight|weight_scale_inv)$"
 )
@@ -1419,16 +1415,6 @@ class DeepSeekV41ForCausalLM(nn.Module):
         )
 
 
-def _unpack_fp4(packed: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    b = packed if packed.dtype == torch.uint8 else packed.view(torch.uint8)
-    table = torch.tensor(_FP4_LUT, dtype=torch.float32, device=b.device)
-    low = table[(b & 0x0F).long()]
-    high = table[((b >> 4) & 0x0F).long()]
-    vals = torch.stack((low, high), dim=-1).flatten(-2)
-    block_size = vals.shape[-1] // scale.shape[-1]
-    return (vals.reshape(*vals.shape[:-1], scale.shape[-1], block_size) * scale.float().unsqueeze(-1)).flatten(-2).to(dtype)
-
-
 def _normalize_hf_key(key: str) -> str | None:
     if key.startswith(("vision.", "model.vision.", "aligner.", "model.aligner.", "mtp.", "model.mtp.")):
         return None
@@ -1458,8 +1444,8 @@ def _normalize_hf_key(key: str) -> str | None:
     return key
 
 
-def _is_packed_fp4(tensor: torch.Tensor, expected_in_dim: int) -> bool:
-    return tensor.dtype in (torch.int8, torch.uint8) or tensor.shape[-1] * 2 == expected_in_dim
+def _is_packed_fp4(tensor: torch.Tensor) -> bool:
+    return tensor.dtype in (torch.int8, torch.uint8)
 
 
 def _load_packed_experts(
@@ -1470,7 +1456,6 @@ def _load_packed_experts(
     device: torch.device,
     dtype: torch.dtype | None,
 ) -> None:
-    target_dtype = dtype or config.dtype
     num_experts = config.n_routed_experts
     for layer_idx, keys in sorted(expert_keys_by_layer.items()):
         prefix = f"model.layers.{layer_idx}.mlp.experts"
@@ -1492,17 +1477,12 @@ def _load_packed_experts(
             s3 = source.pop_tensor(s3_key) if s3_key in keys else None
             s2 = source.pop_tensor(s2_key) if s2_key in keys else None
 
-            if _is_packed_fp4(w1, config.hidden_size):
+            if _is_packed_fp4(w1) or _is_packed_fp4(w3) or _is_packed_fp4(w2):
                 if s1 is None or s3 is None or s2 is None:
                     raise ValueError(f"Packed FP4 expert {prefix}.{e} is missing required scale tensor(s)")
-                w1_t = cast_weight(_unpack_fp4(w1, s1, target_dtype), device, dtype)
-                w3_t = cast_weight(_unpack_fp4(w3, s3, target_dtype), device, dtype)
-                w2_t = cast_weight(_unpack_fp4(w2, s2, target_dtype), device, dtype)
-                s1 = s3 = s2 = None
-            else:
-                w1_t = cast_weight(w1, device, dtype)
-                w3_t = cast_weight(w3, device, dtype)
-                w2_t = cast_weight(w2, device, dtype)
+            w1_t = cast_weight(w1, device, dtype)
+            w3_t = cast_weight(w3, device, dtype)
+            w2_t = cast_weight(w2, device, dtype)
             del w1, w3, w2
 
             if gu_bank is None:
@@ -1551,13 +1531,11 @@ def _load_packed_experts(
 
 def _load_stacked_experts(
     model: DeepSeekV41ForCausalLM,
-    config: DeepSeekV41Config,
     source: TensorSource,
     stacked_keys_by_layer: Mapping[int, set[str]],
     device: torch.device,
     dtype: torch.dtype | None,
 ) -> None:
-    target_dtype = dtype or config.dtype
     for layer_idx, keys in sorted(stacked_keys_by_layer.items()):
         mlp_prefix = f"model.layers.{layer_idx}.mlp"
         exp_prefix = f"{mlp_prefix}.experts"
@@ -1568,31 +1546,26 @@ def _load_stacked_experts(
         s3 = source.pop_tensor(f"{mlp_prefix}.w3_scale") if f"{mlp_prefix}.w3_scale" in keys else None
         s2 = source.pop_tensor(f"{mlp_prefix}.w2_scale") if f"{mlp_prefix}.w2_scale" in keys else None
 
-        if _is_packed_fp4(w1, config.hidden_size):
+        if _is_packed_fp4(w1) or _is_packed_fp4(w3) or _is_packed_fp4(w2):
             if s1 is None or s3 is None or s2 is None:
                 raise ValueError(f"Packed FP4 stacked experts for {mlp_prefix} are missing required scale tensor(s)")
-            gu_bank = torch.cat((_unpack_fp4(w1, s1, target_dtype), _unpack_fp4(w3, s3, target_dtype)), dim=1)
-            down_bank = _unpack_fp4(w2, s2, target_dtype)
-            del w1, w3, w2, s1, s3, s2
-            set_module_tensor(model, f"{exp_prefix}.gate_up_proj", cast_weight(gu_bank, device, dtype), optional_scale_attrs=_SCALE_ATTRS)
-            set_module_tensor(model, f"{exp_prefix}.down_proj", cast_weight(down_bank, device, dtype), optional_scale_attrs=_SCALE_ATTRS)
-        else:
-            gu_bank = torch.cat((w1, w3), dim=1)
-            del w1, w3
-            set_module_tensor(model, f"{exp_prefix}.gate_up_proj", cast_weight(gu_bank, device, dtype), optional_scale_attrs=_SCALE_ATTRS)
-            set_module_tensor(model, f"{exp_prefix}.down_proj", cast_weight(w2, device, dtype), optional_scale_attrs=_SCALE_ATTRS)
-            del w2
-            if (s1 is None) != (s3 is None):
-                raise ValueError(f"Asymmetric stacked expert gate/up scale for {mlp_prefix}")
-            if s1 is not None and s3 is not None:
-                set_module_tensor(
-                    model,
-                    f"{exp_prefix}.gate_up_proj_scale_inv",
-                    torch.cat((s1, s3), dim=1).to(device),
-                    optional_scale_attrs=_SCALE_ATTRS,
-                )
-            if s2 is not None:
-                set_module_tensor(model, f"{exp_prefix}.down_proj_scale_inv", s2.to(device), optional_scale_attrs=_SCALE_ATTRS)
+        gu_bank = torch.cat((w1, w3), dim=1)
+        del w1, w3
+        set_module_tensor(model, f"{exp_prefix}.gate_up_proj", cast_weight(gu_bank, device, dtype), optional_scale_attrs=_SCALE_ATTRS)
+        del gu_bank
+        set_module_tensor(model, f"{exp_prefix}.down_proj", cast_weight(w2, device, dtype), optional_scale_attrs=_SCALE_ATTRS)
+        del w2
+        if (s1 is None) != (s3 is None):
+            raise ValueError(f"Asymmetric stacked expert gate/up scale for {mlp_prefix}")
+        if s1 is not None and s3 is not None:
+            set_module_tensor(
+                model,
+                f"{exp_prefix}.gate_up_proj_scale_inv",
+                torch.cat((s1, s3), dim=1).to(device),
+                optional_scale_attrs=_SCALE_ATTRS,
+            )
+        if s2 is not None:
+            set_module_tensor(model, f"{exp_prefix}.down_proj_scale_inv", s2.to(device), optional_scale_attrs=_SCALE_ATTRS)
 
 
 def load_deepseek_v41_from_hf(
@@ -1655,7 +1628,7 @@ def load_deepseek_v41_from_hf(
         if expert_keys_by_layer:
             _load_packed_experts(model, config, source, expert_keys_by_layer, dev, dtype)
         if stacked_keys_by_layer:
-            _load_stacked_experts(model, config, source, stacked_keys_by_layer, dev, dtype)
+            _load_stacked_experts(model, source, stacked_keys_by_layer, dev, dtype)
 
         if config.tie_word_embeddings and "lm_head.weight" not in loaded:
             model.lm_head.weight = cast(nn.Parameter, model.model.embed_tokens.weight)
