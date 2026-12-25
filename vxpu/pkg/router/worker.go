@@ -656,6 +656,7 @@ func (r resolvedWorkerSession) onNotFound(ctx context.Context, s *Server, sessio
 	s.speculativeLoops.forgetSession(sessionID)
 	s.functionPlans.forgetSession(sessionID)
 	s.planFeedback.forgetSession(sessionID)
+	s.pagedKV.forgetSession(sessionID)
 	if r.isServingSession {
 		s.removeInstanceSession(r.servingModelKey, r.backendSessionID)
 		return
@@ -983,42 +984,116 @@ func (s *Server) PutTensor(ctx context.Context, req *pb.PutTensorRequest) (*pb.P
 
 // GetTensor forwards a tensor download directly to the session's backend worker.
 func (s *Server) GetTensor(ctx context.Context, req *pb.GetTensorRequest) (*pb.GetTensorResponse, error) {
-	if tp, ok := s.tpSessions.Get(req.GetSessionId()); ok {
+	sessionID := req.GetSessionId()
+	if tp, ok := s.tpSessions.Get(sessionID); ok {
 		return tp.GetTensor(ctx, req)
 	}
-	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.GetTensorRequest, sid string) { r.SessionId = sid }, false, func(c pb.TensorWorkerClient, r *pb.GetTensorRequest) (*pb.GetTensorResponse, error) {
+	fwd := req
+	refs, frees := collectBatchOpsHandles(req.GetPrefixOps())
+	refs = append(refs, req.GetHandle())
+	frees = append(frees, req.GetFreeHandles()...)
+	commit, err := s.preparePagedKVUnary(ctx, sessionID, refs, frees, func(extra []uint64) {
+		fwd = proto.CloneOf(fwd)
+		fwd.FreeHandles = append(fwd.FreeHandles, extra...)
+	})
+	if err != nil {
+		return nil, err
+	}
+	resp, err := forwardSessionRPC(ctx, s, sessionID, fwd, func(r *pb.GetTensorRequest, sid string) { r.SessionId = sid }, false, func(c pb.TensorWorkerClient, r *pb.GetTensorRequest) (*pb.GetTensorResponse, error) {
 		return c.GetTensor(ctx, r)
 	})
+	if err != nil {
+		return nil, err
+	}
+	if commit != nil {
+		commit()
+	}
+	return resp, nil
 }
 
 // RunOp forwards an operator invocation directly to the session's backend worker.
 func (s *Server) RunOp(ctx context.Context, req *pb.RunOpRequest) (*pb.RunOpResponse, error) {
-	if tp, ok := s.tpSessions.Get(req.GetSessionId()); ok {
+	sessionID := req.GetSessionId()
+	if tp, ok := s.tpSessions.Get(sessionID); ok {
 		return tp.RunOp(ctx, req)
 	}
-	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.RunOpRequest, sid string) { r.SessionId = sid }, false, func(c pb.TensorWorkerClient, r *pb.RunOpRequest) (*pb.RunOpResponse, error) {
+	fwd := req
+	var refs []uint64
+	collectOpArgHandles(req.GetArgs(), req.GetKwargs(), &refs)
+	commit, err := s.preparePagedKVUnary(ctx, sessionID, refs, req.GetFreeHandles(), func(extra []uint64) {
+		fwd = proto.CloneOf(fwd)
+		fwd.FreeHandles = append(fwd.FreeHandles, extra...)
+	})
+	if err != nil {
+		return nil, err
+	}
+	resp, err := forwardSessionRPC(ctx, s, sessionID, fwd, func(r *pb.RunOpRequest, sid string) { r.SessionId = sid }, false, func(c pb.TensorWorkerClient, r *pb.RunOpRequest) (*pb.RunOpResponse, error) {
 		return c.RunOp(ctx, r)
 	})
+	if err != nil {
+		return nil, err
+	}
+	if commit != nil {
+		commit()
+	}
+	return resp, nil
 }
 
 // RunOps forwards a batched operator invocation directly to the session's backend worker.
 func (s *Server) RunOps(ctx context.Context, req *pb.RunOpsRequest) (*pb.RunOpsResponse, error) {
-	if tp, ok := s.tpSessions.Get(req.GetSessionId()); ok {
+	sessionID := req.GetSessionId()
+	if tp, ok := s.tpSessions.Get(sessionID); ok {
 		return tp.RunOps(ctx, req)
 	}
-	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.RunOpsRequest, sid string) { r.SessionId = sid }, false, func(c pb.TensorWorkerClient, r *pb.RunOpsRequest) (*pb.RunOpsResponse, error) {
+	fwd := req
+	refs, frees := collectBatchOpsHandles(req.GetOps())
+	frees = append(frees, req.GetFreeHandles()...)
+	commit, err := s.preparePagedKVUnary(ctx, sessionID, refs, frees, func(extra []uint64) {
+		fwd = proto.CloneOf(fwd)
+		fwd.FreeHandles = append(fwd.FreeHandles, extra...)
+	})
+	if err != nil {
+		return nil, err
+	}
+	resp, err := forwardSessionRPC(ctx, s, sessionID, fwd, func(r *pb.RunOpsRequest, sid string) { r.SessionId = sid }, false, func(c pb.TensorWorkerClient, r *pb.RunOpsRequest) (*pb.RunOpsResponse, error) {
 		return c.RunOps(ctx, r)
 	})
+	if err != nil {
+		return nil, err
+	}
+	if commit != nil {
+		commit()
+	}
+	return resp, nil
 }
 
 // FreeTensors forwards tensor handle release directly to the session's backend worker.
 func (s *Server) FreeTensors(ctx context.Context, req *pb.FreeTensorsRequest) (*pb.FreeTensorsResponse, error) {
-	if tp, ok := s.tpSessions.Get(req.GetSessionId()); ok {
+	sessionID := req.GetSessionId()
+	if tp, ok := s.tpSessions.Get(sessionID); ok {
 		return tp.FreeTensors(ctx, req)
 	}
-	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.FreeTensorsRequest, sid string) { r.SessionId = sid }, true, func(c pb.TensorWorkerClient, r *pb.FreeTensorsRequest) (*pb.FreeTensorsResponse, error) {
+	fwd := req
+	var extraCount uint64
+	commit, err := s.preparePagedKVUnary(ctx, sessionID, nil, req.GetHandles(), func(extra []uint64) {
+		fwd = proto.CloneOf(fwd)
+		fwd.Handles = append(fwd.Handles, extra...)
+		extraCount = uint64(len(extra))
+	})
+	if err != nil {
+		return nil, err
+	}
+	resp, err := forwardSessionRPC(ctx, s, sessionID, fwd, func(r *pb.FreeTensorsRequest, sid string) { r.SessionId = sid }, true, func(c pb.TensorWorkerClient, r *pb.FreeTensorsRequest) (*pb.FreeTensorsResponse, error) {
 		return c.FreeTensors(ctx, r)
 	})
+	if err != nil {
+		return nil, err
+	}
+	if commit != nil {
+		commit()
+		resp.FreedCount -= min(resp.FreedCount, extraCount)
+	}
+	return resp, nil
 }
 
 // Sync forwards a device synchronization barrier directly to the session's
@@ -1056,6 +1131,7 @@ func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionReque
 	}
 	var (
 		rewrites      []*pb.FunctionRewriteRuleInfo
+		pagedPlan     *pagedKVFunctionPlan
 		planVariant   = planVariantBaseline
 		backoffReason string
 	)
@@ -1070,7 +1146,11 @@ func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionReque
 		)
 	} else {
 		var rewritten *pb.DefineFunctionRequest
-		rewritten, rewrites = rewriteDefineFunctionForDevice(fwd, rs.device, s.resolveAcceleratorMemoryBytes(rs))
+		if pageSize := s.pagedKVPageSize.Load(); pageSize > 0 {
+			rewritten, rewrites, pagedPlan = rewriteDefineFunctionWithPagedKV(fwd, rs.device, activeRewriteRulesForDevice(rs.device, defaultRewriteRules), pageSize, s.resolveAcceleratorMemoryBytes(rs))
+		} else {
+			rewritten, rewrites = rewriteDefineFunctionForDevice(fwd, rs.device, s.resolveAcceleratorMemoryBytes(rs))
+		}
 		if len(rewrites) > 0 {
 			klog.FromContext(ctx).V(1).Info(
 				"Fused DefineFunction op graph",
@@ -1091,6 +1171,10 @@ func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionReque
 		return nil, err
 	}
 	rs.touch(s)
+	if pagedPlan != nil {
+		s.pagedKV.registerFunction(sessionID, resp.GetHandle(), pagedPlan)
+		resp.NumInputs = req.GetNumInputs()
+	}
 	s.recordDefinedFunctionPlan(sessionID, accel, hw, fwd, rewrites, resp.GetHandle(), feedbackKey, planVariant, backoffReason)
 	if plan := firstSpeculativePlan(fwd.GetOps()); plan != nil {
 		s.speculativeLoops.register(
@@ -1171,11 +1255,47 @@ func (s *Server) CallFunction(ctx context.Context, req *pb.CallFunctionRequest) 
 		return tp.CallFunction(ctx, req)
 	}
 	fwdReq := req
+	var commitPagedFrees func()
+	if s.pagedKV.getSession(sessionID) != nil {
+		if len(req.GetPrefixOps()) > 0 {
+			if _, err := s.RunOps(ctx, &pb.RunOpsRequest{SessionId: sessionID, Ops: req.GetPrefixOps()}); err != nil {
+				return nil, err
+			}
+			fwdReq = proto.CloneOf(fwdReq)
+			fwdReq.PrefixOps = nil
+		}
+		rs, err := s.resolveWorkerSession(ctx, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		translated, ok, err := s.pagedKV.translateCall(ctx, sessionID, rs, req.GetHandle(), req.GetInputHandles(), nil)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			if fwdReq == req {
+				fwdReq = proto.CloneOf(fwdReq)
+			}
+			fwdReq.InputHandles = translated
+		} else if err := s.pagedKV.materializeHandles(ctx, sessionID, rs, req.GetInputHandles(), nil); err != nil {
+			return nil, err
+		}
+		if commitPagedFrees, err = s.preparePagedKVUnary(ctx, sessionID, nil, req.GetFreeHandles(), func(extra []uint64) {
+			if fwdReq == req {
+				fwdReq = proto.CloneOf(fwdReq)
+			}
+			fwdReq.FreeHandles = append(fwdReq.FreeHandles, extra...)
+		}); err != nil {
+			return nil, err
+		}
+	}
 	needDepth := req.SpeculationDepth == nil
 	needDrafter := req.SpeculationDrafter == nil && (needDepth || req.GetSpeculationDepth() > 0)
 	if needDepth || needDrafter {
 		if depth, drafter, ok := s.speculativeLoops.choose(sessionID, req.GetHandle()); ok {
-			fwdReq = proto.CloneOf(req)
+			if fwdReq == req {
+				fwdReq = proto.CloneOf(req)
+			}
 			if needDepth {
 				fwdReq.SpeculationDepth = proto.Uint32(depth)
 			}
@@ -1189,6 +1309,9 @@ func (s *Server) CallFunction(ctx context.Context, req *pb.CallFunctionRequest) 
 	})
 	if err != nil {
 		return nil, err
+	}
+	if commitPagedFrees != nil {
+		commitPagedFrees()
 	}
 	if stats := resp.GetSpeculation(); stats != nil {
 		if decision, updated := s.speculativeLoops.observe(sessionID, req.GetHandle(), stats); updated {
@@ -1218,6 +1341,7 @@ func (s *Server) FreeFunctions(ctx context.Context, req *pb.FreeFunctionsRequest
 	s.speculativeLoops.forgetFunctions(req.GetSessionId(), req.GetHandles())
 	s.functionPlans.forgetFunctions(req.GetSessionId(), req.GetHandles())
 	s.planFeedback.forgetFunctions(req.GetSessionId(), req.GetHandles())
+	s.pagedKV.forgetFunctions(req.GetSessionId(), req.GetHandles())
 	return resp, nil
 }
 
@@ -1377,6 +1501,30 @@ func (s *Server) TensorStream(stream grpc.BidiStreamingServer[pb.StreamRequest, 
 	done := make(chan struct{})
 	defer close(done)
 
+	var internalSyncPending atomic.Bool
+	internalSyncCh := make(chan struct{}, 1)
+	drainBackendStream := func() error {
+		internalSyncPending.Store(true)
+		if err := opened.backendStream.Send(&pb.StreamRequest{
+			Frame: &pb.StreamRequest_Sync{
+				Sync: &pb.StreamSync{RequestId: routerInternalStreamSyncID, Wait: proto.Bool(false)},
+			},
+		}); err != nil {
+			internalSyncPending.Store(false)
+			return err
+		}
+		select {
+		case <-internalSyncCh:
+			return nil
+		case <-done:
+			internalSyncPending.Store(false)
+			return status.Error(codes.Canceled, "tensor stream closed while draining for paged KV")
+		case <-stream.Context().Done():
+			internalSyncPending.Store(false)
+			return stream.Context().Err()
+		}
+	}
+
 	var forwarderExiting atomic.Bool
 	sendErrCh := make(chan error, 1)
 	go func() {
@@ -1403,7 +1551,20 @@ func (s *Server) TensorStream(stream grpc.BidiStreamingServer[pb.StreamRequest, 
 				sendErrCh <- recvErr
 				return
 			}
+			if syncReq := req.GetSync(); syncReq != nil && syncReq.GetRequestId() == routerInternalStreamSyncID {
+				forwarderExiting.Store(true)
+				opened.cancel()
+				sendErrCh <- status.Errorf(codes.InvalidArgument, "stream sync request_id %d is reserved by router", routerInternalStreamSyncID)
+				return
+			}
 			opened.rs.touch(s)
+			var err error
+			if req, err = s.preparePagedKVStreamFrame(stream.Context(), opened.sessionID, opened.rs, req, drainBackendStream); err != nil {
+				forwarderExiting.Store(true)
+				opened.cancel()
+				sendErrCh <- err
+				return
+			}
 			if call := req.GetCallFunction(); call != nil {
 				needDepth := call.SpeculationDepth == nil
 				needDrafter := call.SpeculationDrafter == nil && (needDepth || call.GetSpeculationDepth() > 0)
@@ -1453,6 +1614,20 @@ func (s *Server) TensorStream(stream grpc.BidiStreamingServer[pb.StreamRequest, 
 				}
 			}
 			return recvErr
+		}
+		if sr := resp.GetSyncReply(); sr != nil && sr.GetRequestId() == routerInternalStreamSyncID && internalSyncPending.CompareAndSwap(true, false) {
+			opened.rs.touch(s)
+			for _, upd := range sr.GetSpeculationUpdates() {
+				s.speculativeLoops.observe(opened.sessionID, upd.GetFunctionHandle(), upd.GetStats())
+			}
+			select {
+			case internalSyncCh <- struct{}{}:
+			case <-done:
+				return nil
+			case <-stream.Context().Done():
+				return stream.Context().Err()
+			}
+			continue
 		}
 		opened.rs.touch(s)
 		for _, upd := range resp.GetGetTensorReply().GetSpeculationUpdates() {

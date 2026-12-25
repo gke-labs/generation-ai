@@ -87,6 +87,8 @@ type routerOptions struct {
 	TLSDir string `desc:"directory containing ca.crt, tls.crt, and tls.key for coordinator mTLS when dialing agents and executors; empty dials plaintext"`
 	// FunctionTraceDir is the optional directory where opt-in DefineFunction opstreams and session stats are written as protojson.
 	FunctionTraceDir string `desc:"optional directory where DefineFunction opstreams and observed session stats are captured as protojson; empty disables capture (default: VXPU_FUNCTION_TRACE_DIR)"`
+	// PagedKVPageSize is the optional KV cache page size in tokens that enables opt-in paged KV rewriting on DefineFunction graphs.
+	PagedKVPageSize int64 `desc:"optional KV cache page size in tokens to enable opt-in paged KV rewriting; 0 disables paged KV (default: VXPU_PAGED_KV_PAGE_SIZE)"`
 
 	machines.HardwarePricingOptions
 }
@@ -283,6 +285,9 @@ func run(ctx context.Context) error {
 	}
 	if opts.FunctionTraceDir != "" {
 		srv.UseFunctionTraceDir(opts.FunctionTraceDir)
+	}
+	if opts.PagedKVPageSize > 0 {
+		srv.UsePagedKVPageSize(opts.PagedKVPageSize)
 	}
 	srv.UseAgentCredentials(agentCreds)
 	if dynamicClient != nil {

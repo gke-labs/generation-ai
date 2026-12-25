@@ -195,6 +195,10 @@ type Server struct {
 	planFeedback planFeedbackController
 	// speculativeLoops tracks live acceptance counts and chooses draft depths in Go for speculative WhileLoopOp functions.
 	speculativeLoops speculativeLoopController
+	// pagedKVPageSize enables opt-in paged KV rewriting on DefineFunction when positive.
+	pagedKVPageSize atomic.Int64
+	// pagedKV tracks router-managed paged KV pools, block allocators, and block tables per session.
+	pagedKV pagedKVManager
 	// pricingOptions holds the default owned-hardware pricing assumptions used in hardware estimates.
 	pricingOptions machines.PricingOptions
 	// pkgBuildDedup deduplicates concurrent local-agent package compilations.
@@ -215,6 +219,16 @@ func (s *Server) UsePricingOptions(opts machines.PricingOptions) {
 	s.mu.Lock()
 	s.pricingOptions = opts
 	s.mu.Unlock()
+}
+
+// UsePagedKVPageSize configures the opt-in physical page size in tokens for
+// automatic paged KV rewriting and pool management on DefineFunction graphs.
+// A non-positive value disables paged KV rewriting.
+func (s *Server) UsePagedKVPageSize(pageSize int64) {
+	if pageSize < 0 {
+		pageSize = 0
+	}
+	s.pagedKVPageSize.Store(pageSize)
 }
 
 func (s *Server) pricingOptionsSnapshot() machines.PricingOptions {

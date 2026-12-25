@@ -27,6 +27,9 @@ const (
 	pagedKVRuleName           = "paged_kv"
 	pagedKVWriteWorkerOp      = "vxpu.paged_kv_write.default"
 	pagedGQAAttentionWorkerOp = "vxpu.paged_gqa_attention.default"
+	// pagedKVMaxTotalBlocks caps B*max_blocks at rewrite time so the block
+	// allocator fits well within int32 indices and bounded router memory.
+	pagedKVMaxTotalBlocks int64 = 1 << 20
 )
 
 type pagedKVLayer struct {
@@ -38,19 +41,83 @@ type pagedKVLayer struct {
 	scale *pb.OpArg
 }
 
+// pagedKVSlot describes one dynamic KV cache input slot rewritten to a paged
+// pool tensor of shape [numBlocks, H_kv, pageSize, D].
+type pagedKVSlot struct {
+	// slot is the dynamic input slot index in the original DefineFunctionRequest.
+	slot uint32
+	// shape is the paged pool tensor shape [numBlocks, H_kv, pageSize, D].
+	shape []int64
+	// dtype is the canonical PyTorch dtype name of the paged pool tensor.
+	dtype string
+}
+
+// pagedKVFunctionPlan records the KV cache slots and block table geometry for a
+// DefineFunction graph rewritten by rewritePagedKV.
+type pagedKVFunctionPlan struct {
+	// origNumInputs is the client-visible dynamic input count before appending the block_table slot.
+	origNumInputs uint32
+	// batchSize is the static batch dimension B of the rewritten KV caches.
+	batchSize int64
+	// sMax is the logical static KV cache sequence capacity S_max.
+	sMax int64
+	// pageSize is the physical KV page size in tokens.
+	pageSize int64
+	// maxBlocks is the number of logical blocks per sequence, ceil(S_max/pageSize).
+	maxBlocks int64
+	// slots lists each dynamic KV cache input slot rewritten to a paged pool.
+	slots []pagedKVSlot
+}
+
+func matchGqaAttentionUnbounded(g *ssaGraph, root *ssaNode) *ssaRewrite {
+	prev := g.allowUnboundedGQARows
+	g.allowUnboundedGQARows = true
+	rw := matchGqaAttention(g, root)
+	g.allowUnboundedGQARows = prev
+	return rw
+}
+
+// rewritePagedKVForDefineFunction rewrites contiguous static KV cache updates
+// and attention ops into paged KV pool ops. When req still contains causal-mask
+// SDPA ops (for example on CPU or for prefill lengths above gqaAttentionMaxRows),
+// it speculatively lowers those SDPA ops into vxpu.gqa_attention.default and
+// keeps the result only if paged KV lowering succeeds across the entire graph.
+func rewritePagedKVForDefineFunction(req *pb.DefineFunctionRequest, pageSize int64) (*pb.DefineFunctionRequest, *pagedKVFunctionPlan, int) {
+	if out, plan, count := rewritePagedKV(req, pageSize); count > 0 {
+		return out, plan, count
+	}
+	if req == nil || pageSize <= 0 || !slices.ContainsFunc(req.GetOps(), func(op *pb.FunctionOp) bool {
+		return op.GetOp() == "aten.scaled_dot_product_attention.default"
+	}) {
+		return req, nil, 0
+	}
+	cand, gqaSummary := rewriteDefineFunctionWithRuleSummary(req, []ssaRewriteRule{{
+		name:  gqaAttentionRuleName,
+		match: matchGqaAttentionUnbounded,
+	}})
+	if len(gqaSummary) == 0 {
+		return req, nil, 0
+	}
+	if out, plan, count := rewritePagedKV(cand, pageSize); count > 0 {
+		return out, plan, count
+	}
+	return req, nil, 0
+}
+
 // rewritePagedKV rewrites contiguous static KV cache updates and
 // vxpu.gqa_attention.default ops into paged KV pool ops. It appends one shared
 // block_table [B, max_blocks] int32 input, updates KV input SlotMeta to
 // [num_blocks, H_kv, pageSize, D], and emits vxpu.paged_kv_write.default and
 // vxpu.paged_gqa_attention.default. It returns req untouched on invalid graphs,
-// unsupported attention ops, unknown S_max, or aliased KV caches.
-func rewritePagedKV(req *pb.DefineFunctionRequest, pageSize int64) (*pb.DefineFunctionRequest, int) {
+// unsupported attention ops, unknown S_max, returned or aliased KV caches, or
+// block counts exceeding pagedKVMaxTotalBlocks.
+func rewritePagedKV(req *pb.DefineFunctionRequest, pageSize int64) (*pb.DefineFunctionRequest, *pagedKVFunctionPlan, int) {
 	if req == nil || pageSize <= 0 {
-		return req, 0
+		return req, nil, 0
 	}
 	g, ok := newSSAGraph(req)
 	if !ok || int64(len(g.slots)) >= math.MaxUint32 {
-		return req, 0
+		return req, nil, 0
 	}
 	dyn, claimed := req.GetNumInputs(), make(map[uint32]bool)
 	var layers []pagedKVLayer
@@ -58,27 +125,28 @@ func rewritePagedKV(req *pb.DefineFunctionRequest, pageSize int64) (*pb.DefineFu
 	for i := range g.nodes {
 		op := g.nodes[i].op
 		if op.GetWhileLoop() != nil {
-			return req, 0
+			return req, nil, 0
 		}
 		switch op.GetOp() {
 		case "aten.scaled_dot_product_attention.default", pagedKVWriteWorkerOp, pagedGQAAttentionWorkerOp:
-			return req, 0
+			return req, nil, 0
 		case gqaAttentionWorkerOp:
 			layer, bsz, layerSMax, ok := matchPagedKVLayer(g, i, dyn, claimed)
 			if !ok || (len(layers) > 0 && (bsz != batchSize || layerSMax != sMax)) {
-				return req, 0
+				return req, nil, 0
 			}
 			batchSize, sMax, layers = bsz, layerSMax, append(layers, layer)
 		}
 	}
 	if len(layers) == 0 || sMax > math.MaxInt64-pageSize {
-		return req, 0
+		return req, nil, 0
 	}
 	maxBlocks := (sMax + pageSize - 1) / pageSize
-	if batchSize > math.MaxInt64/maxBlocks {
-		return req, 0
+	if batchSize > pagedKVMaxTotalBlocks/maxBlocks {
+		return req, nil, 0
 	}
-	return buildPagedKVRequest(req, g, layers, batchSize, maxBlocks, batchSize*maxBlocks, pageSize), len(layers)
+	out, plan := buildPagedKVRequest(req, g, layers, batchSize, sMax, maxBlocks, batchSize*maxBlocks, pageSize)
+	return out, plan, len(layers)
 }
 
 func matchPagedKVLayer(g *ssaGraph, attnIdx int, dyn uint32, claimed map[uint32]bool) (pagedKVLayer, int64, int64, bool) {
@@ -124,20 +192,21 @@ func matchPagedKVLayer(g *ssaGraph, attnIdx int, dyn uint32, claimed map[uint32]
 
 func matchKVUpdate(g *ssaGraph, attnSlot uint32, attnIdx int, posSlot, dyn uint32, cacheShape, srcShape []int64, dt string) (int, uint32, uint32, bool) {
 	if updIdx := g.slots[attnSlot].producer; updIdx >= 0 {
-		base, src, inplace, ok := parseKVUpdateOp(g.nodes[updIdx].op, posSlot)
-		if !ok || updIdx >= attnIdx || base >= dyn || (!inplace && g.slots[base].outputCount > 0) ||
+		base, src, _, ok := parseKVUpdateOp(g.nodes[updIdx].op, posSlot)
+		if !ok || updIdx >= attnIdx || base >= dyn || g.slots[base].outputCount > 0 || g.slots[attnSlot].outputCount > 0 ||
 			!slices.Equal(g.slots[base].uses, []int{updIdx}) || !slices.Equal(g.slots[attnSlot].uses, []int{attnIdx}) ||
 			!metaEq(g.meta(base), cacheShape, dt) || !metaEq(g.meta(src), srcShape, dt) {
 			return 0, 0, 0, false
 		}
 		return updIdx, base, src, true
 	}
-	if attnSlot >= dyn || len(g.slots[attnSlot].uses) != 2 || g.slots[attnSlot].uses[1] != attnIdx {
+	if attnSlot >= dyn || g.slots[attnSlot].outputCount > 0 || len(g.slots[attnSlot].uses) != 2 || g.slots[attnSlot].uses[1] != attnIdx {
 		return 0, 0, 0, false
 	}
 	updIdx := g.slots[attnSlot].uses[0]
 	base, src, inplace, ok := parseKVUpdateOp(g.nodes[updIdx].op, posSlot)
-	if !ok || !inplace || base != attnSlot || len(g.slots[g.nodes[updIdx].outputs[0]].uses) != 0 || !metaEq(g.meta(src), srcShape, dt) {
+	updOut := g.nodes[updIdx].outputs[0]
+	if !ok || !inplace || base != attnSlot || len(g.slots[updOut].uses) != 0 || g.slots[updOut].outputCount > 0 || !metaEq(g.meta(src), srcShape, dt) {
 		return 0, 0, 0, false
 	}
 	return updIdx, base, src, true
@@ -188,7 +257,7 @@ func metaEq(m *pb.SlotMeta, shape []int64, dt string) bool {
 	return m != nil && canonicalDtype(m.GetDtype()) == dt && slices.Equal(m.GetShape(), shape)
 }
 
-func buildPagedKVRequest(req *pb.DefineFunctionRequest, g *ssaGraph, layers []pagedKVLayer, bsz, maxBlocks, numBlocks, pageSize int64) *pb.DefineFunctionRequest {
+func buildPagedKVRequest(req *pb.DefineFunctionRequest, g *ssaGraph, layers []pagedKVLayer, bsz, sMax, maxBlocks, numBlocks, pageSize int64) (*pb.DefineFunctionRequest, *pagedKVFunctionPlan) {
 	dyn, slotMap := req.GetNumInputs(), make([]uint32, len(g.slots))
 	newMeta := make([]*pb.SlotMeta, 0, len(g.slots)+1-len(layers))
 	for s := range dyn {
@@ -199,11 +268,18 @@ func buildPagedKVRequest(req *pb.DefineFunctionRequest, g *ssaGraph, layers []pa
 		slotMap[s], newMeta = s+1, append(newMeta, proto.CloneOf(g.slots[s].meta))
 	}
 	dropOp, writeOp, attnOp := make(map[int]bool, len(layers)), make(map[int]*pagedKVLayer, len(layers)), make(map[int]*pagedKVLayer, len(layers))
+	kvSlots := make([]pagedKVSlot, 0, 2*len(layers))
 	for i := range layers {
 		l := &layers[i]
 		km := g.meta(l.kBase)
-		pm := &pb.SlotMeta{Shape: []int64{numBlocks, km.GetShape()[1], pageSize, km.GetShape()[3]}, Dtype: canonicalDtype(km.GetDtype())}
+		poolShape := []int64{numBlocks, km.GetShape()[1], pageSize, km.GetShape()[3]}
+		dt := canonicalDtype(km.GetDtype())
+		pm := &pb.SlotMeta{Shape: poolShape, Dtype: dt}
 		newMeta[l.kBase], newMeta[l.vBase] = pm, proto.CloneOf(pm)
+		kvSlots = append(kvSlots,
+			pagedKVSlot{slot: l.kBase, shape: slices.Clone(poolShape), dtype: dt},
+			pagedKVSlot{slot: l.vBase, shape: slices.Clone(poolShape), dtype: dt},
+		)
 		dropOp[min(l.kUpd, l.vUpd)], writeOp[max(l.kUpd, l.vUpd)], attnOp[l.attnIdx] = true, l, l
 		slotMap[g.nodes[l.kUpd].outputs[0]], slotMap[g.nodes[l.vUpd].outputs[0]] = l.kBase, l.vBase
 	}
@@ -235,5 +311,13 @@ func buildPagedKVRequest(req *pb.DefineFunctionRequest, g *ssaGraph, layers []pa
 	for i, s := range req.GetOutputSlots() {
 		out.OutputSlots[i] = slotMap[s]
 	}
-	return out
+	plan := &pagedKVFunctionPlan{
+		origNumInputs: dyn,
+		batchSize:     bsz,
+		sMax:          sMax,
+		pageSize:      pageSize,
+		maxBlocks:     maxBlocks,
+		slots:         kvSlots,
+	}
+	return out, plan
 }

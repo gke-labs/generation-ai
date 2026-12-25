@@ -194,18 +194,21 @@ func rewriteDefineFunctionForDevice(req *pb.DefineFunctionRequest, device string
 }
 
 func rewriteDefineFunctionForDeviceWithRules(req *pb.DefineFunctionRequest, device string, active []ssaRewriteRule, hbmBudgetBytes ...int64) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
-	return rewriteDefineFunctionWithPagedKV(req, device, active, 0, hbmBudgetBytes...)
+	out, summary, _ := rewriteDefineFunctionWithPagedKV(req, device, active, 0, hbmBudgetBytes...)
+	return out, summary
 }
 
-func rewriteDefineFunctionWithPagedKV(req *pb.DefineFunctionRequest, device string, active []ssaRewriteRule, pagedKVPageSize int64, hbmBudgetBytes ...int64) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
+func rewriteDefineFunctionWithPagedKV(req *pb.DefineFunctionRequest, device string, active []ssaRewriteRule, pagedKVPageSize int64, hbmBudgetBytes ...int64) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo, *pagedKVFunctionPlan) {
 	cur := req
 	var summary []*pb.FunctionRewriteRuleInfo
+	var pagedPlan *pagedKVFunctionPlan
 	if len(active) > 0 {
 		cur, summary = rewriteDefineFunctionWithRuleSummary(cur, active)
 	}
 	if pagedKVPageSize > 0 {
-		if paged, count := rewritePagedKV(cur, pagedKVPageSize); count > 0 {
+		if paged, plan, count := rewritePagedKVForDefineFunction(cur, pagedKVPageSize); count > 0 {
 			cur = paged
+			pagedPlan = plan
 			summary = append(summary, &pb.FunctionRewriteRuleInfo{
 				Rule:         pagedKVRuleName,
 				AppliedCount: uint32(count),
@@ -253,7 +256,7 @@ func rewriteDefineFunctionWithPagedKV(req *pb.DefineFunctionRequest, device stri
 			})
 		}
 	}
-	return cur, summary
+	return cur, summary, pagedPlan
 }
 
 func opSlotArg(s uint32) *pb.OpArg { return &pb.OpArg{Kind: &pb.OpArg_ValueSlot{ValueSlot: s}} }
