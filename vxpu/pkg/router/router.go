@@ -169,6 +169,8 @@ type Server struct {
 	workerStatusTimeout time.Duration
 	// workerSessions maps each active TensorWorker session ID to its backend worker target.
 	workerSessions collections.ConcurrentHashMap[string, *workerSession]
+	// tpSessions maps each logical multi-rank TP session ID to its TPSessionGroup coordinator.
+	tpSessions collections.ConcurrentHashMap[string, *TPSessionGroup]
 	// workerSessionStore persists active TensorWorker sessions as Kubernetes WorkerSession objects.
 	workerSessionStore *workerSessionStore
 	// workerSessionKeepAlive overrides the idle expiry duration for WorkerSession objects when positive.

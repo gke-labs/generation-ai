@@ -903,6 +903,13 @@ func (s *Server) CloseSession(ctx context.Context, req *pb.CloseSessionRequest) 
 	if _, _, isServing := strings.Cut(sessionID, ":"); isServing {
 		return nil, status.Errorf(codes.FailedPrecondition, "session %q is managed by the serving engine; close it through Executor", sessionID)
 	}
+	if tp, ok := s.tpSessions.Get(sessionID); ok {
+		resp, err := tp.CloseSession(ctx, req)
+		if err == nil {
+			s.tpSessions.Delete(sessionID)
+		}
+		return resp, err
+	}
 	sess, ok := s.workerSessions.Get(sessionID)
 	if !ok {
 		sess, ok = s.lookupWorkerSessionFromStore(ctx, sessionID)
@@ -960,6 +967,9 @@ func forwardSessionRPC[Req proto.Message, Resp any](
 
 // PutTensor forwards a tensor upload directly to the session's backend worker.
 func (s *Server) PutTensor(ctx context.Context, req *pb.PutTensorRequest) (*pb.PutTensorResponse, error) {
+	if tp, ok := s.tpSessions.Get(req.GetSessionId()); ok {
+		return tp.PutTensor(ctx, req)
+	}
 	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.PutTensorRequest, sid string) { r.SessionId = sid }, true, func(c pb.TensorWorkerClient, r *pb.PutTensorRequest) (*pb.PutTensorResponse, error) {
 		return c.PutTensor(ctx, r)
 	})
@@ -967,6 +977,9 @@ func (s *Server) PutTensor(ctx context.Context, req *pb.PutTensorRequest) (*pb.P
 
 // GetTensor forwards a tensor download directly to the session's backend worker.
 func (s *Server) GetTensor(ctx context.Context, req *pb.GetTensorRequest) (*pb.GetTensorResponse, error) {
+	if tp, ok := s.tpSessions.Get(req.GetSessionId()); ok {
+		return tp.GetTensor(ctx, req)
+	}
 	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.GetTensorRequest, sid string) { r.SessionId = sid }, false, func(c pb.TensorWorkerClient, r *pb.GetTensorRequest) (*pb.GetTensorResponse, error) {
 		return c.GetTensor(ctx, r)
 	})
@@ -974,6 +987,9 @@ func (s *Server) GetTensor(ctx context.Context, req *pb.GetTensorRequest) (*pb.G
 
 // RunOp forwards an operator invocation directly to the session's backend worker.
 func (s *Server) RunOp(ctx context.Context, req *pb.RunOpRequest) (*pb.RunOpResponse, error) {
+	if tp, ok := s.tpSessions.Get(req.GetSessionId()); ok {
+		return tp.RunOp(ctx, req)
+	}
 	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.RunOpRequest, sid string) { r.SessionId = sid }, false, func(c pb.TensorWorkerClient, r *pb.RunOpRequest) (*pb.RunOpResponse, error) {
 		return c.RunOp(ctx, r)
 	})
@@ -981,6 +997,9 @@ func (s *Server) RunOp(ctx context.Context, req *pb.RunOpRequest) (*pb.RunOpResp
 
 // RunOps forwards a batched operator invocation directly to the session's backend worker.
 func (s *Server) RunOps(ctx context.Context, req *pb.RunOpsRequest) (*pb.RunOpsResponse, error) {
+	if tp, ok := s.tpSessions.Get(req.GetSessionId()); ok {
+		return tp.RunOps(ctx, req)
+	}
 	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.RunOpsRequest, sid string) { r.SessionId = sid }, false, func(c pb.TensorWorkerClient, r *pb.RunOpsRequest) (*pb.RunOpsResponse, error) {
 		return c.RunOps(ctx, r)
 	})
@@ -988,6 +1007,9 @@ func (s *Server) RunOps(ctx context.Context, req *pb.RunOpsRequest) (*pb.RunOpsR
 
 // FreeTensors forwards tensor handle release directly to the session's backend worker.
 func (s *Server) FreeTensors(ctx context.Context, req *pb.FreeTensorsRequest) (*pb.FreeTensorsResponse, error) {
+	if tp, ok := s.tpSessions.Get(req.GetSessionId()); ok {
+		return tp.FreeTensors(ctx, req)
+	}
 	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.FreeTensorsRequest, sid string) { r.SessionId = sid }, true, func(c pb.TensorWorkerClient, r *pb.FreeTensorsRequest) (*pb.FreeTensorsResponse, error) {
 		return c.FreeTensors(ctx, r)
 	})
@@ -996,6 +1018,9 @@ func (s *Server) FreeTensors(ctx context.Context, req *pb.FreeTensorsRequest) (*
 // Sync forwards a device synchronization barrier directly to the session's
 // backend worker.
 func (s *Server) Sync(ctx context.Context, req *pb.SyncRequest) (*pb.SyncResponse, error) {
+	if tp, ok := s.tpSessions.Get(req.GetSessionId()); ok {
+		return tp.Sync(ctx, req)
+	}
 	return forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.SyncRequest, sid string) { r.SessionId = sid }, true, func(c pb.TensorWorkerClient, r *pb.SyncRequest) (*pb.SyncResponse, error) {
 		return c.Sync(ctx, r)
 	})
@@ -1006,6 +1031,9 @@ func (s *Server) Sync(ctx context.Context, req *pb.SyncRequest) (*pb.SyncRespons
 // backend worker.
 func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionRequest) (*pb.DefineFunctionResponse, error) {
 	sessionID := req.GetSessionId()
+	if tp, ok := s.tpSessions.Get(sessionID); ok {
+		return tp.DefineFunction(ctx, req)
+	}
 	rs, err := s.resolveWorkerSession(ctx, sessionID)
 	if err != nil {
 		return nil, err
@@ -1110,6 +1138,9 @@ func (s *Server) LoadCompiledFunction(ctx context.Context, req *pb.LoadCompiledF
 // returned raw counts.
 func (s *Server) CallFunction(ctx context.Context, req *pb.CallFunctionRequest) (*pb.CallFunctionResponse, error) {
 	sessionID := req.GetSessionId()
+	if tp, ok := s.tpSessions.Get(sessionID); ok {
+		return tp.CallFunction(ctx, req)
+	}
 	fwdReq := req
 	needDepth := req.SpeculationDepth == nil
 	needDrafter := req.SpeculationDrafter == nil && (needDepth || req.GetSpeculationDepth() > 0)
@@ -1146,6 +1177,9 @@ func (s *Server) CallFunction(ctx context.Context, req *pb.CallFunctionRequest) 
 
 // FreeFunctions forwards function handle release directly to the session's backend worker.
 func (s *Server) FreeFunctions(ctx context.Context, req *pb.FreeFunctionsRequest) (*pb.FreeFunctionsResponse, error) {
+	if tp, ok := s.tpSessions.Get(req.GetSessionId()); ok {
+		return tp.FreeFunctions(ctx, req)
+	}
 	resp, err := forwardSessionRPC(ctx, s, req.GetSessionId(), req, func(r *pb.FreeFunctionsRequest, sid string) { r.SessionId = sid }, true, func(c pb.TensorWorkerClient, r *pb.FreeFunctionsRequest) (*pb.FreeFunctionsResponse, error) {
 		return c.FreeFunctions(ctx, r)
 	})
