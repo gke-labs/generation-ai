@@ -906,10 +906,7 @@ func (g *ssaGraph) validateReplacements(rw *ssaRewrite, existingSlots uint32, ep
 }
 
 func (g *ssaGraph) isolatedAliasOfFresh(oldSlot, newSlot, existingSlots uint32, rw *ssaRewrite, epoch int) bool {
-	if newSlot < existingSlots {
-		return false
-	}
-	if newOp := rw.opDefining(newSlot); newOp == nil || !isPureOp(newOp) || isMayAliasOp(newOp) {
+	if !rw.isIsolatedFreshSlot(newSlot, existingSlots) {
 		return false
 	}
 	for cur := oldSlot; ; {
@@ -929,6 +926,41 @@ func (g *ssaGraph) isolatedAliasOfFresh(oldSlot, newSlot, existingSlots uint32, 
 		}
 		cur = src
 	}
+}
+
+func (rw *ssaRewrite) isIsolatedFreshSlot(slot, existingSlots uint32) bool {
+	for cur := slot; ; {
+		if cur < existingSlots {
+			return false
+		}
+		op := rw.opDefining(cur)
+		if op == nil || !isPureOp(op) {
+			return false
+		}
+		if !isMayAliasOp(op) {
+			return true
+		}
+		src, ok := selfSlotArg(op)
+		if op.GetUnpackOutputs() != 0 || !ok || src < existingSlots || rw.tempUseCount(src) != 1 {
+			return false
+		}
+		cur = src
+	}
+}
+
+func (rw *ssaRewrite) tempUseCount(slot uint32) int {
+	uses := 0
+	for _, spec := range rw.ops {
+		if inputs, ok := collectOpValueSlots(spec.op, spec.tempStart); ok && slices.Contains(inputs, slot) {
+			uses++
+		}
+	}
+	for _, r := range rw.replacements {
+		if r.newSlot == slot {
+			uses++
+		}
+	}
+	return uses
 }
 
 func (g *ssaGraph) safeToBreakAlias(slot uint32, rw *ssaRewrite) bool {
