@@ -25,6 +25,7 @@ import types
 from typing import Any, cast
 import unittest
 from unittest import mock
+import weakref
 
 import torch
 import torch.nn as nn
@@ -205,6 +206,9 @@ class _ScriptedLM(nn.Module):
 
 
 class GenerateTest(unittest.TestCase):
+    def tearDown(self) -> None:
+        torch.compiler.reset()
+
     def test_no_vxpu_imports(self) -> None:
         tree = ast.parse(inspect.getsource(generate))
         for node in ast.walk(tree):
@@ -538,6 +542,26 @@ class GenerateTest(unittest.TestCase):
             gen.generate(torch.empty((1, 0), dtype=torch.long))
         with self.assertRaisesRegex(ValueError, "attention_mask shape"):
             gen.generate(torch.ones((1, 5), dtype=torch.long), attention_mask=torch.ones((1, 4), dtype=torch.long))
+
+    def test_multiple_compiled_generators_avoid_shared_recompile_limit(self) -> None:
+        dynamo_cfg: object = getattr(getattr(torch, "_dynamo"), "config")
+        model_refs: list[weakref.ReferenceType[_ScriptedLM]] = []
+        cache_refs: list[weakref.ReferenceType[_ScriptedCache]] = []
+        with mock.patch.object(dynamo_cfg, "recompile_limit", 2):
+            for idx, (bsz, prompt_len, max_new) in enumerate(((1, 2, 3), (2, 3, 3), (1, 4, 4))):
+                seqs = [[(idx + row + step + 1) % 30 + 1 for step in range(max_new)] for row in range(bsz)]
+                lm = _ScriptedLM(vocab_size=32, prompt_len=prompt_len, sequences=seqs)
+                cache = lm.allocate_cache(bsz, 16)
+                model_refs.append(weakref.ref(lm))
+                cache_refs.append(weakref.ref(cache))
+                gen = generate.WhileLoopGenerator(lm, max_new_tokens=max_new, cache=cache, compile=True)
+                prompt = torch.ones((bsz, prompt_len), dtype=torch.long)
+                out = gen.generate(prompt, do_sample=False)
+                self.assertEqual(_rows(out), seqs)
+                del gen, cache, lm, out
+
+        self.assertTrue(all(ref() is None for ref in model_refs), "compiled WhileLoopGenerator retained model")
+        self.assertTrue(all(ref() is None for ref in cache_refs), "compiled WhileLoopGenerator retained cache")
 
 
 if __name__ == "__main__":
