@@ -871,6 +871,33 @@ func TestSSARewriter_IsolatedAliasOfFresh(t *testing.T) {
 	if _, n := rewriteDefineFunctionWithRules(twoFreshReq, []ssaRewriteRule{mergeRule}); n != 0 {
 		t.Fatalf("merging two escaping isolated fresh aliases into one slot must be rejected, got rewrites=%d", n)
 	}
+
+	// Emitting an isolated reshape over a fresh op is allowed, while reshaping an existing input is rejected.
+	reshapeFreshRule := ssaRewriteRule{
+		opNames: []string{"aten.squeeze.dim"},
+		match: func(g *ssaGraph, sq *ssaNode) *ssaRewrite {
+			rw := g.newRewrite(sq, sq)
+			fresh := rw.emit(&pb.FunctionOp{Op: "aten.relu.default", Args: []*pb.OpArg{slotArg(0)}}, testSlotMeta("bfloat16", 2, 2, 8))[0]
+			out := rw.emit(&pb.FunctionOp{Op: "aten.reshape.default", Args: []*pb.OpArg{slotArg(fresh), intSeqOpArg([]int64{4, 8})}}, g.meta(sq.outputs[0]))[0]
+			rw.replaceSlot(sq.outputs[0], out)
+			return rw
+		},
+	}
+	if got, n := rewriteDefineFunctionWithRules(freshReq, []ssaRewriteRule{reshapeFreshRule}); n != 1 || len(got.GetOps()) != 2 {
+		t.Fatalf("isolated reshape of fresh op: rewrites=%d ops=%v, want 1 rewrite and 2 ops", n, got.GetOps())
+	}
+	reshapeInputRule := ssaRewriteRule{
+		opNames: []string{"aten.squeeze.dim"},
+		match: func(g *ssaGraph, sq *ssaNode) *ssaRewrite {
+			rw := g.newRewrite(sq, sq)
+			out := rw.emit(&pb.FunctionOp{Op: "aten.reshape.default", Args: []*pb.OpArg{slotArg(0), intSeqOpArg([]int64{4, 8})}}, g.meta(sq.outputs[0]))[0]
+			rw.replaceSlot(sq.outputs[0], out)
+			return rw
+		},
+	}
+	if _, n := rewriteDefineFunctionWithRules(freshReq, []ssaRewriteRule{reshapeInputRule}); n != 0 {
+		t.Fatalf("reshape of existing input must be rejected by isolatedAliasOfFresh, got rewrites=%d", n)
+	}
 }
 
 func makeNestedWhileLoopReq(depth int, matchAtDepth int) *pb.DefineFunctionRequest {

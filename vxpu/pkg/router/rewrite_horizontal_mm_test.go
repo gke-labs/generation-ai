@@ -132,19 +132,34 @@ func evalTestGraph(t *testing.T, req *pb.DefineFunctionRequest, inputs []testTen
 		args := op.GetArgs()
 		switch op.GetOp() {
 		case "aten.view.default", "aten.reshape.default", "aten._unsafe_view.default",
-			"aten.alias.default", "aten.detach.default", "aten.contiguous.default":
+			"aten.alias.default", "aten.detach.default", "aten.contiguous.default",
+			"aten.unsqueeze.default", "aten.squeeze.dim", "aten.squeeze.dims", "aten.squeeze.default",
+			"aten.flatten.using_ints":
 			src := slots[args[0].GetValueSlot()]
 			slots = append(slots, testTensor{shape: slices.Clone(req.GetSlotMeta()[len(slots)].GetShape()), data: slices.Clone(src.data)})
 		case "aten.t.default", "aten.transpose.int":
 			src := slots[args[0].GetValueSlot()]
-			r, c := src.shape[0], src.shape[1]
-			out := make([]float64, len(src.data))
-			for i := range r {
-				for j := range c {
-					out[j*r+i] = src.data[i*c+j]
+			if len(src.shape) == 3 {
+				b, r, c := src.shape[0], src.shape[1], src.shape[2]
+				out := make([]float64, len(src.data))
+				for bi := range b {
+					for i := range r {
+						for j := range c {
+							out[bi*c*r+j*r+i] = src.data[bi*r*c+i*c+j]
+						}
+					}
 				}
+				slots = append(slots, testTensor{shape: []int64{b, c, r}, data: out})
+			} else {
+				r, c := src.shape[0], src.shape[1]
+				out := make([]float64, len(src.data))
+				for i := range r {
+					for j := range c {
+						out[j*r+i] = src.data[i*c+j]
+					}
+				}
+				slots = append(slots, testTensor{shape: []int64{c, r}, data: out})
 			}
-			slots = append(slots, testTensor{shape: []int64{c, r}, data: out})
 		case "aten.cat.default":
 			items, dim := args[0].GetSequenceVal().GetItems(), args[1].GetIntVal()
 			parts := make([]testTensor, len(items))
@@ -238,13 +253,16 @@ func evalTestGraph(t *testing.T, req *pb.DefineFunctionRequest, inputs []testTen
 			dst, src := slots[args[0].GetValueSlot()], slots[args[1].GetValueSlot()]
 			copy(dst.data, src.data)
 			slots = append(slots, dst)
-		case "aten.silu.default", "aten.relu.default":
+		case "aten.silu.default", "aten.relu.default", "aten.gelu.default":
 			src := slots[args[0].GetValueSlot()]
 			out := make([]float64, len(src.data))
 			for i, v := range src.data {
-				if op.GetOp() == "aten.silu.default" {
+				switch op.GetOp() {
+				case "aten.silu.default":
 					out[i] = v / (1.0 + math.Exp(-v))
-				} else {
+				case "aten.gelu.default":
+					out[i] = 0.5 * v * (1.0 + math.Erf(v/math.Sqrt2))
+				default:
 					out[i] = max(0.0, v)
 				}
 			}
@@ -252,14 +270,126 @@ func evalTestGraph(t *testing.T, req *pb.DefineFunctionRequest, inputs []testTen
 		case "aten.add.Tensor", "aten.mul.Tensor":
 			a, b := slots[args[0].GetValueSlot()], slots[args[1].GetValueSlot()]
 			alpha, out := evalKwFloat(op, "alpha"), make([]float64, len(a.data))
+			colBroadcast := len(a.shape) == 2 && len(b.shape) == 2 && a.shape[0] == b.shape[0] && b.shape[1] == 1 && a.shape[1] > 1
 			for i := range out {
+				bi := i % len(b.data)
+				if colBroadcast {
+					bi = i / int(a.shape[1])
+				}
 				if op.GetOp() == "aten.add.Tensor" {
-					out[i] = a.data[i] + alpha*b.data[i%len(b.data)]
+					out[i] = a.data[i] + alpha*b.data[bi]
 				} else {
-					out[i] = a.data[i] * b.data[i%len(b.data)]
+					out[i] = a.data[i] * b.data[bi]
 				}
 			}
 			slots = append(slots, testTensor{shape: slices.Clone(a.shape), data: out})
+		case "aten.index.Tensor", "aten.index_select.default":
+			src := slots[args[0].GetValueSlot()]
+			var idx testTensor
+			if op.GetOp() == "aten.index.Tensor" {
+				idx = slots[args[1].GetSequenceVal().GetItems()[0].GetValueSlot()]
+			} else {
+				idx = slots[args[2].GetValueSlot()]
+			}
+			stride := int64(len(src.data)) / src.shape[0]
+			out := make([]float64, int64(len(idx.data))*stride)
+			for i, v := range idx.data {
+				e := int64(v)
+				copy(out[int64(i)*stride:(int64(i)+1)*stride], src.data[e*stride:(e+1)*stride])
+			}
+			shape := append([]int64{int64(len(idx.data))}, src.shape[1:]...)
+			slots = append(slots, testTensor{shape: shape, data: out})
+		case "aten.repeat_interleave.self_int":
+			src, rep := slots[args[0].GetValueSlot()], args[1].GetIntVal()
+			m, k := src.shape[0], src.shape[1]
+			out := make([]float64, m*rep*k)
+			for i := range m {
+				for r := range rep {
+					copy(out[(i*rep+r)*k:(i*rep+r+1)*k], src.data[i*k:(i+1)*k])
+				}
+			}
+			slots = append(slots, testTensor{shape: []int64{m * rep, k}, data: out})
+		case "aten.expand.default":
+			src := slots[args[0].GetValueSlot()]
+			dstShape := slices.Clone(req.GetSlotMeta()[len(slots)].GetShape())
+			n := int64(1)
+			for _, d := range dstShape {
+				n *= d
+			}
+			out := make([]float64, n)
+			if len(src.shape) == 3 && len(dstShape) == 3 && src.shape[1] == 1 {
+				m, rep, k := dstShape[0], dstShape[1], dstShape[2]
+				for i := range m {
+					for r := range rep {
+						copy(out[(i*rep+r)*k:(i*rep+r+1)*k], src.data[i*k:(i+1)*k])
+					}
+				}
+			} else {
+				for i := range out {
+					out[i] = src.data[i%len(src.data)]
+				}
+			}
+			slots = append(slots, testTensor{shape: dstShape, data: out})
+		case "aten.bmm.default":
+			a, b := slots[args[0].GetValueSlot()], slots[args[1].GetValueSlot()]
+			bs, m, k, n := a.shape[0], a.shape[1], a.shape[2], b.shape[2]
+			out := make([]float64, bs*m*n)
+			for bi := range bs {
+				for i := range m {
+					for j := range n {
+						sum := 0.0
+						for p := range k {
+							sum += a.data[bi*m*k+i*k+p] * b.data[bi*k*n+p*n+j]
+						}
+						out[bi*m*n+i*n+j] = sum
+					}
+				}
+			}
+			slots = append(slots, testTensor{shape: []int64{bs, m, n}, data: out})
+		case "aten.chunk.default":
+			src, chunks := slots[args[0].GetValueSlot()], int(args[1].GetIntVal())
+			rows, cols := src.shape[0], src.shape[1]
+			sz := cols / int64(chunks)
+			for c := range chunks {
+				out := make([]float64, rows*sz)
+				for r := range rows {
+					copy(out[r*sz:(r+1)*sz], src.data[r*cols+int64(c)*sz:r*cols+int64(c+1)*sz])
+				}
+				slots = append(slots, testTensor{shape: []int64{rows, sz}, data: out})
+			}
+		case "aten.sum.dim_IntList":
+			src := slots[args[0].GetValueSlot()]
+			m, tk, h := src.shape[0], src.shape[1], src.shape[2]
+			out := make([]float64, m*h)
+			for i := range m {
+				for r := range tk {
+					for j := range h {
+						out[i*h+j] += src.data[(i*tk+r)*h+j]
+					}
+				}
+			}
+			slots = append(slots, testTensor{shape: []int64{m, h}, data: out})
+		case bf16IndexedMatvecWorkerOp:
+			x, w, idx := slots[args[0].GetValueSlot()], slots[args[1].GetValueSlot()], slots[args[2].GetValueSlot()]
+			m, tk, n, k := idx.shape[0], idx.shape[1], w.shape[1], w.shape[2]
+			out := make([]float64, m*tk*n)
+			for i := range m {
+				for r := range tk {
+					e := int64(idx.data[i*tk+r])
+					xOff := i * k
+					if len(x.shape) == 3 {
+						xOff = (i*tk + r) * k
+					}
+					for j := range n {
+						sum := 0.0
+						for p := range k {
+							sum += w.data[(e*n+j)*k+p] * x.data[xOff+p]
+						}
+						out[(i*tk+r)*n+j] = sum
+					}
+				}
+			}
+			slots = append(slots, testTensor{shape: []int64{m, tk, n}, data: out})
 		case "aten.rms_norm.default":
 			inSlot, _, wSlot, eps, ok := parseRMSNorm(op)
 			if !ok {
