@@ -194,10 +194,23 @@ func rewriteDefineFunctionForDevice(req *pb.DefineFunctionRequest, device string
 }
 
 func rewriteDefineFunctionForDeviceWithRules(req *pb.DefineFunctionRequest, device string, active []ssaRewriteRule) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
+	return rewriteDefineFunctionWithPagedKV(req, device, active, 0)
+}
+
+func rewriteDefineFunctionWithPagedKV(req *pb.DefineFunctionRequest, device string, active []ssaRewriteRule, pagedKVPageSize int64) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
 	cur := req
 	var summary []*pb.FunctionRewriteRuleInfo
 	if len(active) > 0 {
 		cur, summary = rewriteDefineFunctionWithRuleSummary(cur, active)
+	}
+	if pagedKVPageSize > 0 {
+		if paged, count := rewritePagedKV(cur, pagedKVPageSize); count > 0 {
+			cur = paged
+			summary = append(summary, &pb.FunctionRewriteRuleInfo{
+				Rule:         pagedKVRuleName,
+				AppliedCount: uint32(count),
+			})
+		}
 	}
 	if hasWhileLoop(cur.GetOps()) && len(cur.GetBoundInputHandles()) > 0 {
 		if hoisted, count := hoistWhileLoopBoundWeights(cur); count > 0 {
