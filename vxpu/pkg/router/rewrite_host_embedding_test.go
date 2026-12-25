@@ -309,3 +309,146 @@ func TestRewriteHostMoEOffload(t *testing.T) {
 		}
 	})
 }
+
+func TestRewriteHostFP4MoEOffload(t *testing.T) {
+	const giB = int64(1) << 30
+	t.Run("partial_vs_full_combined_bytes_and_fit_hbm", func(t *testing.T) {
+		// Slots: 0=x, 1=idx, 2=core(5GiB), 3/4=fp4_0(4+0.25=4.25GiB), 5/6=fp4_1(4+2=6GiB), 7/8=fp4_2(8+0.5=8.5GiB). Total=23.75GiB.
+		req := &pb.DefineFunctionRequest{
+			NumInputs:         2,
+			BoundInputHandles: []uint64{701, 702, 703, 704, 705, 706, 707},
+			Ops: []*pb.FunctionOp{
+				{Op: fp4IndexedMatvecWorkerOp, Args: []*pb.OpArg{slotArg(0), slotArg(3), slotArg(4), slotArg(1)}},
+				{Op: fp4IndexedMatvecWorkerOp, Args: []*pb.OpArg{slotArg(0), slotArg(5), slotArg(6), slotArg(1)}},
+				{Op: fp4IndexedMatvecWorkerOp, Args: []*pb.OpArg{slotArg(0), slotArg(7), slotArg(8), slotArg(1)}},
+			},
+			OutputSlots: []uint32{9, 10, 11},
+			SlotMeta: []*pb.SlotMeta{
+				testSlotMeta("bfloat16", 2, 8192), testSlotMeta("int64", 2, 4),
+				testSlotMeta("bfloat16", 65536, 40960),
+				testSlotMeta("int8", 64, 16384, 4096), testSlotMeta("float8_e8m0fnu", 64, 16384, 256),
+				testSlotMeta("uint8", 64, 16384, 4096), testSlotMeta("float32", 64, 16384, 512),
+				testSlotMeta("int8", 64, 32768, 4096), testSlotMeta("float8_e8m0fnu", 64, 32768, 256),
+				testSlotMeta("bfloat16", 2, 4, 16384),
+				testSlotMeta("bfloat16", 2, 4, 16384),
+				testSlotMeta("bfloat16", 2, 4, 32768),
+			},
+		}
+		orig := proto.CloneOf(req)
+		if got, sum := rewriteDefineFunctionForDevice(req, "cuda:0", 32*giB); len(sum) != 0 || got != req {
+			t.Fatalf("fit HBM unexpectedly rewrote: %v", sum)
+		}
+		// 12 GiB * 0.85 = 10.2 GiB: ranks fp4_2(8.5) > fp4_1(6.0) > fp4_0(4.25), offloading fp4_2+fp4_1 to leave 9.25 GiB resident.
+		for _, dev := range []string{"cuda:0", "tpu:0"} {
+			got, sum := rewriteDefineFunctionForDevice(req, dev, 12*giB)
+			if !proto.Equal(req, orig) || ruleCount(sum, hostMoERuleName) != 2 ||
+				got.GetOps()[0].GetOp() != fp4IndexedMatvecWorkerOp ||
+				got.GetOps()[1].GetOp() != hostFP4IndexedMatvecWorkerOp ||
+				got.GetOps()[2].GetOp() != hostFP4IndexedMatvecWorkerOp {
+				t.Fatalf("%s partial: sum=%v ops=(%q,%q,%q)", dev, sum, got.GetOps()[0].GetOp(), got.GetOps()[1].GetOp(), got.GetOps()[2].GetOp())
+			}
+		}
+		// Full offload under 8 GiB (budget 6.8 GiB): all 3 FP4 pairs offloaded, leaving 5 GiB core resident.
+		got, sum := rewriteDefineFunctionForDevice(req, "cuda:0", 8*giB)
+		if ruleCount(sum, hostMoERuleName) != 3 ||
+			got.GetOps()[0].GetOp() != hostFP4IndexedMatvecWorkerOp ||
+			got.GetOps()[1].GetOp() != hostFP4IndexedMatvecWorkerOp ||
+			got.GetOps()[2].GetOp() != hostFP4IndexedMatvecWorkerOp {
+			t.Fatalf("full: sum=%v ops=(%q,%q,%q)", sum, got.GetOps()[0].GetOp(), got.GetOps()[1].GetOp(), got.GetOps()[2].GetOp())
+		}
+		if got, sum := rewriteDefineFunctionForDevice(req, "cpu", 8*giB); len(sum) != 0 || got != req {
+			t.Fatalf("cpu unexpectedly rewrote: %v", sum)
+		}
+	})
+
+	t.Run("tier1_embeddings_prioritized_before_tier2_fp4_moe", func(t *testing.T) {
+		// Slots: 0=tok, 1=x, 2=idx, 3=core(6GiB), 4=embed(5GiB), 5/6=fp4_0(6.375GiB), 7/8=fp4_1(4.25GiB). Total=21.625GiB.
+		req := &pb.DefineFunctionRequest{
+			NumInputs:         3,
+			BoundInputHandles: []uint64{801, 802, 803, 804, 805, 806},
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.embedding.default", Args: []*pb.OpArg{slotArg(4), slotArg(0)}},
+				{Op: fp4IndexedMatvecWorkerOp, Args: []*pb.OpArg{slotArg(1), slotArg(5), slotArg(6), slotArg(2)}},
+				{Op: fp4IndexedMatvecWorkerOp, Args: []*pb.OpArg{slotArg(1), slotArg(7), slotArg(8), slotArg(2)}},
+			},
+			OutputSlots: []uint32{9, 10, 11},
+			SlotMeta: []*pb.SlotMeta{
+				testSlotMeta("int64", 1, 2), testSlotMeta("bfloat16", 2, 8192), testSlotMeta("int64", 2, 4),
+				testSlotMeta("bfloat16", 65536, 49152),
+				testSlotMeta("bfloat16", 262144, 10240),
+				testSlotMeta("int8", 64, 24576, 4096), testSlotMeta("float8_e8m0fnu", 64, 24576, 256),
+				testSlotMeta("int8", 64, 16384, 4096), testSlotMeta("float8_e8m0fnu", 64, 16384, 256),
+				testSlotMeta("bfloat16", 1, 2, 10240),
+				testSlotMeta("bfloat16", 2, 4, 24576),
+				testSlotMeta("bfloat16", 2, 4, 16384),
+			},
+		}
+		got20, sum20 := rewriteDefineFunctionForDevice(req, "cuda:0", 20*giB)
+		if ruleCount(sum20, hostEmbeddingRuleName) != 1 || ruleCount(sum20, hostMoERuleName) != 0 ||
+			got20.GetOps()[0].GetOp() != hostEmbeddingWorkerOp ||
+			got20.GetOps()[1].GetOp() != fp4IndexedMatvecWorkerOp ||
+			got20.GetOps()[2].GetOp() != fp4IndexedMatvecWorkerOp {
+			t.Fatalf("20GiB: sum=%v ops=(%q,%q,%q)", sum20, got20.GetOps()[0].GetOp(), got20.GetOps()[1].GetOp(), got20.GetOps()[2].GetOp())
+		}
+		got16, sum16 := rewriteDefineFunctionForDevice(req, "cuda:0", 16*giB)
+		if ruleCount(sum16, hostEmbeddingRuleName) != 1 || ruleCount(sum16, hostMoERuleName) != 1 ||
+			got16.GetOps()[0].GetOp() != hostEmbeddingWorkerOp ||
+			got16.GetOps()[1].GetOp() != hostFP4IndexedMatvecWorkerOp ||
+			got16.GetOps()[2].GetOp() != fp4IndexedMatvecWorkerOp {
+			t.Fatalf("16GiB: sum=%v ops=(%q,%q,%q)", sum16, got16.GetOps()[0].GetOp(), got16.GetOps()[1].GetOp(), got16.GetOps()[2].GetOp())
+		}
+	})
+
+	t.Run("disqualified_scale_blocks_fp4_offload", func(t *testing.T) {
+		req := &pb.DefineFunctionRequest{
+			NumInputs:         2,
+			BoundInputHandles: []uint64{901, 902, 903, 904},
+			Ops: []*pb.FunctionOp{
+				{Op: fp4IndexedMatvecWorkerOp, Args: []*pb.OpArg{slotArg(0), slotArg(2), slotArg(3), slotArg(1)}},
+				{Op: fp4IndexedMatvecWorkerOp, Args: []*pb.OpArg{slotArg(0), slotArg(4), slotArg(5), slotArg(1)}},
+			},
+			OutputSlots: []uint32{6, 7, 5}, // slot 5 (scale of second pair) is returned -> disqualifies second pair.
+			SlotMeta: []*pb.SlotMeta{
+				testSlotMeta("bfloat16", 2, 8192), testSlotMeta("int64", 2, 4),
+				testSlotMeta("int8", 64, 32768, 4096), testSlotMeta("float8_e8m0fnu", 64, 32768, 256),
+				testSlotMeta("int8", 64, 32768, 4096), testSlotMeta("float8_e8m0fnu", 64, 32768, 256),
+				testSlotMeta("bfloat16", 2, 4, 32768), testSlotMeta("bfloat16", 2, 4, 32768),
+			},
+		}
+		got, sum := rewriteDefineFunctionForDevice(req, "cuda:0", 8*giB)
+		if ruleCount(sum, hostMoERuleName) != 1 ||
+			got.GetOps()[0].GetOp() != hostFP4IndexedMatvecWorkerOp ||
+			got.GetOps()[1].GetOp() != fp4IndexedMatvecWorkerOp {
+			t.Fatalf("sum=%v ops=(%q,%q)", sum, got.GetOps()[0].GetOp(), got.GetOps()[1].GetOp())
+		}
+	})
+
+	t.Run("while_loop_body_tpu_subgraphs", func(t *testing.T) {
+		req := &pb.DefineFunctionRequest{
+			NumInputs: 2, BoundInputHandles: []uint64{911, 912, 913},
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.zeros.default", Args: []*pb.OpArg{seqArg(), dtypeArg("int64")}},
+				{WhileLoop: &pb.WhileLoopOp{
+					CarriedSlots: []uint32{5}, InvariantSlots: []uint32{0, 1, 2, 3, 4},
+					Cond: &pb.FunctionSubgraph{NumInputs: 6, Ops: []*pb.FunctionOp{{Op: "aten.lt.Scalar", Args: []*pb.OpArg{slotArg(0), intArg(4)}}}, OutputSlots: []uint32{6}},
+					Body: &pb.FunctionSubgraph{NumInputs: 6, Ops: []*pb.FunctionOp{
+						{Op: fp4IndexedMatvecWorkerOp, Args: []*pb.OpArg{slotArg(1), slotArg(3), slotArg(4), slotArg(2)}},
+						{Op: "aten.add.Scalar", Args: []*pb.OpArg{slotArg(0), intArg(1)}},
+					}, OutputSlots: []uint32{7}},
+				}},
+			},
+			OutputSlots: []uint32{6},
+			SlotMeta: []*pb.SlotMeta{
+				testSlotMeta("bfloat16", 2, 8192), testSlotMeta("int64", 2, 4),
+				testSlotMeta("int8", 64, 32768, 4096), testSlotMeta("float8_e8m0fnu", 64, 32768, 256),
+				testSlotMeta("bfloat16", 65536, 65536),
+				testSlotMeta("int64"), testSlotMeta("int64"),
+			},
+		}
+		got, sum := rewriteDefineFunctionForDevice(req, "tpu:0", 16*giB)
+		wl := got.GetOps()[1].GetWhileLoop()
+		if ruleCount(sum, hostMoERuleName) != 1 || wl.GetBody().GetOps()[0].GetOp() != hostFP4IndexedMatvecWorkerOp || wl.GetLowering() != pb.WhileLoopLowering_WHILE_LOOP_LOWERING_SUBGRAPHS {
+			t.Fatalf("sum=%v op=%q lowering=%v", sum, wl.GetBody().GetOps()[0].GetOp(), wl.GetLowering())
+		}
+	})
+}

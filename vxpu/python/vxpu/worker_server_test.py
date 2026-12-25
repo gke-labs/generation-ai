@@ -11213,6 +11213,116 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         assert isinstance(got_ind, tuple) and isinstance(got_ind[0], torch.Tensor)
         self.assertTrue(torch.equal(got_ind[0], expected_step))
 
+    def test_host_fp4_indexed_matvec_parity_bound_and_graph_break(self) -> None:
+        self.addCleanup(torch.compiler.reset)
+        self.assertIsNotNone(ops.host_fp4_indexed_matvec)
+        self.assertIs(
+            worker_server.resolve_op("vxpu.host_fp4_indexed_matvec.default"),
+            torch.ops.vxpu.host_fp4_indexed_matvec.default,
+        )
+        gen = torch.Generator().manual_seed(11)
+        packed_weight = torch.randint(0, 256, (8, 24, 32), generator=gen, dtype=torch.uint8).view(torch.int8)
+        scale = torch.pow(2.0, torch.randint(-3, 3, (8, 24, 2), generator=gen).to(torch.float32)).to(
+            torch.float8_e8m0fnu
+        )
+        indices = torch.tensor([[0, 3, 5], [7, 1, 3]], dtype=torch.int64)
+        for x_shape in ((2, 64), (2, 3, 64)):
+            x = torch.randn(x_shape, generator=gen, dtype=torch.bfloat16)
+            expected = torch.ops.vxpu.fp4_indexed_matvec.default(x, packed_weight, scale, indices)
+            got = torch.ops.vxpu.host_fp4_indexed_matvec.default(x, packed_weight, scale, indices)
+            self.assertEqual((got.device, got.dtype, tuple(got.shape)), (x.device, torch.bfloat16, (2, 3, 24)))
+            self.assertTrue(torch.equal(got, expected))
+            if torch.cuda.is_available():
+                got_cuda = torch.ops.vxpu.host_fp4_indexed_matvec.default(
+                    x.to("cuda"), packed_weight, scale, indices.to("cuda")
+                )
+                self.assertEqual(got_cuda.device.type, "cuda")
+                self.assertTrue(torch.equal(got_cuda.cpu(), expected))
+
+        def slot(s: int) -> worker_pb2.OpArg:
+            return worker_pb2.OpArg(value_slot=s)
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest()).session_id
+        x = torch.randn(2, 64, generator=gen, dtype=torch.bfloat16)
+        w_h = self._put_tensor(sid, packed_weight).handle
+        s_h = self._put_tensor(sid, scale).handle
+        x_h = self._put_tensor(sid, x).handle
+        i_h = self._put_tensor(sid, indices).handle
+        fp4_args = [slot(0), slot(2), slot(3), slot(1)]
+        fn_h = self.stub.DefineFunction(worker_pb2.DefineFunctionRequest(
+            session_id=sid, name="host_fp4_moe", num_inputs=2, bound_input_handles=[w_h, s_h],
+            ops=[worker_pb2.FunctionOp(op="vxpu.host_fp4_indexed_matvec.default", args=fp4_args)],
+            output_slots=[4],
+        )).handle
+        fn = self.servicer._sessions[sid].functions[fn_h]  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(fn.host_bound_handles, frozenset({w_h, s_h}))
+        self.assertIsNone(worker_server._make_define_aoti_build_job(fn, "/tmp", "k", (x, indices, packed_weight, scale)))  # pyright: ignore[reportPrivateUsage]
+        out_h = self.stub.CallFunction(
+            worker_pb2.CallFunctionRequest(session_id=sid, handle=fn_h, input_handles=[x_h, i_h])
+        ).outputs[0].handle
+        self.assertTrue(
+            torch.equal(
+                self._get_tensor(sid, out_h),
+                torch.ops.vxpu.fp4_indexed_matvec.default(x, packed_weight, scale, indices),
+            )
+        )
+
+        # Bound weight or scale also used by a non-host op is disqualified from host_bound_handles.
+        mixed_fn = worker_server.compile_function(
+            worker_pb2.DefineFunctionRequest(
+                name="mixed_fp4_moe", num_inputs=2, bound_input_handles=[w_h, s_h],
+                ops=[
+                    worker_pb2.FunctionOp(op="vxpu.host_fp4_indexed_matvec.default", args=fp4_args),
+                    worker_pb2.FunctionOp(op="vxpu.fp4_indexed_matvec.default", args=fp4_args),
+                ],
+                output_slots=[4, 5],
+            ),
+            torch.device("cpu"),
+        )
+        self.assertEqual(mixed_fn.host_bound_handles, frozenset())
+
+        # _OpGraphModule routes vxpu.host_fp4_indexed_matvec.default through a
+        # torch.compiler.disable helper so Dynamo graph-breaks around it cleanly.
+        gb_fn = worker_server.compile_function(
+            worker_pb2.DefineFunctionRequest(
+                name="host_fp4_moe_graph_break",
+                num_inputs=4,  # slot 0=x, slot 1=indices, slot 2=packed_weight, slot 3=scale
+                ops=[
+                    worker_pb2.FunctionOp(op="aten.mul.Scalar", args=[slot(0), worker_pb2.OpArg(float_val=2.0)]),
+                    worker_pb2.FunctionOp(op="vxpu.host_fp4_indexed_matvec.default", args=[slot(4), slot(2), slot(3), slot(1)]),
+                    worker_pb2.FunctionOp(op="aten.add.Scalar", args=[slot(5), worker_pb2.OpArg(float_val=1.0)]),
+                ],
+                output_slots=[6],
+            ),
+            torch.device("cpu"),
+        )
+        captured: list[torch.fx.GraphModule] = []
+
+        def capturing_backend(gm: torch.fx.GraphModule, _ex: object) -> Callable[..., object]:
+            captured.append(gm)
+            return gm.forward
+
+        expected_step = torch.ops.vxpu.fp4_indexed_matvec.default(x * 2.0, packed_weight, scale, indices) + 1.0
+        compiled = torch.compile(worker_server._build_op_graph_module(gb_fn), backend=capturing_backend)  # pyright: ignore[reportPrivateUsage]
+        got_gb = compiled(x, indices, packed_weight, scale)
+        assert isinstance(got_gb, tuple) and isinstance(got_gb[0], torch.Tensor)
+        self.assertTrue(torch.equal(got_gb[0], expected_step))
+        self.assertEqual(len(captured), 2)
+        targets = [[n.target for n in gm.graph.nodes if n.op == "call_function"] for gm in captured]
+        self.assertEqual(targets, [[torch.ops.aten.mul.Scalar], [torch.ops.aten.add.Scalar]])
+        for graph_targets in targets:
+            self.assertNotIn(torch.ops.vxpu.host_fp4_indexed_matvec.default, graph_targets)
+            self.assertNotIn(worker_server._call_host_fp4_indexed_matvec_eager, graph_targets)  # pyright: ignore[reportPrivateUsage]
+
+        compiled_inductor = torch.compile(
+            worker_server._build_op_graph_module(gb_fn),  # pyright: ignore[reportPrivateUsage]
+            backend="inductor",
+            fullgraph=False,
+        )
+        got_ind = compiled_inductor(x, indices, packed_weight, scale)
+        assert isinstance(got_ind, tuple) and isinstance(got_ind[0], torch.Tensor)
+        self.assertTrue(torch.equal(got_ind[0], expected_step))
+
 
 @unittest.skipUnless(_has_torch, "requires torch")
 class TestWorkerServicerXLA(unittest.TestCase):
