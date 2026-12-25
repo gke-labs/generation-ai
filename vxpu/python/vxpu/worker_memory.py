@@ -195,6 +195,7 @@ class BoundHandleCache:
     entries: tuple[ResidentTensor, ...] | None = None
     watched_handles: frozenset[int] = frozenset()
     on_invalidate: Callable[[], None] | None = None
+    host_handles: frozenset[int] = frozenset()
 
     def invalidate(self) -> None:
         """Clears cached resident entries and invokes any registered invalidation hook."""
@@ -230,6 +231,7 @@ class _SharedWeight:
     pin_count: int = 0
     last_used: int = 0
     ready_event: torch.cuda.Event | None = None
+    host_tensor: torch.Tensor | None = None
 
 
 @dataclass
@@ -245,6 +247,7 @@ class _HandleEntry:
     spill_path: Path | None = None
     pin_count: int = 0
     read_only: bool = False
+    host_resident: bool = False
     shared: _SharedWeight | None = None
     shared_aliases: tuple[int, ...] = ()
     created_seq: int = 0
@@ -387,6 +390,9 @@ class CallPrefetcher:
         unpin_handles: Callable[[Sequence[int], list[HandleKey]], None],
         pinned: list[HandleKey],
         futures: dict[int, concurrent.futures.Future[_PrefetchResult]],
+        *,
+        host_handles: frozenset[int] = frozenset(),
+        resolve_host: Callable[[int], ResidentTensor] | None = None,
     ) -> None:
         self._schedule_batch = schedule_batch
         self._fault_handle = fault_handle
@@ -394,10 +400,18 @@ class CallPrefetcher:
         self._scheduled: set[int] = set()
         self._pinned = pinned
         self._futures = futures
+        self._host_handles = host_handles
+        self._resolve_host = resolve_host
 
     def schedule(self, handles: Sequence[int]) -> None:
         """Pins an unscheduled batch under one lock and submits prefetches for paged-out handles."""
-        batch = list(dict.fromkeys(h for raw in handles if (h := int(raw)) not in self._scheduled))
+        batch = list(
+            dict.fromkeys(
+                h
+                for raw in handles
+                if (h := int(raw)) not in self._scheduled and h not in self._host_handles
+            )
+        )
         if batch:
             self._scheduled.update(batch)
             self._futures.update(self._schedule_batch(batch, self._pinned))
@@ -405,6 +419,8 @@ class CallPrefetcher:
     def await_handle(self, handle: int) -> ResidentTensor:
         """Waits for a scheduled prefetch (or faults synchronously) and returns the resident tensor."""
         h = int(handle)
+        if h in self._host_handles and self._resolve_host is not None:
+            return self._resolve_host(h)
         if (fut := self._futures.pop(h, None)) is not None:
             resident, ready_event = fut.result()
         else:
@@ -556,6 +572,7 @@ class TensorMemoryManager:
         *,
         watched_handles: frozenset[int] = frozenset(),
         on_invalidate: Callable[[], None] | None = None,
+        host_handles: frozenset[int] = frozenset(),
     ) -> BoundHandleCache:
         """Registers a bound-handle cache for session_id so bound-handle changes invalidate it."""
         handle_tuple = tuple(int(h) for h in handles)
@@ -564,6 +581,7 @@ class TensorMemoryManager:
             handles=handle_tuple,
             watched_handles=watched_handles,
             on_invalidate=on_invalidate,
+            host_handles=host_handles,
         )
         with self._lock:
             self._bound_caches.setdefault(session_id, set()).add(cache)
@@ -571,6 +589,98 @@ class TensorMemoryManager:
                 key: HandleKey = (session_id, h)
                 self._bound_handle_refs[key] = self._bound_handle_refs.get(key, 0) + 1
         return cache
+
+    def _can_fit_host_locked(self, nbytes: int) -> bool:
+        budget = self._config.host_budget_bytes
+        if budget is None:
+            return True
+        if nbytes > budget:
+            return False
+        self._evict_host_for_locked(nbytes)
+        return self._host_bytes + nbytes <= budget
+
+    def offload_to_host(self, session_id: str, handle: int) -> None:
+        """Moves an unpinned, non-aliased handle out of accelerator HBM into host RAM."""
+        blob_source: WeightSource | None = None
+        shared_id = -1
+        with self._locked_flush():
+            entry = self._entries.get((session_id, int(handle)))
+            if entry is None or entry.device.type == "cpu":
+                return
+            if (shared := entry.shared) is not None:
+                if shared.host_tensor is None:
+                    if not self._can_fit_host_locked(shared.nbytes):
+                        return
+                    if shared.tensor is not None:
+                        if shared.ready_event is not None:
+                            shared.ready_event.synchronize()
+                            shared.ready_event = None
+                        shared.host_tensor = _copy_to_host(shared.tensor)
+                        self._host_bytes += shared.nbytes
+                    else:
+                        blob_source, shared_id = shared.source, shared.shared_id
+                if blob_source is None:
+                    entry.host_resident = True
+                    if shared.tensor is not None and shared.pin_count == 0 and len(shared.handles) == 1 and not shared.alias_handles:
+                        self._evict_shared_weight_locked(shared)
+                    return
+            else:
+                if entry.tier == Tier.HOST:
+                    entry.host_resident = True
+                    return
+                if entry.tier != Tier.DEVICE or entry.tensor is None or entry.pin_count > 0 or self._is_handle_aliased_locked(entry, entry.tensor, entry.storage_key):
+                    return
+                if not self._can_fit_host_locked(entry.nbytes):
+                    return
+                _sync_evict_event(entry)
+                host_tensor = _copy_to_host(entry.tensor)
+                self._release_device_bytes_locked(entry.storage_key, entry.nbytes)
+                entry.storage_key, entry.tensor, entry.tier, entry.host_resident = None, host_tensor, Tier.HOST, True
+                self._pending_flush |= _flush_for_device(entry.device)
+                self._entries.move_to_end(entry.key)
+                self._host_bytes += entry.nbytes
+                self._bump_session_epoch_locked(entry.key[0])
+                self._invalidate_bound_caches_locked(entry.key[0], (entry.key[1],))
+                return
+        assert blob_source is not None
+        cpu_tensor = _load_weight_tensor(blob_source, torch.device("cpu")).contiguous()
+        with self._locked_flush():
+            entry = self._entries.get((session_id, int(handle)))
+            if entry is None or entry.shared is None or entry.shared.shared_id != shared_id:
+                return
+            shared = entry.shared
+            if shared.host_tensor is None:
+                if not self._can_fit_host_locked(shared.nbytes):
+                    return
+                shared.host_tensor = cpu_tensor
+                self._host_bytes += shared.nbytes
+            entry.host_resident = True
+            if shared.tensor is not None and shared.pin_count == 0 and len(shared.handles) == 1 and not shared.alias_handles:
+                self._evict_shared_weight_locked(shared)
+
+    def _ready_host_locked(self, entry: _HandleEntry) -> ResidentTensor | None:
+        if (shared := entry.shared) is not None:
+            if shared.host_tensor is not None:
+                return ResidentTensor(tensor=shared.host_tensor, read_only=entry.read_only, shared_weight_ids=(shared.shared_id,))
+            return None
+        if entry.tensor is not None and entry.ready_event is None and (entry.tier == Tier.HOST or entry.device.type == "cpu"):
+            self._touch_entry_locked(entry)
+            return ResidentTensor(tensor=entry.tensor, read_only=entry.read_only, shared_weight_ids=entry.shared_aliases)
+        return None
+
+    def resolve_host_entry(self, session_id: str, handle: int) -> ResidentTensor:
+        """Returns a CPU-resident ResidentTensor for handle without faulting it to device HBM."""
+        with self._lock:
+            entry = self._require_entry_locked((session_id, int(handle)))
+            if (ready := self._ready_host_locked(entry)) is not None:
+                return ready
+            read_only = entry.read_only
+            shared_ids = (entry.shared.shared_id,) if entry.shared is not None else entry.shared_aliases
+        return ResidentTensor(
+            tensor=self.read_host_tensor(session_id, handle),
+            read_only=read_only,
+            shared_weight_ids=shared_ids,
+        )
 
     def unregister_bound_cache(self, cache: BoundHandleCache) -> None:
         """Detaches cache from session_id invalidation tracking and drops cached tensor refs."""
@@ -593,46 +703,43 @@ class TensorMemoryManager:
     def resolve_bound_cache(
         self, cache: BoundHandleCache
     ) -> tuple[ResidentTensor, ...] | None:
-        """Returns cached resident bound tensors when all are ready on device, or None to fault."""
-        entries = cache.entries
-        if entries is not None:
+        """Returns cached resident bound tensors when all are ready on their target tier, or None to fault."""
+        if (entries := cache.entries) is not None:
             return entries
+        pending_host: list[tuple[int, int]] = []
+        resolved: list[ResidentTensor | None] = []
         with self._lock:
             self._spilled_sessions.discard(cache.session_id)
-            resolved: list[ResidentTensor] = []
-            for h in cache.handles:
+            epoch = self._session_epochs.get(cache.session_id, 0)
+            for idx, h in enumerate(cache.handles):
                 entry = self._require_entry_locked((cache.session_id, h))
-                shared = entry.shared
-                if shared is not None:
+                if h in cache.host_handles:
+                    ready = self._ready_host_locked(entry)
+                    resolved.append(ready)
+                    if ready is None:
+                        pending_host.append((idx, h))
+                elif (shared := entry.shared) is not None:
                     if shared.tensor is None or shared.ready_event is not None:
                         return None
                     self._touch_shared_locked(shared)
-                    resolved.append(
-                        ResidentTensor(
-                            tensor=shared.tensor,
-                            read_only=entry.read_only,
-                            shared_weight_ids=(shared.shared_id,),
-                        )
-                    )
+                    resolved.append(ResidentTensor(tensor=shared.tensor, read_only=entry.read_only, shared_weight_ids=(shared.shared_id,)))
                 else:
-                    if (
-                        entry.tier != Tier.DEVICE
-                        or entry.tensor is None
-                        or entry.ready_event is not None
-                    ):
+                    if entry.tier != Tier.DEVICE or entry.tensor is None or entry.ready_event is not None:
                         return None
                     self._touch_entry_locked(entry)
-                    resolved.append(
-                        ResidentTensor(
-                            tensor=entry.tensor,
-                            read_only=entry.read_only,
-                            shared_weight_ids=entry.shared_aliases,
-                        )
-                    )
-            result = tuple(resolved)
-            if cache in self._bound_caches.get(cache.session_id, ()):
+                    resolved.append(ResidentTensor(tensor=entry.tensor, read_only=entry.read_only, shared_weight_ids=entry.shared_aliases))
+            if not pending_host:
+                result = tuple(r for r in resolved if r is not None)
+                if cache in self._bound_caches.get(cache.session_id, ()):
+                    cache.entries = result
+                return result
+        for idx, h in pending_host:
+            resolved[idx] = self.resolve_host_entry(cache.session_id, h)
+        result = tuple(r for r in resolved if r is not None)
+        with self._lock:
+            if cache in self._bound_caches.get(cache.session_id, ()) and self._session_epochs.get(cache.session_id, 0) == epoch:
                 cache.entries = result
-            return result
+        return result
 
     def export_resident_entries(
         self, session_id: str
@@ -645,7 +752,7 @@ class TensorMemoryManager:
         with self._lock:
             out: list[tuple[int, torch.Tensor, bool, tuple[int, ...]]] = []
             for key, entry in self._entries.items():
-                if key[0] != session_id:
+                if key[0] != session_id or entry.host_resident:
                     continue
                 if entry.shared is not None:
                     shared = entry.shared
@@ -1195,6 +1302,7 @@ class TensorMemoryManager:
         all_handles: Sequence[int],
         *,
         enforce_on_exit: bool = True,
+        host_handles: frozenset[int] = frozenset(),
     ) -> Generator[CallPrefetcher]:
         """Validates handles and yields a CallPrefetcher that cancels, drains, and unpins on exit."""
         with self._lock:
@@ -1211,6 +1319,8 @@ class TensorMemoryManager:
                 lambda hs, p: self._unpin_prefetched_handles(session_id, hs, p),
                 pinned,
                 futures,
+                host_handles=host_handles,
+                resolve_host=lambda h: self.resolve_host_entry(session_id, h),
             )
         except BaseException:
             failed = True
@@ -1488,6 +1598,7 @@ class TensorMemoryManager:
         entry.storage_key = skey
         entry.ready_event = ready_event
         entry.tier = Tier.DEVICE
+        entry.host_resident = False
         self._touch_entry_locked(entry)
         self._acquire_device_bytes_locked(skey, entry.nbytes)
         self._bump_session_epoch_locked(entry.key[0])
@@ -1630,8 +1741,12 @@ class TensorMemoryManager:
             shared.handles.discard(key)
             shared.tensor = None
             shared.storage_key = None
+            if shared.host_tensor is not None:
+                self._host_bytes = max(0, self._host_bytes - shared.nbytes)
+                shared.host_tensor = None
             shared.pin_count = 0
             entry.shared = None
+            entry.host_resident = False
             entry.tier = Tier.DEVICE
             entry.tensor = target
             entry.storage_key = target_skey
@@ -2025,6 +2140,9 @@ class TensorMemoryManager:
                     self._release_device_bytes_locked(shared.storage_key, shared.nbytes)
                     shared.tensor = None
                     shared.storage_key = None
+                if shared.host_tensor is not None:
+                    self._host_bytes = max(0, self._host_bytes - shared.nbytes)
+                    shared.host_tensor = None
             return True
         if entry.tier == Tier.DEVICE:
             self._release_device_bytes_locked(entry.storage_key, entry.nbytes)
@@ -2196,7 +2314,7 @@ class TensorMemoryManager:
         for entry in list(self._entries.values()):
             if self._host_bytes + needed_bytes <= budget:
                 break
-            if entry.shared is not None or entry.tier != Tier.HOST or entry.pin_count > 0 or entry.nbytes == 0:
+            if entry.shared is not None or entry.tier != Tier.HOST or entry.pin_count > 0 or entry.nbytes == 0 or entry.host_resident:
                 continue
             if self._should_rematerialize_locked(entry, to_disk=True):
                 self._drop_entry_locked(entry)

@@ -2212,4 +2212,36 @@ def call(op, fn, *args):
     return CALL[op](fn, *args) if op in CALL else fn(*args)
 
 
+@custom_op("vxpu::host_embedding", mutates_args=(), tags=(torch.Tag.cudagraph_unsafe,))
+def host_embedding(
+    weight: torch.Tensor,
+    indices: torch.Tensor,
+    padding_idx: int = -1,
+    scale_grad_by_freq: bool = False,
+    sparse: bool = False,
+) -> torch.Tensor:
+    """Gathers rows from a host-resident embedding table and moves the result to indices' device."""
+    target_device = indices.device
+    cpu_weight = weight if weight.device.type == "cpu" else weight.detach().to(device="cpu")
+    cpu_indices = indices if indices.device.type == "cpu" else indices.detach().to(device="cpu")
+    out = torch.ops.aten.embedding.default(
+        cpu_weight, cpu_indices, padding_idx, scale_grad_by_freq, sparse
+    )
+    return out if target_device.type == "cpu" else out.to(device=target_device)
+
+
+@host_embedding.register_fake
+def _host_embedding_fake(
+    weight: torch.Tensor,
+    indices: torch.Tensor,
+    padding_idx: int = -1,
+    scale_grad_by_freq: bool = False,
+    sparse: bool = False,
+) -> torch.Tensor:
+    del padding_idx, scale_grad_by_freq, sparse
+    return indices.new_empty((*indices.shape, weight.shape[1]), dtype=weight.dtype)
+
+
+torch._dynamo.disallow_in_graph(torch.ops.vxpu.host_embedding.default)
+
 kernels.discover()
