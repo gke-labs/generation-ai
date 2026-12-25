@@ -17,6 +17,7 @@ package router
 import (
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 
 	"google.golang.org/protobuf/proto"
@@ -72,50 +73,45 @@ type tpSlotDim struct {
 	dim  int
 }
 
+type tpGraphPlan struct {
+	g          *ssaGraph
+	slotDim    map[uint32]int
+	rowLinears map[int]tpLinear
+	loopPlans  map[int]*tpLoopPlan
+	weightUses map[uint32]map[int]bool
+	blocks     int
+	lastErr    error
+}
+
+type tpLoopPlan struct {
+	body     *tpGraphPlan
+	condUsed map[uint32]bool
+}
+
 // ShardDefineFunctionTP partitions Megatron-style column-parallel to
-// row-parallel linear blocks across worldSize ranks, inserts
-// vxpu.tp_all_reduce_sum.default after each row-parallel matmul, and returns
-// per-rank requests with a bound-weight sharding manifest.
+// row-parallel linear blocks across worldSize ranks in the request and any
+// nested WhileLoopOp body subgraphs, inserts vxpu.tp_all_reduce_sum.default
+// after each row-parallel matmul, and returns per-rank requests with a
+// bound-weight sharding manifest.
 func ShardDefineFunctionTP(req *pb.DefineFunctionRequest, worldSize int) (*TPShardedPlan, error) {
-	if worldSize < 2 || req == nil || hasWhileLoop(req.GetOps()) {
-		return nil, fmt.Errorf("tp shard: requires world_size >= 2 and a loop-free request")
+	if worldSize < 2 || req == nil {
+		return nil, fmt.Errorf("tp shard: requires world_size >= 2 and a non-nil request")
 	}
-	g, ok := newSSAGraph(req)
-	if !ok || len(g.boundInputs) == 0 {
-		return nil, fmt.Errorf("tp shard: invalid SSA graph or missing bound weights")
-	}
-	linears, slotDim, rowLinears := map[int]tpLinear{}, map[uint32]int{}, map[int]tpLinear{}
-	var lastErr error
-	for i := range g.nodes {
-		rl, ok := parseTPLinear(g, &g.nodes[i])
-		if !ok {
-			continue
-		}
-		blockSlots, blockCols, err := traceTPBlock(g, linears, rl, worldSize, slotDim)
-		if err != nil {
-			lastErr = err
-		}
-		if err == nil && len(blockCols) > 0 {
-			commitTPWeights(slotDim, blockSlots, rl, blockCols)
-			rowLinears[i] = rl
-			for ci := range blockCols {
-				delete(linears, ci)
-			}
-			continue
-		}
-		linears[i] = rl
-	}
-	if len(rowLinears) == 0 {
-		if lastErr != nil {
-			return nil, lastErr
-		}
-		return nil, fmt.Errorf("tp shard: no shardable Megatron TP blocks found")
-	}
-	specs, err := buildWeightShardSpecs(g, worldSize, slotDim)
+	plan, err := analyzeTPGraph(req, nil, worldSize, 0)
 	if err != nil {
 		return nil, err
 	}
-	baseReq, err := buildTPRankRequest(g, worldSize, slotDim, rowLinears)
+	if plan.blocks == 0 {
+		if plan.lastErr != nil {
+			return nil, plan.lastErr
+		}
+		return nil, fmt.Errorf("tp shard: no shardable Megatron TP blocks found")
+	}
+	specs, err := buildWeightShardSpecs(plan.g, worldSize, plan.slotDim)
+	if err != nil {
+		return nil, err
+	}
+	baseReq, err := buildTPRankRequest(plan, worldSize, plan.slotDim)
 	if err != nil {
 		return nil, err
 	}
@@ -123,14 +119,209 @@ func ShardDefineFunctionTP(req *pb.DefineFunctionRequest, worldSize int) (*TPSha
 	for r := range ranks {
 		ranks[r] = proto.CloneOf(baseReq)
 	}
-	return &TPShardedPlan{WorldSize: worldSize, RankRequests: ranks, WeightShards: specs, ShardedBlocks: len(rowLinears)}, nil
+	return &TPShardedPlan{WorldSize: worldSize, RankRequests: ranks, WeightShards: specs, ShardedBlocks: plan.blocks}, nil
 }
 
-func isExclusiveBound(g *ssaGraph, s uint32) bool {
-	return g.boundInputs[s] != 0 && !g.isGraphOutput(s) && g.useCount(s) == 1 && !isMutatedPath(g, []uint32{s})
+func analyzeTPGraph(req *pb.DefineFunctionRequest, boundInputs map[uint32]uint64, worldSize, depth int) (*tpGraphPlan, error) {
+	if depth > maxSubgraphDepth {
+		return nil, fmt.Errorf("tp shard: while_loop nesting exceeds %d", maxSubgraphDepth)
+	}
+	g, ok := newSSAGraph(req)
+	if !ok || (depth == 0 && len(g.boundInputs) == 0) {
+		return nil, fmt.Errorf("tp shard: invalid SSA graph or missing bound weights")
+	}
+	if depth > 0 {
+		g.boundInputs = boundInputs
+	}
+	hasLoop := hasWhileLoop(req.GetOps())
+	var outerBound *outerBoundProvenance
+	if hasLoop && len(g.boundInputs) > 0 {
+		if outerBound = analyzeOuterBoundHandles(req, g.boundInputs, depth); outerBound == nil {
+			return nil, fmt.Errorf("tp shard: invalid while_loop bound weight provenance")
+		}
+	}
+	plan := &tpGraphPlan{
+		g: g, slotDim: map[uint32]int{}, rowLinears: map[int]tpLinear{},
+		loopPlans: map[int]*tpLoopPlan{}, weightUses: map[uint32]map[int]bool{},
+	}
+	linears := map[int]tpLinear{}
+	for i := range g.nodes {
+		if g.nodes[i].op.GetWhileLoop() != nil {
+			continue
+		}
+		rl, ok := parseTPLinear(g, &g.nodes[i], hasLoop, outerBound)
+		if !ok {
+			continue
+		}
+		blockSlots, blockCols, err := traceTPBlock(g, linears, rl, worldSize, plan.slotDim, hasLoop, outerBound)
+		if err != nil {
+			plan.lastErr = err
+		}
+		if err == nil && len(blockCols) > 0 {
+			commitTPWeights(g, plan.slotDim, plan.weightUses, blockSlots, rl, blockCols)
+			plan.rowLinears[i], plan.blocks = rl, plan.blocks+1
+			for ci := range blockCols {
+				delete(linears, ci)
+			}
+			continue
+		}
+		linears[i] = rl
+	}
+	if !hasLoop {
+		return plan, nil
+	}
+	if err := analyzeTPWhileLoops(plan, outerBound, worldSize, depth); err != nil {
+		return nil, err
+	}
+	for s, dim := range plan.slotDim {
+		if s < g.numInputs {
+			if err := plan.checkShardedInput(s, dim); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return plan, nil
 }
 
-func parseTPLinear(g *ssaGraph, n *ssaNode) (tpLinear, bool) {
+func analyzeTPWhileLoops(plan *tpGraphPlan, outerBound *outerBoundProvenance, worldSize, depth int) error {
+	g, provCount := plan.g, uint32(len(plan.g.req.GetProvenance().GetEntries()))
+	for i := range g.nodes {
+		wl := g.nodes[i].op.GetWhileLoop()
+		if wl == nil {
+			continue
+		}
+		if wl.GetSpeculation() != nil {
+			return fmt.Errorf("tp shard: speculative while_loop is not supported")
+		}
+		nCarried := len(wl.GetCarriedSlots())
+		expectedInputs := uint32(nCarried + len(wl.GetInvariantSlots()))
+		cond, body := wl.GetCond(), wl.GetBody()
+		condUsed, ok := inspectCondSubgraph(cond, expectedInputs, provCount)
+		if !ok || body.GetNumInputs() != expectedInputs || len(body.GetOutputSlots()) != nCarried {
+			return fmt.Errorf("tp shard: invalid while_loop subgraph signature")
+		}
+		childBound := make(map[uint32]uint64)
+		for j, os := range wl.GetInvariantSlots() {
+			if h := g.boundInputs[os]; h != 0 && (outerBound == nil || !outerBound.tainted[h]) {
+				childBound[uint32(nCarried+j)] = h
+			}
+		}
+		bodyReq := &pb.DefineFunctionRequest{
+			NumInputs: body.GetNumInputs(), Ops: body.GetOps(),
+			OutputSlots: body.GetOutputSlots(), SlotMeta: body.GetSlotMeta(), Provenance: g.req.GetProvenance(),
+		}
+		bodyPlan, err := analyzeTPGraph(bodyReq, childBound, worldSize, depth+1)
+		if err != nil {
+			return err
+		}
+		if bodyPlan.blocks == 0 && bodyPlan.lastErr != nil && plan.lastErr == nil {
+			plan.lastErr = bodyPlan.lastErr
+		}
+		for j, os := range wl.GetInvariantSlots() {
+			bodyDim, ok := bodyPlan.slotDim[uint32(nCarried+j)]
+			if !ok {
+				continue
+			}
+			if prev, exists := plan.slotDim[os]; exists && prev != bodyDim {
+				return fmt.Errorf("tp shard: invariant weight slot %d has conflicting shard dims %d and %d", os, prev, bodyDim)
+			}
+			plan.slotDim[os] = bodyDim
+		}
+		plan.loopPlans[i], plan.blocks = &tpLoopPlan{body: bodyPlan, condUsed: condUsed}, plan.blocks+bodyPlan.blocks
+	}
+	return nil
+}
+
+func inspectCondSubgraph(cond *pb.FunctionSubgraph, expectedInputs, provCount uint32) (map[uint32]bool, bool) {
+	if cond == nil || cond.GetNumInputs() != expectedInputs || len(cond.GetOutputSlots()) != 1 {
+		return nil, false
+	}
+	used, total := map[uint32]bool{}, int64(expectedInputs)
+	for _, op := range cond.GetOps() {
+		outCount, ok := opOutputCount(op)
+		if !ok || op.GetProvenanceId() > provCount || outCount > math.MaxUint32-total {
+			return nil, false
+		}
+		inputs, ok := collectOpValueSlots(op, uint32(total))
+		if !ok {
+			return nil, false
+		}
+		for _, in := range inputs {
+			if in < expectedInputs {
+				used[in] = true
+			}
+		}
+		total += outCount
+	}
+	out := cond.GetOutputSlots()[0]
+	if (len(cond.GetSlotMeta()) > 0 && int64(len(cond.GetSlotMeta())) != total) || int64(out) >= total {
+		return nil, false
+	}
+	if out < expectedInputs {
+		used[out] = true
+	}
+	return used, true
+}
+
+func (p *tpGraphPlan) checkShardedInput(s uint32, dim int) error {
+	if p.g.isGraphOutput(s) {
+		return fmt.Errorf("tp shard: weight slot %d escapes as graph output", s)
+	}
+	if prev, ok := p.slotDim[s]; ok && prev != dim {
+		return fmt.Errorf("tp shard: weight slot %d has conflicting shard dims %d and %d", s, prev, dim)
+	}
+	for _, u := range p.g.uses(s) {
+		wl := u.op.GetWhileLoop()
+		if wl == nil {
+			if !p.weightUses[s][u.idx] {
+				return fmt.Errorf("tp shard: weight slot %d is used outside sharded block", s)
+			}
+			continue
+		}
+		if slices.Contains(wl.GetCarriedSlots(), s) {
+			return fmt.Errorf("tp shard: carried loop state slot %d conflicts with sharded dim %d", s, dim)
+		}
+		lp, nCarried := p.loopPlans[u.idx], len(wl.GetCarriedSlots())
+		for j, inv := range wl.GetInvariantSlots() {
+			if inv != s {
+				continue
+			}
+			loc := uint32(nCarried + j)
+			if lp.condUsed[loc] {
+				return fmt.Errorf("tp shard: while_loop cond reads sharded invariant slot %d", s)
+			}
+			if !sameValidShape(p.g.meta(s), lp.body.g.meta(loc), true) ||
+				(len(wl.GetCond().GetSlotMeta()) > 0 && !sameValidShape(p.g.meta(s), wl.GetCond().GetSlotMeta()[loc], true)) {
+				return fmt.Errorf("tp shard: invariant weight slot %d shape mismatch across while_loop boundary", s)
+			}
+			if err := lp.body.checkShardedInput(loc, dim); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func isShardableBound(g *ssaGraph, s uint32, allowWhileLoopUses bool, outerBound *outerBoundProvenance) bool {
+	if g.boundInputs[s] == 0 || g.isGraphOutput(s) {
+		return false
+	}
+	if !allowWhileLoopUses {
+		return g.useCount(s) == 1 && !isMutatedPath(g, []uint32{s})
+	}
+	if outerBound == nil || outerBound.tainted[g.boundInputs[s]] {
+		return false
+	}
+	nonLoopUses := 0
+	for _, u := range g.uses(s) {
+		if u.op.GetWhileLoop() == nil {
+			nonLoopUses++
+		}
+	}
+	return nonLoopUses == 1
+}
+
+func parseTPLinear(g *ssaGraph, n *ssaNode, allowWhileLoopUses bool, outerBound *outerBoundProvenance) (tpLinear, bool) {
 	mem, _, k, _, ok := parseHorizontalMM(g, n)
 	if !ok {
 		return tpLinear{}, false
@@ -143,7 +334,7 @@ func parseTPLinear(g *ssaGraph, n *ssaNode) (tpLinear, bool) {
 	}
 	lin := tpLinear{node: uint32(n.idx), lhs: lhs, rhs: mem.wSlot, bias: mem.biasSlot, hasBias: mem.hasBias, k: k}
 	if !mem.hasRawWeight {
-		return lin, isExclusiveBound(g, mem.wSlot)
+		return lin, lin.lhs != mem.wSlot && isShardableBound(g, mem.wSlot, allowWhileLoopUses, outerBound)
 	}
 	for cur := mem.wSlot; cur != mem.rawWeight; {
 		src, ok := firstSlotArg(g.producer(cur).op)
@@ -153,10 +344,10 @@ func parseTPLinear(g *ssaGraph, n *ssaNode) (tpLinear, bool) {
 		lin.wChain, cur = append(lin.wChain, cur), src
 	}
 	lin.rawW, lin.hasRawW = mem.rawWeight, true
-	return lin, isExclusiveBound(g, mem.rawWeight)
+	return lin, lin.lhs != mem.rawWeight && isShardableBound(g, mem.rawWeight, allowWhileLoopUses, outerBound)
 }
 
-func traceTPBlock(g *ssaGraph, linears map[int]tpLinear, rl tpLinear, worldSize int, globalSlots map[uint32]int) (map[uint32]int, map[int]tpLinear, error) {
+func traceTPBlock(g *ssaGraph, linears map[int]tpLinear, rl tpLinear, worldSize int, globalSlots map[uint32]int, allowWhileLoopUses bool, outerBound *outerBoundProvenance) (map[uint32]int, map[int]tpLinear, error) {
 	if rl.k%int64(worldSize) != 0 {
 		return nil, nil, fmt.Errorf("tp shard: hidden dim %d not divisible by %d", rl.k, worldSize)
 	}
@@ -178,7 +369,7 @@ func traceTPBlock(g *ssaGraph, linears map[int]tpLinear, rl tpLinear, worldSize 
 			return nil, nil, nil
 		}
 		if cl, ok := linears[prod.idx]; ok {
-			if cur.dim != 1 || (cl.hasBias && !isExclusiveBound(g, cl.bias)) {
+			if cur.dim != 1 || (cl.hasBias && (cl.lhs == cl.bias || !isShardableBound(g, cl.bias, allowWhileLoopUses, outerBound))) {
 				return nil, nil, nil
 			}
 			blockCols[prod.idx], blockNodes[prod.idx], repInputs = cl, true, append(repInputs, cl.lhs)
@@ -312,13 +503,21 @@ func viewShardDim(inShape, outShape []int64, outDim, worldSize int) (int, bool) 
 	return -1, false
 }
 
-func commitTPWeights(dst, blockSlots map[uint32]int, rl tpLinear, cols map[int]tpLinear) {
+func commitTPWeights(g *ssaGraph, dst map[uint32]int, uses map[uint32]map[int]bool, blockSlots map[uint32]int, rl tpLinear, cols map[int]tpLinear) {
+	markUse := func(slot uint32, nodeIdx int) {
+		if uses[slot] == nil {
+			uses[slot] = map[int]bool{}
+		}
+		uses[slot][nodeIdx] = true
+	}
 	assign := func(lin tpLinear, rawDim, rhsDim int) {
 		if !lin.hasRawW {
 			dst[lin.rhs] = rhsDim
+			markUse(lin.rhs, int(lin.node))
 			return
 		}
 		dst[lin.rawW] = rawDim
+		markUse(lin.rawW, g.producer(lin.wChain[len(lin.wChain)-1]).idx)
 		for _, s := range lin.wChain {
 			dst[s] = rhsDim
 		}
@@ -329,6 +528,7 @@ func commitTPWeights(dst, blockSlots map[uint32]int, rl tpLinear, cols map[int]t
 		assign(cl, 0, 1)
 		if cl.hasBias {
 			dst[cl.bias] = 0
+			markUse(cl.bias, int(cl.node))
 		}
 	}
 }
@@ -359,9 +559,11 @@ func buildWeightShardSpecs(g *ssaGraph, worldSize int, slotDim map[uint32]int) (
 	return specs, nil
 }
 
-func buildTPRankRequest(g *ssaGraph, worldSize int, slotDim map[uint32]int, rowLinears map[int]tpLinear) (*pb.DefineFunctionRequest, error) {
+func buildTPRankRequest(plan *tpGraphPlan, worldSize int, slotDim map[uint32]int) (*pb.DefineFunctionRequest, error) {
+	g := plan.g
 	outReq, slotMap := proto.CloneOf(g.req), make([]uint32, len(g.slots))
-	outReq.Ops, outReq.SlotMeta = make([]*pb.FunctionOp, 0, len(g.nodes)+len(rowLinears)*2), make([]*pb.SlotMeta, 0, len(g.slots)+len(rowLinears)*2)
+	outReq.Ops = make([]*pb.FunctionOp, 0, len(g.nodes)+len(plan.rowLinears)*2)
+	outReq.SlotMeta = make([]*pb.SlotMeta, 0, len(g.slots)+len(plan.rowLinears)*2)
 	shardedMeta := func(slot uint32) *pb.SlotMeta {
 		m := proto.CloneOf(g.meta(slot))
 		if dim, ok := slotDim[slot]; ok {
@@ -379,7 +581,7 @@ func buildTPRankRequest(g *ssaGraph, worldSize int, slotDim map[uint32]int, rowL
 	}
 	for i := range g.nodes {
 		n := &g.nodes[i]
-		if rl, isRow := rowLinears[i]; isRow {
+		if rl, isRow := plan.rowLinears[i]; isRow {
 			prov, outMeta := n.op.GetProvenanceId(), g.meta(n.outputs[0])
 			out := emit(&pb.FunctionOp{Op: "aten.mm.default", Args: []*pb.OpArg{opSlotArg(slotMap[rl.lhs]), opSlotArg(slotMap[rl.rhs])}, ProvenanceId: prov}, proto.CloneOf(outMeta))
 			out = emit(&pb.FunctionOp{Op: TPAllReduceSumOp, Args: []*pb.OpArg{opSlotArg(out)}, ProvenanceId: prov}, proto.CloneOf(outMeta))
@@ -393,7 +595,17 @@ func buildTPRankRequest(g *ssaGraph, worldSize int, slotDim map[uint32]int, rowL
 		for j, s := range n.outputs {
 			outs[j] = shardedMeta(s)
 		}
-		start := emit(cloneShardedOp(n, slotMap, slotDim, worldSize), outs...)
+		var op *pb.FunctionOp
+		if lp, isLoop := plan.loopPlans[i]; isLoop {
+			var err error
+			op, err = buildTPWhileLoopOp(n.op, lp, slotMap, slotDim, worldSize)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			op = cloneShardedOp(n, slotMap, slotDim, worldSize)
+		}
+		start := emit(op, outs...)
 		for j, s := range n.outputs {
 			slotMap[s] = start + uint32(j)
 		}
@@ -405,6 +617,35 @@ func buildTPRankRequest(g *ssaGraph, worldSize int, slotDim map[uint32]int, rowL
 		return nil, fmt.Errorf("tp shard: generated invalid SSA graph")
 	}
 	return outReq, nil
+}
+
+func buildTPWhileLoopOp(origOp *pb.FunctionOp, lp *tpLoopPlan, slotMap []uint32, outerSlotDim map[uint32]int, worldSize int) (*pb.FunctionOp, error) {
+	cloned := proto.CloneOf(origOp)
+	visitOpValueSlots(cloned, func(s *uint32) bool { *s = slotMap[*s]; return true })
+	origWL, wl := origOp.GetWhileLoop(), cloned.GetWhileLoop()
+	nCarried, childSlotDim := len(origWL.GetCarriedSlots()), maps.Clone(lp.body.slotDim)
+	for j, os := range origWL.GetInvariantSlots() {
+		dim, ok := outerSlotDim[os]
+		if !ok {
+			continue
+		}
+		loc := uint32(nCarried + j)
+		childSlotDim[loc] = dim
+		if int(loc) < len(wl.GetCond().GetSlotMeta()) {
+			wl.Cond.SlotMeta[loc].Shape[dim] /= int64(worldSize)
+		}
+	}
+	bodyReq, err := buildTPRankRequest(lp.body, worldSize, childSlotDim)
+	if err != nil {
+		return nil, err
+	}
+	wl.Body = &pb.FunctionSubgraph{
+		NumInputs:   wl.GetBody().GetNumInputs(),
+		Ops:         bodyReq.GetOps(),
+		OutputSlots: bodyReq.GetOutputSlots(),
+		SlotMeta:    bodyReq.GetSlotMeta(),
+	}
+	return cloned, nil
 }
 
 func cloneShardedOp(n *ssaNode, slotMap []uint32, slotDim map[uint32]int, worldSize int) *pb.FunctionOp {
