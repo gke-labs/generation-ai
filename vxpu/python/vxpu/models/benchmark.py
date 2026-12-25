@@ -244,7 +244,8 @@ def load_trace(path: str) -> GoldenTrace:
     return trace
 
 
-def _sync(device: torch.device) -> None:
+def sync_device(device: torch.device) -> None:
+    """Synchronizes pending device work before or after wall-clock timing."""
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     elif device.type == "vxpu":
@@ -258,7 +259,8 @@ def _sanitize_badplan_text(raw: str, max_chars: int) -> str:
     return collapsed if len(collapsed) <= max_chars else collapsed[: max_chars - 3] + "..."
 
 
-def _active_session_stats(device: torch.device) -> SessionStats | None:
+def active_session_stats(device: torch.device) -> SessionStats | None:
+    """Returns live torch_vxpu worker statistics when running on an active vxpu session."""
     if device.type != "vxpu":
         return None
     import torch_vxpu
@@ -335,7 +337,8 @@ def measure_hbm_bandwidth_gbps(
 def estimate_active_weight_bytes(model: CausalLM, batch_size: int) -> int:
     """Estimates model weight bytes read per decode step for roofline utilization."""
     cfg: object = getattr(model, "config", None)
-    n_exp, top_k = int(getattr(cfg, "num_experts", 0) or 0), int(getattr(cfg, "num_experts_per_tok", 0) or 0)
+    n_exp = int(getattr(cfg, "num_experts", 0) or getattr(cfg, "n_routed_experts", 0) or 0)
+    top_k = int(getattr(cfg, "num_experts_per_tok", 0) or getattr(cfg, "top_k_experts", 0) or 0)
     exp_ratio = min(1.0, (batch_size * top_k) / n_exp) if (n_exp > 0 and top_k > 0) else 1.0
     seen: set[int] = set()
     total = 0.0
@@ -388,7 +391,7 @@ def record_golden(
             vals_steps.append(vals)
             ids_steps.append(ids)
             cur_in, cur_pos = ids[:, :1], positions[prompt_len + step : prompt_len + step + 1]
-    _sync(device)
+    sync_device(device)
     topk_ids_btk = torch.stack(ids_steps, dim=1).cpu()
     topk_vals_btk = torch.stack(vals_steps, dim=1).cpu()
     if not dtype_name:
@@ -499,10 +502,10 @@ def _run_replay_loop(
             gold_vals.append(last.gather(-1, golden_dev[:, step : step + 1]).squeeze(-1))
 
     def timed(fn: Callable[[], None]) -> float:
-        _sync(device)
+        sync_device(device)
         t0 = time.perf_counter()
         fn()
-        _sync(device)
+        sync_device(device)
         return time.perf_counter() - t0
 
     def decode_range(start: int, stop: int) -> None:
@@ -539,6 +542,51 @@ def _run_replay_loop(
     )
 
 
+def compile_causal_lm(
+    model: CausalLM, *, device: torch.device, compile_model: bool, compile_mode: str = "",
+) -> Callable[..., torch.Tensor]:
+    """Optionally wraps model with torch.compile using the vxpu backend on vxpu devices."""
+    if not compile_model:
+        return cast(Callable[..., torch.Tensor], model)
+    compile_kwargs: dict[str, Any] = {"fullgraph": True}
+    if compile_mode:
+        compile_kwargs["mode"] = compile_mode
+    if device.type == "vxpu":
+        from vxpu import remote
+
+        compile_kwargs["backend"] = remote.compiled_backend
+    return cast(Callable[..., torch.Tensor], torch.compile(model, **compile_kwargs))
+
+
+def build_perf_and_badplan(
+    model: CausalLM, *, device: torch.device, compiled: bool, batch_size: int, prompt_len: int,
+    decode_steps: int, warmup_steps: int, cold_prefill_ms: float, warm_prefill_ms: float,
+    cold_decode_ms: float, warm_decode_ms_per_step: float, decode_tok_per_s: float,
+    hbm_gbps: float | None = None, session_stats: SessionStats | None = None,
+    badplan_min_roofline_pct: float = DEFAULT_BADPLAN_MIN_ROOFLINE_PCT,
+) -> tuple[PerfMetrics, BadPlanReport | None]:
+    """Computes roofline PerfMetrics and an optional privacy-safe BadPlanReport."""
+    if not math.isfinite(badplan_min_roofline_pct) or badplan_min_roofline_pct < 0.0:
+        raise ValueError(f"badplan_min_roofline_pct must be a finite non-negative number, got {badplan_min_roofline_pct}")
+    if hbm_gbps is not None and (not math.isfinite(hbm_gbps) or hbm_gbps <= 0.0):
+        raise ValueError(f"hbm_gbps must be a finite positive number, got {hbm_gbps}")
+    active_bytes = estimate_active_weight_bytes(model, batch_size)
+    measured_bw = hbm_gbps if hbm_gbps is not None else measure_hbm_bandwidth_gbps(device)
+    achieved_gbps = (active_bytes / (warm_decode_ms_per_step * 1e-3)) / 1e9 if warm_decode_ms_per_step > 0.0 else None
+    roofline_pct = (achieved_gbps / measured_bw) * 100.0 if (achieved_gbps is not None and measured_bw is not None and measured_bw > 0.0) else None
+    stats = session_stats if session_stats is not None else active_session_stats(device)
+    perf: PerfMetrics = {
+        "device": str(device), "compiled": compiled, "batch_size": batch_size, "prompt_len": prompt_len,
+        "decode_steps": decode_steps, "warmup_steps": warmup_steps, "cold_prefill_ms": cold_prefill_ms,
+        "warm_prefill_ms": warm_prefill_ms, "cold_decode_ms": cold_decode_ms,
+        "warm_decode_ms_per_step": warm_decode_ms_per_step, "decode_tok_per_s": decode_tok_per_s,
+        "active_weight_bytes": active_bytes, "measured_hbm_gbps": measured_bw,
+        "achieved_gbps": achieved_gbps, "roofline_utilization_pct": roofline_pct,
+        "worker_functions": _summarize_worker_functions(stats),
+    }
+    return perf, build_badplan_report(perf, stats, min_roofline_pct=badplan_min_roofline_pct)
+
+
 def replay_benchmark(
     model: CausalLM, trace: GoldenTrace, *, device: torch.device, compile_model: bool = False,
     compile_mode: str = "", max_steps: int = 0, warmup_steps: int = 3, num_buckets: int = 4,
@@ -550,6 +598,8 @@ def replay_benchmark(
         raise ValueError(f"max_steps must be >= 0, got {max_steps}")
     if not math.isfinite(badplan_min_roofline_pct) or badplan_min_roofline_pct < 0.0:
         raise ValueError(f"badplan_min_roofline_pct must be a finite non-negative number, got {badplan_min_roofline_pct}")
+    if hbm_gbps is not None and (not math.isfinite(hbm_gbps) or hbm_gbps <= 0.0):
+        raise ValueError(f"hbm_gbps must be a finite positive number, got {hbm_gbps}")
     bsz, prompt_len = len(trace["input_ids"]), len(trace["input_ids"][0])
     steps = min(max_steps, len(trace["golden_tokens"][0])) if max_steps > 0 else len(trace["golden_tokens"][0])
     max_len = prompt_len + steps
@@ -559,17 +609,7 @@ def replay_benchmark(
     golden_dev = torch.tensor([r[:steps] for r in trace["golden_tokens"]], dtype=torch.long, device=device)
     positions = torch.arange(max_len, device=device, dtype=torch.long)
     cache = model.allocate_cache(bsz, max_len, device=device)
-    if compile_model:
-        compile_kwargs: dict[str, Any] = {"fullgraph": True}
-        if compile_mode:
-            compile_kwargs["mode"] = compile_mode
-        if device.type == "vxpu":
-            from vxpu import remote
-
-            compile_kwargs["backend"] = remote.compiled_backend
-        runner = cast(Callable[..., torch.Tensor], torch.compile(model, **compile_kwargs))
-    else:
-        runner = cast(Callable[..., torch.Tensor], model)
+    runner = compile_causal_lm(model, device=device, compile_model=compile_model, compile_mode=compile_mode)
 
     res = _run_replay_loop(
         runner, cache, ids_dev, mask_dev, golden_dev, positions,
@@ -579,21 +619,13 @@ def replay_benchmark(
         trace, res.pred_ids_tb, res.pred_vals_tb, res.gold_vals_tb,
         num_buckets=num_buckets, max_worst_mismatches=max_worst_mismatches,
     )
-    active_bytes = estimate_active_weight_bytes(model, bsz)
-    measured_bw = hbm_gbps if hbm_gbps is not None else measure_hbm_bandwidth_gbps(device)
-    achieved_gbps = (active_bytes / (res.warm_decode_ms_per_step * 1e-3)) / 1e9 if res.warm_decode_ms_per_step > 0.0 else None
-    roofline_pct = (achieved_gbps / measured_bw) * 100.0 if (achieved_gbps is not None and measured_bw is not None and measured_bw > 0.0) else None
-    stats = session_stats if session_stats is not None else _active_session_stats(device)
-    perf: PerfMetrics = {
-        "device": str(device), "compiled": compile_model, "batch_size": bsz, "prompt_len": prompt_len,
-        "decode_steps": steps - 1, "warmup_steps": res.warmup_steps, "cold_prefill_ms": res.cold_prefill_ms,
-        "warm_prefill_ms": res.warm_prefill_ms, "cold_decode_ms": res.cold_decode_ms,
-        "warm_decode_ms_per_step": res.warm_decode_ms_per_step, "decode_tok_per_s": res.decode_tok_per_s,
-        "active_weight_bytes": active_bytes, "measured_hbm_gbps": measured_bw,
-        "achieved_gbps": achieved_gbps, "roofline_utilization_pct": roofline_pct,
-        "worker_functions": _summarize_worker_functions(stats),
-    }
-    badplan = build_badplan_report(perf, stats, min_roofline_pct=badplan_min_roofline_pct)
+    perf, badplan = build_perf_and_badplan(
+        model, device=device, compiled=compile_model, batch_size=bsz, prompt_len=prompt_len,
+        decode_steps=steps - 1, warmup_steps=res.warmup_steps, cold_prefill_ms=res.cold_prefill_ms,
+        warm_prefill_ms=res.warm_prefill_ms, cold_decode_ms=res.cold_decode_ms,
+        warm_decode_ms_per_step=res.warm_decode_ms_per_step, decode_tok_per_s=res.decode_tok_per_s,
+        hbm_gbps=hbm_gbps, session_stats=session_stats, badplan_min_roofline_pct=badplan_min_roofline_pct,
+    )
     failures = check_thresholds(accuracy, thresholds) if thresholds is not None else []
     return {"schema_version": SCHEMA_VERSION, "passed": not failures, "failures": failures, "perf": perf, "accuracy": accuracy, "badplan": badplan}
 
