@@ -708,6 +708,55 @@ func TestTPUCatalogAndProbeMatching(t *testing.T) {
 	}
 
 	// ParseAccelerator and AcceleratorMemoryGB for GKE TPU and GPU labels.
+	for _, tc := range []struct {
+		probe *pb.Probe
+		want  string
+	}{
+		{&pb.Probe{Gpu: "tpu-v5-lite-podslice"}, "ct5lp-hightpu-1t"},
+		{&pb.Probe{Gpu: "tpu-v5-lite-podslice", GpuCount: 1}, "ct5lp-hightpu-1t"},
+		{&pb.Probe{Gpu: "tpu-v5-lite-podslice:1x1"}, "ct5lp-hightpu-1t"},
+		{&pb.Probe{Gpu: "tpu-v5-lite-podslice:2x2"}, "ct5lp-hightpu-4t"},
+		{&pb.Probe{Gpu: "tpu-v5-lite-podslice:2x2", GpuCount: 4}, "ct5lp-hightpu-4t"},
+		{&pb.Probe{Gpu: "tpu-v5-lite-podslice:2x4"}, "ct5lp-hightpu-8t"},
+		{&pb.Probe{Gpu: "tpu-v5-lite-device"}, "ct5lp-hightpu-1t"},
+		{&pb.Probe{Gpu: "tpu-v5-lite-device:2x2"}, "ct5lp-hightpu-4t"},
+		{&pb.Probe{Gpu: "tpu-v5-lite-device:4x4"}, ""},
+		{&pb.Probe{Gpu: "tpu-v5-lite-podslice:3x3"}, ""},
+		{&pb.Probe{Gpu: "tpu-v5-lite-podslice", Device: "cuda"}, ""},
+		{&pb.Probe{Gpu: "tpu-v6e-slice"}, "ct6e-standard-1t"},
+		{&pb.Probe{Gpu: "tpu-v6e-slice:2x2"}, "ct6e-standard-4t"},
+		{&pb.Probe{Gpu: "tpu-v6e-slice:2x4"}, "ct6e-standard-8t"},
+	} {
+		got := ""
+		if m := Match(tc.probe); m != nil {
+			got = m.Name
+		}
+		if got != tc.want {
+			t.Errorf("Match(%+v) = %q, want %q", tc.probe, got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		label string
+		want  string
+	}{
+		{"tpu-v5-lite-podslice", "cloud tpu v5e"},
+		{"tpu-v5-lite-podslice:2x2", "cloud tpu v5e"},
+		{"tpu-v5-lite-device", "cloud tpu v5e"},
+		{"tpu-v5-lite-device:1x1", "cloud tpu v5e"},
+		{"tpu-v6e-slice", "cloud tpu v6e"},
+		{"tpu-v6e-slice:2x2", "cloud tpu v6e"},
+	} {
+		if got := NormalizeCardName(tc.label); got != tc.want {
+			t.Errorf("NormalizeCardName(%q) = %q, want %q", tc.label, got, tc.want)
+		}
+	}
+	if rate, err := LookupCardReadRate("tpu-v5-lite-podslice"); err != nil || rate.RateGBs != 819 {
+		t.Errorf("LookupCardReadRate(tpu-v5-lite-podslice) = (%+v, %v), want 819 GB/s", rate, err)
+	}
+	if mem, err := LookupCardMemoryBytes("tpu-v5-lite-podslice:2x2"); err != nil || mem != 16<<30 {
+		t.Errorf("LookupCardMemoryBytes(tpu-v5-lite-podslice:2x2) = (%d, %v), want %d", mem, err, int64(16<<30))
+	}
+
 	accelCases := []struct {
 		raw       string
 		wantOK    bool
@@ -721,9 +770,11 @@ func TestTPUCatalogAndProbeMatching(t *testing.T) {
 		{"", false, "", "", "", 0, 0, 0},
 		{"none", false, "", "", "", 0, 0, 0},
 		{"nvidia-l4", true, "cuda", "nvidia-l4", "", 1, 1, 24},
+		{"NVIDIA-H200-141GB", true, "cuda", "nvidia-h200-141gb", "", 1, 1, 141},
 		{"tpu-v5-lite-podslice", true, "tpu", "tpu-v5-lite-podslice", "1x1", 1, 1, 16},
 		{"tpu-v5-lite-device", true, "tpu", "tpu-v5-lite-device", "1x1", 1, 1, 16},
 		{"tpu-v5-lite-podslice:2x2", true, "tpu", "tpu-v5-lite-podslice", "2x2", 4, 1, 64},
+		{"TPU-V5-LITE-PODSLICE:2X2", true, "tpu", "tpu-v5-lite-podslice", "2x2", 4, 1, 64},
 		{"tpu-v5-lite-podslice:2x4", true, "tpu", "tpu-v5-lite-podslice", "2x4", 8, 1, 128},
 		{"tpu-v5-lite-podslice:4x4", true, "tpu", "tpu-v5-lite-podslice", "4x4", 4, 4, 256},
 		{"tpu-v5-lite-podslice:4x8", true, "tpu", "tpu-v5-lite-podslice", "4x8", 4, 8, 512},
@@ -737,6 +788,7 @@ func TestTPUCatalogAndProbeMatching(t *testing.T) {
 		{"tpu-v6e-slice:16x16", true, "tpu", "tpu-v6e-slice", "16x16", 4, 64, 8192},
 		{"tpu-future-slice", true, "tpu", "tpu-future-slice", "1x1", 1, 1, 0},
 		{"tpu-v5-lite-device:4x4", false, "", "", "", 0, 0, 0},
+		{"TPU-V5-LITE-DEVICE:4x4", false, "", "", "", 0, 0, 0},
 		{"tpu-v6e-slice:3x3", false, "", "", "", 0, 0, 0},
 		{"tpu-v6e-slice:2x8", false, "", "", "", 0, 0, 0},
 		{"tpu-v6e-slice:2x2x2", false, "", "", "", 0, 0, 0},
