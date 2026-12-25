@@ -276,6 +276,68 @@ class PagedKVTest(unittest.TestCase):
         self.assertTrue(res.passed)
         self.assertEqual(res.deviation, 0.0)
 
+    def test_torch_compile_fullgraph_and_parity(self) -> None:
+        def paged_step(
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            k_pool: torch.Tensor,
+            v_pool: torch.Tensor,
+            block_table: torch.Tensor,
+            cache_position: torch.Tensor,
+            scale: float,
+        ) -> torch.Tensor:
+            torch.ops.vxpu.paged_kv_write.default(k, v, k_pool, v_pool, block_table, cache_position)
+            return torch.ops.vxpu.paged_gqa_attention.default(
+                q, k_pool, v_pool, block_table, cache_position, scale
+            )
+
+        bsz, hq, hkv, head_dim, page_size, num_pages, max_blocks = 2, 8, 2, 64, 16, 16, 4
+        s_max = max_blocks * page_size
+        scale = float(head_dim**-0.5)
+        gen = torch.Generator(device="cpu").manual_seed(123)
+        try:
+            for dynamic in (False, True):
+                for dtype, idx_dtype, tol in (
+                    (torch.float32, torch.int32, 1e-5),
+                    (torch.bfloat16, torch.int64, 2e-2),
+                    (torch.float16, torch.int32, 2e-2),
+                ):
+                    torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+                    compiled = cast(
+                        Any,
+                        torch.compile(paged_step, backend="inductor", fullgraph=True, dynamic=dynamic),
+                    )
+                    perm = torch.randperm(num_pages, generator=gen, dtype=idx_dtype)
+                    block_table = perm[: bsz * max_blocks].reshape(bsz, max_blocks)
+                    k_pool = torch.zeros((num_pages, hkv, page_size, head_dim), dtype=dtype)
+                    v_pool = torch.zeros_like(k_pool)
+                    k_contig = torch.zeros((bsz, hkv, s_max, head_dim), dtype=dtype)
+                    v_contig = torch.zeros_like(k_contig)
+                    pos_cursor = 0
+                    for q_len in (6, 1, 3):
+                        q = (torch.randn((bsz, hq, q_len, head_dim), generator=gen) * 0.5).to(dtype)
+                        k = (torch.randn((bsz, hkv, q_len, head_dim), generator=gen) * 0.5).to(dtype)
+                        v = (torch.randn((bsz, hkv, q_len, head_dim), generator=gen) * 0.5).to(dtype)
+                        cache_pos = torch.arange(pos_cursor, pos_cursor + q_len, dtype=idx_dtype)
+                        pos_cursor += q_len
+
+                        k_contig.index_copy_(2, cache_pos.to(torch.int64), k)
+                        v_contig.index_copy_(2, cache_pos.to(torch.int64), v)
+                        want = ops.gqa_attention(q, k_contig, v_contig, cache_pos, scale)
+                        got = cast(
+                            torch.Tensor,
+                            compiled(q, k, v, k_pool, v_pool, block_table, cache_pos, scale),
+                        )
+                        torch.testing.assert_close(got, want, rtol=tol, atol=tol)
+                    want_kp, want_vp = _scatter_contiguous_to_pool(
+                        k_contig, v_contig, block_table, num_pages, page_size, pos_cursor
+                    )
+                    self.assertTrue(torch.equal(k_pool, want_kp))
+                    self.assertTrue(torch.equal(v_pool, want_vp))
+        finally:
+            torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+
 
 @testutil.requires_cuda
 class PagedKVCUDATest(unittest.TestCase):
@@ -581,6 +643,54 @@ class PagedKVCUDATest(unittest.TestCase):
         ):
             res: Any = check.run_check("vxpu::paged_gqa_attention", "gpu_triton", shape, device="cuda", repeat=5)
             self.assertTrue(res.passed, check.line(res))
+
+    def test_torch_compile_fullgraph_cuda(self) -> None:
+        def paged_step(
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            k_pool: torch.Tensor,
+            v_pool: torch.Tensor,
+            block_table: torch.Tensor,
+            cache_position: torch.Tensor,
+            scale: float,
+        ) -> torch.Tensor:
+            torch.ops.vxpu.paged_kv_write.default(k, v, k_pool, v_pool, block_table, cache_position)
+            return torch.ops.vxpu.paged_gqa_attention.default(
+                q, k_pool, v_pool, block_table, cache_position, scale
+            )
+
+        bsz, hq, hkv, head_dim, page_size, num_pages, max_blocks = 2, 16, 4, 64, 16, 16, 4
+        s_max = max_blocks * page_size
+        scale = float(head_dim**-0.5)
+        gen = torch.Generator(device="cuda").manual_seed(321)
+        perm = torch.randperm(num_pages, generator=gen, device="cuda", dtype=torch.int32)
+        block_table = perm[: bsz * max_blocks].reshape(bsz, max_blocks)
+        k_pool = torch.zeros((num_pages, hkv, page_size, head_dim), dtype=torch.bfloat16, device="cuda")
+        v_pool = torch.zeros_like(k_pool)
+        k_contig = torch.zeros((bsz, hkv, s_max, head_dim), dtype=torch.bfloat16, device="cuda")
+        v_contig = torch.zeros_like(k_contig)
+        try:
+            torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+            compiled = cast(Any, torch.compile(paged_step, backend="inductor", fullgraph=True))
+            pos_cursor = 0
+            for q_len in (12, 1):
+                q = (torch.randn((bsz, hq, q_len, head_dim), generator=gen, device="cuda") * 0.5).to(torch.bfloat16)
+                k = (torch.randn((bsz, hkv, q_len, head_dim), generator=gen, device="cuda") * 0.5).to(torch.bfloat16)
+                v = (torch.randn((bsz, hkv, q_len, head_dim), generator=gen, device="cuda") * 0.5).to(torch.bfloat16)
+                cache_pos = torch.arange(pos_cursor, pos_cursor + q_len, dtype=torch.int32, device="cuda")
+                pos_cursor += q_len
+
+                k_contig.index_copy_(2, cache_pos.to(torch.int64), k)
+                v_contig.index_copy_(2, cache_pos.to(torch.int64), v)
+                want = ops.gqa_attention(q, k_contig, v_contig, cache_pos, scale)
+                got = cast(
+                    torch.Tensor,
+                    compiled(q, k, v, k_pool, v_pool, block_table, cache_pos, scale),
+                )
+                torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2)
+        finally:
+            torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
 
 
 if __name__ == "__main__":
