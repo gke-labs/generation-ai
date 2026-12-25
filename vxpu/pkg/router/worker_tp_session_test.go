@@ -15,6 +15,7 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"slices"
 	"strings"
@@ -28,6 +29,8 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"k8s.io/klog/v2"
+	"k8s.io/klog/v2/textlogger"
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 )
@@ -210,7 +213,7 @@ func testTPMLPGraph(t *testing.T, bound []uint64) *pb.DefineFunctionRequest {
 func TestTPSessionGroup_ShardedDefineParallelCallAndCleanup(t *testing.T) {
 	ctx, sid := t.Context(), "tp:0" // colon verifies Server.CloseSession checks tpSessions before serving IDs
 	r0, r1 := newMockTPRank("r0-sess", 10), newMockTPRank("r1-sess", 200)
-	group, err := NewTPSessionGroup(sid, []TPRankSession{{Client: r0, SessionID: "r0-sess"}, {Client: r1, SessionID: "r1-sess"}}, false)
+	group, err := NewTPSessionGroup(sid, []TPRankSession{{Client: r0, SessionID: "r0-sess"}, {Client: r1, SessionID: "r1-sess"}}, "", false)
 	if err != nil {
 		t.Fatalf("NewTPSessionGroup: %v", err)
 	}
@@ -317,13 +320,13 @@ func TestTPSessionGroup_FallbackHandleIsolationAndRollback(t *testing.T) {
 	nonShardable := parseATenGraph(t, `%x: f32[4, 6]
 		%y: f32[4, 6] = aten.add.Tensor(%x, %x)
 		return %y`)
-	if _, err := NewTPSessionGroup("bad", []TPRankSession{{Client: newMockTPRank("s0", 1), SessionID: "s0"}}, false); status.Code(err) != codes.InvalidArgument {
+	if _, err := NewTPSessionGroup("bad", []TPRankSession{{Client: newMockTPRank("s0", 1), SessionID: "s0"}}, "", false); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("worldSize=1 err=%v, want InvalidArgument", err)
 	}
 
 	r0, r1 := newMockTPRank("s0", 10), newMockTPRank("s1", 200)
 	ranks := []TPRankSession{{Client: r0, SessionID: "s0"}, {Client: r1, SessionID: "s1"}}
-	strict, err := NewTPSessionGroup("strict", ranks, true)
+	strict, err := NewTPSessionGroup("strict", ranks, "", true)
 	if err != nil {
 		t.Fatalf("NewTPSessionGroup(strict): %v", err)
 	}
@@ -331,7 +334,7 @@ func TestTPSessionGroup_FallbackHandleIsolationAndRollback(t *testing.T) {
 		t.Fatalf("strict DefineFunction err=%v funcs=%d", err, len(r0.funcs))
 	}
 
-	flex, err := NewTPSessionGroup("flex", ranks, false)
+	flex, err := NewTPSessionGroup("flex", ranks, "", false)
 	if err != nil {
 		t.Fatalf("NewTPSessionGroup(flex): %v", err)
 	}
@@ -620,5 +623,111 @@ func TestCreateSessionTP(t *testing.T) {
 	}
 	if !r0.rank.closed || len(srv.tpSessions.Snapshot()) != 0 {
 		t.Fatalf("partial CloseSession leaked: r0.closed=%v tpSessions=%d", r0.rank.closed, len(srv.tpSessions.Snapshot()))
+	}
+}
+
+func TestTPSessionGroup_PostTPDeviceFusionAndShardingLogs(t *testing.T) {
+	const tpSwiGLURMSNormDSL = `%x: f32[4, 6]
+		%res: f32[4, 6]
+		bound %wg: f32[8, 6]
+		bound %wu: f32[8, 6]
+		bound %wd: f32[6, 8]
+		bound %rw: f32[6]
+		%wgt: f32[6, 8] = aten.t.default(%wg)
+		%gate: f32[4, 8] = aten.mm.default(%x, %wgt)
+		%wut: f32[6, 8] = aten.t.default(%wu)
+		%up: f32[4, 8] = aten.mm.default(%x, %wut)
+		%act: f32[4, 8] = aten.silu.default(%gate)
+		%mul: f32[4, 8] = aten.mul.Tensor(%act, %up)
+		%wdt: f32[8, 6] = aten.t.default(%wd)
+		%down: f32[4, 6] = aten.mm.default(%mul, %wdt)
+		%sum: f32[4, 6] = aten.add.Tensor(%down, %res)
+		%norm: f32[4, 6] = aten.rms_norm.default(%sum, [6], %rw, 1e-6)
+		return %norm, %sum`
+
+	var logBuf bytes.Buffer
+	ctx := klog.NewContext(t.Context(), textlogger.NewLogger(textlogger.NewConfig(textlogger.Output(&logBuf), textlogger.Verbosity(1))))
+	newGroup := func(sid, dev string) (*TPSessionGroup, [2]*mockTPRank) {
+		r0, r1 := newMockTPRank(sid+"-0", 10), newMockTPRank(sid+"-1", 200)
+		g, err := NewTPSessionGroup(sid, []TPRankSession{{Client: r0, SessionID: r0.sid}, {Client: r1, SessionID: r1.sid}}, dev, false)
+		if err != nil {
+			t.Fatalf("NewTPSessionGroup(%s): %v", sid, err)
+		}
+		return g, [2]*mockTPRank{r0, r1}
+	}
+	put := func(g *TPSessionGroup, shape ...int64) uint64 {
+		resp, err := g.PutTensor(ctx, &pb.PutTensorRequest{Shape: shape, Dtype: "float32"})
+		if err != nil {
+			t.Fatalf("PutTensor(%v): %v", shape, err)
+		}
+		return resp.GetTensor().GetHandle()
+	}
+
+	group, ranks := newGroup("tp-cuda", "cuda:0")
+	if group.Device() != "cuda:0" {
+		t.Fatalf("Device() = %q, want cuda:0", group.Device())
+	}
+	hWG, hWU, hWD, hRW := put(group, 8, 6), put(group, 8, 6), put(group, 6, 8), put(group, 6)
+	req := parseATenGraph(t, tpSwiGLURMSNormDSL)
+	req.Name, req.BoundInputHandles = "swiglu_norm", []uint64{hWG, hWU, hWD, hRW}
+	defResp, err := group.DefineFunction(ctx, req)
+	if err != nil {
+		t.Fatalf("DefineFunction(cuda sharded): %v", err)
+	}
+	for r, m := range ranks {
+		defined := m.funcs[group.functions[defResp.GetHandle()].rankHandles[r]]
+		ops := opNamesOf(defined)
+		arIdx, normIdx := slices.Index(ops, TPAllReduceSumOp), slices.Index(ops, fusedAddRMSNormWorkerOp)
+		if arIdx < 0 || normIdx < 0 || arIdx >= normIdx || !slices.Contains(ops, "aten.split_with_sizes.default") || slices.Contains(ops, "aten.rms_norm.default") {
+			t.Fatalf("rank %d: unexpected fused ops %v", r, ops)
+		}
+		for i, want := range [][]int64{{4, 6}, {4, 6}, {6, 4}, {6}} {
+			if got := m.tensors[defined.GetBoundInputHandles()[i]]; !slices.Equal(got, want) {
+				t.Fatalf("rank %d bound[%d] shape = %v, want %v", r, i, got, want)
+			}
+		}
+	}
+	for _, want := range []string{`sharded_blocks=1`, `world_size=2`, `replicated=false`, `reason=""`, `Fused TP DefineFunction op graph`} {
+		if !strings.Contains(logBuf.String(), want) {
+			t.Fatalf("sharded log missing %s:\n%s", want, logBuf.String())
+		}
+	}
+
+	// Replicated fallback still runs per-rank device fusion rewrites and logs the fallback reason.
+	logBuf.Reset()
+	fallbackReq := parseATenGraph(t, `%x: f32[4, 6]
+		%res: f32[4, 6]
+		bound %rw: f32[6]
+		%sum: f32[4, 6] = aten.add.Tensor(%x, %res)
+		%norm: f32[4, 6] = aten.rms_norm.default(%sum, [6], %rw, 1e-6)
+		return %norm, %sum`)
+	fallbackReq.Name, fallbackReq.BoundInputHandles = "norm_only", []uint64{hRW}
+	fbResp, err := group.DefineFunction(ctx, fallbackReq)
+	if err != nil {
+		t.Fatalf("DefineFunction(cuda fallback): %v", err)
+	}
+	for r, m := range ranks {
+		if ops := opNamesOf(m.funcs[group.functions[fbResp.GetHandle()].rankHandles[r]]); !slices.Contains(ops, fusedAddRMSNormWorkerOp) || slices.Contains(ops, TPAllReduceSumOp) {
+			t.Fatalf("rank %d fallback ops = %v, want %s without all-reduce", r, ops, fusedAddRMSNormWorkerOp)
+		}
+	}
+	for _, want := range []string{`sharded_blocks=0`, `world_size=2`, `replicated=true`, `no shardable Megatron TP blocks found`} {
+		if !strings.Contains(logBuf.String(), want) {
+			t.Fatalf("fallback log missing %s:\n%s", want, logBuf.String())
+		}
+	}
+
+	// A CPU TP group shards weights and emits all-reduce without CUDA-only fusions.
+	cpuGroup, cpuRanks := newGroup("tp-cpu", "cpu")
+	cpuReq := parseATenGraph(t, tpSwiGLURMSNormDSL)
+	cpuReq.BoundInputHandles = []uint64{put(cpuGroup, 8, 6), put(cpuGroup, 8, 6), put(cpuGroup, 6, 8), put(cpuGroup, 6)}
+	cpuResp, err := cpuGroup.DefineFunction(ctx, cpuReq)
+	if err != nil {
+		t.Fatalf("DefineFunction(cpu): %v", err)
+	}
+	for r, m := range cpuRanks {
+		if ops := opNamesOf(m.funcs[cpuGroup.functions[cpuResp.GetHandle()].rankHandles[r]]); !slices.Contains(ops, TPAllReduceSumOp) || slices.Contains(ops, fusedAddRMSNormWorkerOp) || slices.Contains(ops, "aten.split_with_sizes.default") {
+			t.Fatalf("cpu rank %d ops = %v, want TP all-reduce without CUDA fusions", r, ops)
+		}
 	}
 }
