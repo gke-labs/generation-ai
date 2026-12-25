@@ -24,6 +24,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -401,5 +402,128 @@ func TestTPSessionGroup_FallbackHandleIsolationAndRollback(t *testing.T) {
 	}
 	if len(r0.freedF) != 1 || len(r0.freedT) != 8 || len(r1.freedT) != 5 {
 		t.Fatalf("rollback counts mismatch: r0 freedF=%v freedT=%v, r1 freedT=%v", r0.freedF, r0.freedT, r1.freedT)
+	}
+}
+
+type mockTPRankServer struct {
+	pb.UnimplementedTensorWorkerServer
+	rank                           *mockTPRank
+	device                         string
+	props                          *pb.DeviceProperties
+	createDev, tpRank, tpWorldSize string
+}
+
+func (s *mockTPRankServer) CreateSession(ctx context.Context, req *pb.CreateSessionRequest) (*pb.CreateSessionResponse, error) {
+	s.rank.mu.Lock()
+	defer s.rank.mu.Unlock()
+	if err, ok := s.rank.failErr["CreateSession"]; ok {
+		delete(s.rank.failErr, "CreateSession")
+		return nil, err
+	}
+	s.createDev = req.GetDevice()
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		if v := md.Get(tpRankMetadataKey); len(v) > 0 {
+			s.tpRank = v[0]
+		}
+		if v := md.Get(tpWorldSizeMetadataKey); len(v) > 0 {
+			s.tpWorldSize = v[0]
+		}
+	}
+	return &pb.CreateSessionResponse{SessionId: s.rank.sid, Device: s.device, DeviceProperties: s.props}, nil
+}
+
+func (s *mockTPRankServer) PutTensor(c context.Context, r *pb.PutTensorRequest) (*pb.PutTensorResponse, error) {
+	return s.rank.PutTensor(c, r)
+}
+func (s *mockTPRankServer) RunOps(c context.Context, r *pb.RunOpsRequest) (*pb.RunOpsResponse, error) {
+	return s.rank.RunOps(c, r)
+}
+func (s *mockTPRankServer) DefineFunction(c context.Context, r *pb.DefineFunctionRequest) (*pb.DefineFunctionResponse, error) {
+	return s.rank.DefineFunction(c, r)
+}
+func (s *mockTPRankServer) CallFunction(c context.Context, r *pb.CallFunctionRequest) (*pb.CallFunctionResponse, error) {
+	return s.rank.CallFunction(c, r)
+}
+func (s *mockTPRankServer) FreeTensors(c context.Context, r *pb.FreeTensorsRequest) (*pb.FreeTensorsResponse, error) {
+	return s.rank.FreeTensors(c, r)
+}
+func (s *mockTPRankServer) CloseSession(c context.Context, r *pb.CloseSessionRequest) (*pb.CloseSessionResponse, error) {
+	return s.rank.CloseSession(c, r)
+}
+
+func TestCreateSessionTP(t *testing.T) {
+	for _, tc := range []struct {
+		raw, wantBase string
+		wantN         int
+		wantTP        bool
+		wantCode      codes.Code
+	}{
+		{"cuda:tp=2", "cuda", 2, true, codes.OK}, {"CUDA:TP=4", "cuda", 4, true, codes.OK},
+		{"tpu:tp=2", "tpu", 2, true, codes.OK}, {"xla:tp=2", "xla", 2, true, codes.OK}, {"cpu:tp=2", "cpu", 2, true, codes.OK},
+		{"cuda:tp=1", "", 0, true, codes.InvalidArgument}, {"cuda:tp=0", "", 0, true, codes.InvalidArgument},
+		{"cuda:tp=-1", "", 0, true, codes.InvalidArgument}, {"cuda:tp=abc", "", 0, true, codes.InvalidArgument},
+		{"cuda:tp=02", "", 0, true, codes.InvalidArgument}, {"bogus:tp=2", "", 0, true, codes.InvalidArgument},
+		{"cuda", "", 0, false, codes.OK}, {"cuda:0", "", 0, false, codes.OK}, {"", "", 0, false, codes.OK},
+	} {
+		if base, n, isTP, err := parseTPDevice(tc.raw); base != tc.wantBase || n != tc.wantN || isTP != tc.wantTP || status.Code(err) != tc.wantCode {
+			t.Errorf("parseTPDevice(%q) = (%q,%d,%v,%v), want (%q,%d,%v,%v)", tc.raw, base, n, isTP, status.Code(err), tc.wantBase, tc.wantN, tc.wantTP, tc.wantCode)
+		}
+	}
+
+	ctx := t.Context()
+	r0 := &mockTPRankServer{rank: newMockTPRank("r0-sid", 100), device: "cuda:0", props: &pb.DeviceProperties{Name: "NVIDIA H100", Major: 9}}
+	r1 := &mockTPRankServer{rank: newMockTPRank("r1-sid", 200), device: "cuda:0", props: &pb.DeviceProperties{Name: "NVIDIA L4", Major: 8}}
+	srv := NewServer(nil, "", "", "")
+	srv.UseExternalExecutors(ctx, []string{startFakeWorkerServer(t, r0), startFakeWorkerServer(t, r1)})
+	client := startRouterGRPC(t, srv)
+
+	if _, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:tp=1"}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("cuda:tp=1 code=%v, want InvalidArgument", status.Code(err))
+	}
+	if _, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:tp=3"}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("cuda:tp=3 code=%v, want FailedPrecondition", status.Code(err))
+	}
+	r1.rank.failErr["CreateSession"] = status.Error(codes.Unavailable, "rank1 down")
+	if _, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:tp=2"}); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "tp rank 1") {
+		t.Fatalf("partial CreateSession err=%v, want Unavailable from tp rank 1", err)
+	}
+	if !r0.rank.closed || len(srv.tpSessions.Snapshot()) != 0 {
+		t.Fatalf("partial failure did not roll back: r0.closed=%v tpSessions=%d", r0.rank.closed, len(srv.tpSessions.Snapshot()))
+	}
+	r0.rank.closed = false
+
+	sess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:tp=2"})
+	if err != nil {
+		t.Fatalf("CreateSession(cuda:tp=2): %v", err)
+	}
+	sid := sess.GetSessionId()
+	if sid == "" || sess.GetDevice() != "cuda:0" || sess.GetDeviceProperties().GetName() != "NVIDIA H100" {
+		t.Fatalf("unexpected CreateSessionResponse: %+v", sess)
+	}
+	if r0.createDev != "cuda" || r1.createDev != "cuda" || r0.tpRank != "0" || r1.tpRank != "1" || r0.tpWorldSize != "2" || r1.tpWorldSize != "2" {
+		t.Fatalf("unexpected rank metadata: r0=(%q,%q,%q) r1=(%q,%q,%q)", r0.createDev, r0.tpRank, r0.tpWorldSize, r1.createDev, r1.tpRank, r1.tpWorldSize)
+	}
+	put := func(shape ...int64) uint64 {
+		resp, err := client.PutTensor(ctx, &pb.PutTensorRequest{SessionId: sid, Shape: shape, Dtype: "float32"})
+		if err != nil {
+			t.Fatalf("PutTensor(%v): %v", shape, err)
+		}
+		return resp.GetTensor().GetHandle()
+	}
+	hX, hWU, hWD, hBD := put(4, 6), put(8, 6), put(6, 8), put(6)
+	defReq := testTPMLPGraph(t, []uint64{hWU, hWD, hBD})
+	defReq.SessionId = sid
+	defResp, err := client.DefineFunction(ctx, defReq)
+	if err != nil || len(r0.rank.sliceOps) != 2 || len(r1.rank.sliceOps) != 2 {
+		t.Fatalf("DefineFunction err=%v slices=(%d,%d)", err, len(r0.rank.sliceOps), len(r1.rank.sliceOps))
+	}
+	if _, err := client.CallFunction(ctx, &pb.CallFunctionRequest{SessionId: sid, Handle: defResp.GetHandle(), InputHandles: []uint64{hX}}); err != nil {
+		t.Fatalf("CallFunction: %v", err)
+	}
+	if _, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sid}); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	if !r0.rank.closed || !r1.rank.closed || len(srv.tpSessions.Snapshot()) != 0 {
+		t.Fatalf("CloseSession did not clean up: r0.closed=%v r1.closed=%v tpSessions=%d", r0.rank.closed, r1.rank.closed, len(srv.tpSessions.Snapshot()))
 	}
 }
