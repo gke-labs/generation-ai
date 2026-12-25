@@ -900,15 +900,15 @@ func (s *Server) CloseSession(ctx context.Context, req *pb.CloseSessionRequest) 
 	if sessionID == "" {
 		return nil, status.Error(codes.InvalidArgument, "session_id is required")
 	}
-	if _, _, isServing := strings.Cut(sessionID, ":"); isServing {
-		return nil, status.Errorf(codes.FailedPrecondition, "session %q is managed by the serving engine; close it through Executor", sessionID)
-	}
 	if tp, ok := s.tpSessions.Get(sessionID); ok {
 		resp, err := tp.CloseSession(ctx, req)
 		if err == nil {
 			s.tpSessions.Delete(sessionID)
 		}
 		return resp, err
+	}
+	if _, _, isServing := strings.Cut(sessionID, ":"); isServing {
+		return nil, status.Errorf(codes.FailedPrecondition, "session %q is managed by the serving engine; close it through Executor", sessionID)
 	}
 	sess, ok := s.workerSessions.Get(sessionID)
 	if !ok {
