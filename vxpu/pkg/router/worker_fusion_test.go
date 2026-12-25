@@ -995,6 +995,7 @@ func TestRegisterRewriteRule(t *testing.T) {
 			fusedAddRMSNormRuleName,
 			fusedQKNormRopeRuleName,
 			gqaAttentionRuleName,
+			hcSinkhornRuleName,
 			moeTopKSoftmaxRuleName,
 			horizontalMMRuleName,
 		}
@@ -1013,6 +1014,7 @@ func TestRegisterRewriteRule(t *testing.T) {
 			fusedAddRMSNormWorkerOp,
 			fusedQKNormRopeWorkerOp,
 			gqaAttentionWorkerOp,
+			hcSinkhornWorkerOp,
 			moeTopKSoftmaxWorkerOp,
 		} {
 			if !isPureOp(&pb.FunctionOp{Op: op}) {
