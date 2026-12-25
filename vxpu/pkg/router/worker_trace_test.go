@@ -214,7 +214,7 @@ func TestFunctionTraceCapture_RecordsStatsOnCloseSession(t *testing.T) {
 		t.Fatalf("DefineFunction: %v", err)
 	}
 
-	wantStats := &pb.FunctionStatsInfo{
+	workerStats := &pb.FunctionStatsInfo{
 		Handle:        defResp.GetHandle(),
 		Name:          "unfused_cpu",
 		CallCount:     5,
@@ -229,7 +229,7 @@ func TestFunctionTraceCapture_RecordsStatsOnCloseSession(t *testing.T) {
 		SessionId:     sid,
 		Device:        "cpu",
 		LiveFunctions: 1,
-		Functions:     []*pb.FunctionStatsInfo{wantStats},
+		Functions:     []*pb.FunctionStatsInfo{workerStats},
 	}
 	worker.mu.Unlock()
 
@@ -252,6 +252,8 @@ func TestFunctionTraceCapture_RecordsStatsOnCloseSession(t *testing.T) {
 	if !proto.Equal(artifact.GetPreRewrite(), artifact.GetPostRewrite()) {
 		t.Fatalf("unrewritten pre_rewrite and post_rewrite differ")
 	}
+	wantStats := proto.CloneOf(workerStats)
+	wantStats.PlanVariant = planVariantBaseline
 	if !proto.Equal(artifact.GetStats(), wantStats) {
 		t.Fatalf("stats after CloseSession:\ngot:  %v\nwant: %v", artifact.GetStats(), wantStats)
 	}

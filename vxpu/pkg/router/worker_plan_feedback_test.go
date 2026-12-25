@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -225,5 +226,51 @@ func TestPlanFeedbackController_BoundsAndSessionCleanup(t *testing.T) {
 	c.forgetSessionPrefix("sess-")
 	if len(c.handles) != 0 {
 		t.Fatalf("handles len = %d after forgetSessionPrefix, want 0", len(c.handles))
+	}
+}
+
+func TestRouterPlanFeedback_CloseSessionTracePreservesAnnotationsAndFeedsBackoff(t *testing.T) {
+	ctx := t.Context()
+	traceDir := filepath.Join(t.TempDir(), "traces")
+	srv, worker, client, sid := newTestPlanFeedbackRouter(t)
+	srv.UseFunctionTraceDir(traceDir)
+
+	def1, err := client.DefineFunction(ctx, testRewritableDecodeReq(sid, 101))
+	if err != nil || !hasOp(worker.definedReqs[0], fusedAddRMSNormWorkerOp) {
+		t.Fatalf("DefineFunction(1) err=%v, want fused", err)
+	}
+
+	// First eager fallback observed via GetSessionStats (not backed off yet).
+	setFnStats(worker, sid, &pb.FunctionStatsInfo{
+		Handle: def1.GetHandle(), Name: "decode_block", CallCount: 1, WarmCallCount: 1, WarmMeanMs: 18.0,
+		CompileStatus: pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_EAGER_FALLBACK, CompileBackend: "inductor",
+	})
+	if _, err := client.GetSessionStats(ctx, &pb.GetSessionStatsRequest{SessionId: sid}); err != nil {
+		t.Fatalf("GetSessionStats: %v", err)
+	}
+
+	// Second eager fallback is only fetched by captureSessionStatsBeforeClose during CloseSession.
+	worker.statsResp[sid].Functions[0].CallCount = 2
+	worker.statsResp[sid].Functions[0].WarmCallCount = 2
+	if _, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sid}); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+
+	files := listTraceJSONFiles(t, traceDir)
+	if len(files) != 1 {
+		t.Fatalf("got %d trace files (%v), want 1", len(files), files)
+	}
+	stats := readTraceArtifact(t, files[0]).GetStats()
+	if stats.GetPlanVariant() != planVariantRewritten || stats.GetPlanBackoffReason() != "eager_fallback" {
+		t.Fatalf("trace stats after CloseSession = (%q, %q), want (rewritten, eager_fallback)", stats.GetPlanVariant(), stats.GetPlanBackoffReason())
+	}
+
+	// Final stats observed during CloseSession activate backoff for the next session.
+	sess2, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:0"})
+	if err != nil {
+		t.Fatalf("CreateSession(2): %v", err)
+	}
+	if _, err := client.DefineFunction(ctx, testRewritableDecodeReq(sess2.GetSessionId(), 202)); err != nil || hasOp(worker.definedReqs[1], fusedAddRMSNormWorkerOp) {
+		t.Fatalf("DefineFunction(sess2) err=%v, expected CloseSession feedback to trigger baseline backoff", err)
 	}
 }

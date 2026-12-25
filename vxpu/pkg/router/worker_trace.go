@@ -327,5 +327,7 @@ func (s *Server) captureSessionStatsBeforeClose(ctx context.Context, sessionID s
 		klog.FromContext(ctx).V(1).Info("Skipping final trace stats capture before session close", "session_id", sessionID, "err", err)
 		return
 	}
+	s.observeSessionPlanHealth(sessionID, resp.GetFunctions())
+	s.annotateFunctionPlanStats(sessionID, resp.GetFunctions())
 	tracer.recordSessionStats(ctx, sessionID, resp, s.workerSessionNowTime())
 }
