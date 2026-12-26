@@ -171,6 +171,47 @@ func TestEstimateFunctionRoofline_FP8IndexedMatvecAndOps(t *testing.T) {
 	assertNear(t, "TPU v5e ComputeTimeMs", tpuEst.ComputeTimeMs, (wantFP8+wantBF16)/(tpuV5e.BF16TFLOPS*1e9), 1e-12)
 }
 
+func TestEstimateFunctionRoofline_FP4GroupedMM(t *testing.T) {
+	blackwell := mustRooflineHardware(t, "g4-standard-48")
+	const m, e, n, k = 1024, 8, 512, 2048
+	req := &pb.DefineFunctionRequest{
+		Name:              "moe_fp4_grouped_mm",
+		NumInputs:         2,
+		BoundInputHandles: []uint64{801, 802},
+		Ops: []*pb.FunctionOp{
+			{Op: fp4GroupedMMWorkerOp, Args: []*pb.OpArg{slotArg(0), slotArg(2), slotArg(3), slotArg(1)}},
+		},
+		OutputSlots: []uint32{4},
+		SlotMeta: []*pb.SlotMeta{
+			testSlotMeta("bfloat16", m, k),
+			testSlotMeta("int32", e),
+			testSlotMeta("int8", e, n, k/2),
+			testSlotMeta("float8_e8m0fnu", e, n, k/32),
+			testSlotMeta("bfloat16", m, n),
+		},
+	}
+	wantFLOPs := 2.0 * m * n * k
+	wantWeightBytes := int64(e*n*(k/2) + e*n*(k/32))
+
+	est := EstimateFunctionRoofline(req, blackwell)
+	if est.WeightBytes != wantWeightBytes {
+		t.Fatalf("WeightBytes = %d, want %d", est.WeightBytes, wantWeightBytes)
+	}
+	assertNear(t, "FLOPs", est.FLOPs, wantFLOPs, 1e-12)
+	assertNear(t, "FP8FLOPs", est.FP8FLOPs, 0, 1e-12)
+	assertNear(t, "ComputeTimeMs", est.ComputeTimeMs, wantFLOPs/(blackwell.BF16TFLOPS*1e9), 1e-12)
+
+	// Rewriting packed FP4 dequant + aten._grouped_mm.default preserves grouped-matmul FLOPs.
+	raw := parseATenGraph(t, fp4GroupedSingleProjDSL("bf16", "i8", "e8m0", 16, 8, 16, 64, 32))
+	rewritten, summary := rewriteDefineFunctionForDevice(raw, "cuda:0")
+	if len(summary) != 1 || summary[0].GetRule() != fp4GroupedMMRuleName {
+		t.Fatalf("summary = %v, want [{%s 1}]", summary, fp4GroupedMMRuleName)
+	}
+	wantRewrittenFLOPs := 2.0 * 16 * 16 * 64
+	assertNear(t, "pre-rewrite FLOPs", EstimateFunctionRoofline(raw, blackwell).FLOPs, wantRewrittenFLOPs, 1e-12)
+	assertNear(t, "post-rewrite FLOPs", EstimateFunctionRoofline(rewritten, blackwell).FLOPs, wantRewrittenFLOPs, 1e-12)
+}
+
 func TestEstimateFunctionRoofline_WhileLoopFixedAndDynamic(t *testing.T) {
 	blackwell := mustRooflineHardware(t, "g4-standard-48")
 	buildLoop := func(fixedIters uint32) *pb.DefineFunctionRequest {

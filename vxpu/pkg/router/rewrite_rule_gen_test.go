@@ -22,13 +22,20 @@ import (
 )
 
 func TestGeneratedRuleDescriptors(t *testing.T) {
-	if got := GeneratedRuleDescriptors(); len(got) != 8 {
-		t.Fatalf("len(GeneratedRuleDescriptors()) = %d, want 8", len(got))
+	if got := GeneratedRuleDescriptors(); len(got) != 9 {
+		t.Fatalf("len(GeneratedRuleDescriptors()) = %d, want 9", len(got))
 	}
 	bf16 := GeneratedRuleDescriptor(bf16IndexedMatvecRuleName)
 	if bf16 == nil || bf16.CatalogOp != bf16IndexedMatvecCatalogOp || bf16.PureOp != bf16IndexedMatvecWorkerOp ||
 		len(bf16.Nodes) != 2 || bf16.Nodes[1].Field != "Squeeze.Squeeze" || !bf16.Nodes[1].Optional || bf16.Nodes[1].Edge != "use:BMM.0" {
 		t.Fatalf("unexpected bf16_indexed_matvec descriptor: %+v", bf16)
+	}
+	fp4Grouped := GeneratedRuleDescriptor(fp4GroupedMMRuleName)
+	if fp4Grouped == nil || fp4Grouped.CatalogOp != fp4GroupedMMCatalogOp || fp4Grouped.PureOp != fp4GroupedMMWorkerOp ||
+		fp4Grouped.Anchor != "Op" || fp4Grouped.Bounded || !slices.Equal(fp4Grouped.RootOps, []string{"aten._grouped_mm.default"}) ||
+		len(fp4Grouped.Nodes) != 2 || fp4Grouped.Nodes[1].Field != "Trans.Trans" || !fp4Grouped.Nodes[1].Optional ||
+		fp4Grouped.Nodes[1].Edge != "from:Op.1:mat2" || fp4Grouped.Nodes[1].Peel != "fp_casts" {
+		t.Fatalf("unexpected fp4_grouped_mm descriptor: %+v", fp4Grouped)
 	}
 	fp4 := GeneratedRuleDescriptor(fp4IndexedMatvecRuleName)
 	if fp4 == nil || fp4.CatalogOp != fp4IndexedMatvecCatalogOp || fp4.PureOp != fp4IndexedMatvecWorkerOp ||
