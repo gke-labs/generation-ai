@@ -22,7 +22,7 @@ import torch
 
 from . import lower, ops, plan, testutil, worker_server
 from .kernels import fp4_indexed_matvec as op_mod
-from .models import deepseek_v41
+from .models import layers
 
 
 def _naive_unpack_bmm(
@@ -31,7 +31,7 @@ def _naive_unpack_bmm(
     scale: torch.Tensor,
     expert_indices: torch.Tensor,
 ) -> torch.Tensor:
-    """Computes naive _unpack_fp4 + bmm baseline in float32 rounded to bfloat16."""
+    """Computes naive dequantize_fp4 + bmm baseline in float32 rounded to bfloat16."""
     E, N, k_half = packed_weight.shape
     K = k_half * 2
     M, top_k = expert_indices.shape
@@ -40,7 +40,7 @@ def _naive_unpack_bmm(
     idx = expert_indices.to(torch.int64).clamp(0, E - 1).reshape(-1)
     w_sel = packed_weight.index_select(0, idx)
     s_sel = scale.index_select(0, idx)
-    w_f32 = deepseek_v41._unpack_fp4(w_sel, s_sel, torch.float32)  # pyright: ignore[reportPrivateUsage]
+    w_f32 = layers.dequantize_fp4(w_sel, s_sel, torch.float32)
     if x.ndim == 2:
         x_flat = x.repeat_interleave(top_k, dim=0)
     else:
