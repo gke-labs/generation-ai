@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}} &middot; vXPU Walkthrough</title>
+<style>
+body {
+  margin: 0;
+  padding: 32px 24px 64px;
+  background: #0d1117;
+  color: #e6edf3;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  line-height: 1.6;
+}
+main {
+  max-width: 980px;
+  margin: 0 auto;
+}
+.wt-head {
+  padding-bottom: 20px;
+  border-bottom: 1px solid #30363d;
+  margin-bottom: 28px;
+}
+.wt-head h1 {
+  margin: 0 0 8px;
+  font-size: 28px;
+}
+.wt-head p {
+  margin: 0;
+  color: #8b949e;
+}
+.wt-step {
+  margin-bottom: 32px;
+}
+.wt-step h2 {
+  margin: 0 0 6px;
+  font-size: 18px;
+}
+.wt-step p {
+  margin: 0 0 12px;
+  color: #8b949e;
+  font-size: 14.5px;
+}
+{{.CSS}}
+</style>
+</head>
+<body>
+<main>
+  <header class="wt-head">
+    <h1>{{.Title}}</h1>
+    {{if .Subtitle}}<p>{{.Subtitle}}</p>{{end}}
+  </header>
+  {{range .Steps}}
+  <section class="wt-step">
+    <h2>Step {{.Number}}: {{.Heading}}</h2>
+    {{if .Description}}<p>{{.Description}}</p>{{end}}
+    {{.Player}}
+  </section>
+  {{end}}
+</main>
+<script>{{.JS}}</script>
+</body>
+</html>
