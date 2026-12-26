@@ -1,0 +1,26 @@
+{
+  "bodies": [
+    {
+      "op": "vxpu::fp4_grouped_mm",
+      "name": "gpu_triton",
+      "devices": [
+        "cuda"
+      ],
+      "numerics": "rounding",
+      "lowerable": true,
+      "kind": "SITE_KIND_EXPERT_OP"
+    },
+    {
+      "op": "vxpu::fp4_grouped_mm",
+      "name": "reference",
+      "devices": [
+        "cpu",
+        "cuda",
+        "tpu"
+      ],
+      "numerics": "bit-identical",
+      "lowerable": true,
+      "kind": "SITE_KIND_EXPERT_OP"
+    }
+  ]
+}
