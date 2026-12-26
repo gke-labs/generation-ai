@@ -15,13 +15,15 @@
 
 """Tests for vxpu::paged_kv_write and vxpu::paged_gqa_attention custom ops and Triton kernels."""
 
+import os
+import tempfile
 from typing import Any, cast
 import unittest
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from . import lower, ops, plan, testutil
+from . import aoti, lower, ops, plan, testutil
 from .kernel_tools import check
 from .kernels import paged_gqa_attention as paged_gqa_mod
 
@@ -691,6 +693,80 @@ class PagedKVCUDATest(unittest.TestCase):
                 torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2)
         finally:
             torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+
+    def test_multilayer_5d_pool_aoti_avoids_view_mutation_oob(self) -> None:
+        """Multi-layer 5D paged KV pools lower to in-place layer writes without AOTI OOB copies."""
+        num_layers, ex_pages, hq, hkv, page_size, head_dim = 8, 4096, 4, 2, 16, 32
+        max_blocks, seq_len = 64, 4
+        scale = float(head_dim**-0.5)
+
+        class MultiLayerPagedStep(torch.nn.Module):
+            def forward(
+                self,
+                q_in: torch.Tensor,
+                k_in: torch.Tensor,
+                v_in: torch.Tensor,
+                k_pool: torch.Tensor,
+                v_pool: torch.Tensor,
+                bt_in: torch.Tensor,
+                pos_in: torch.Tensor,
+            ) -> torch.Tensor:
+                out = q_in
+                for idx in range(num_layers):
+                    layer_k = k_pool[idx]
+                    layer_v = v_pool[idx]
+                    ops.paged_kv_write(k_in + idx, v_in + (idx + 1), layer_k, layer_v, bt_in, pos_in)
+                    out = ops.paged_gqa_attention(out, layer_k, layer_v, bt_in, pos_in, scale)
+                return out
+
+        mod = MultiLayerPagedStep().cuda()
+        q = torch.ones((1, hq, seq_len, head_dim), dtype=torch.bfloat16, device="cuda") * 0.25
+        k = torch.ones((1, hkv, seq_len, head_dim), dtype=torch.bfloat16, device="cuda") * 0.5
+        v = torch.ones((1, hkv, seq_len, head_dim), dtype=torch.bfloat16, device="cuda") * 1.5
+        k_pool = torch.zeros((num_layers, ex_pages, hkv, page_size, head_dim), dtype=torch.bfloat16, device="cuda")
+        v_pool = torch.zeros_like(k_pool)
+        bt = torch.zeros((1, max_blocks), dtype=torch.int32, device="cuda")
+        pos = torch.arange(seq_len, dtype=torch.int64, device="cuda")
+
+        num_pages = torch.export.Dim("num_pages", min=2)
+        dyn_shapes: tuple[Any, ...] = (None, None, None, {1: num_pages}, {1: num_pages}, None, None)
+        ep = torch.export.export(
+            mod,
+            (q, k, v, k_pool, v_pool, bt, pos),
+            dynamic_shapes=dyn_shapes,
+            strict=False,
+        )
+        gm = ep.module()
+        lower.lower(gm, plan.Plan("cuda"))
+        targets = [str(n.target) for n in gm.graph.nodes if n.op == "call_function"]
+        self.assertEqual(targets.count("vxpu_triton.paged_kv_write_layer.default"), num_layers, targets)
+        self.assertEqual(targets.count("vxpu_triton.paged_kv_write.default"), 0, targets)
+
+        with tempfile.TemporaryDirectory() as td:
+            pt2_path = os.path.join(td, "multilayer_paged.pt2")
+            aoti.build_segment_package(
+                gm,
+                (q, k, v, k_pool, v_pool, bt, pos),
+                pt2_path,
+                dynamic_shapes=dyn_shapes,
+            )
+            compiled = aoti.open_package(td, "multilayer_paged")
+            for run_pages, phys_page in ((16, 5), (32, 27)):
+                with self.subTest(num_pages=run_pages, phys_page=phys_page):
+                    kp_got = torch.zeros(
+                        (num_layers, run_pages, hkv, page_size, head_dim), dtype=torch.bfloat16, device="cuda"
+                    )
+                    vp_got = torch.zeros_like(kp_got)
+                    kp_ref = torch.zeros_like(kp_got)
+                    vp_ref = torch.zeros_like(vp_got)
+                    bt_run = torch.full((1, max_blocks), -1, dtype=torch.int32, device="cuda")
+                    bt_run[0, 0] = phys_page
+
+                    out_got = cast(torch.Tensor, compiled(q, k, v, kp_got, vp_got, bt_run, pos))
+                    out_ref = cast(torch.Tensor, mod(q, k, v, kp_ref, vp_ref, bt_run, pos))
+                    self.assertTrue(torch.equal(out_got, out_ref))
+                    self.assertTrue(torch.equal(kp_got, kp_ref))
+                    self.assertTrue(torch.equal(vp_got, vp_ref))
 
 
 if __name__ == "__main__":

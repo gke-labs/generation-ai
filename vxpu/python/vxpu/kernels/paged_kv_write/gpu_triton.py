@@ -51,11 +51,19 @@ def _launch_paged_kv_write(
     s_cap: int,
     head_dim: int,
     *,
+    layer_idx: int = 0,
     traced: bool = False,
 ) -> None:
     """Launches the fused Triton K/V scatter kernel into k_pool and v_pool."""
     if _write_kernel is None:
         raise RuntimeError("Triton is not available")
+    if k_pool.ndim == 5:
+        skp_l, skp_p, skp_h, skp_s, skp_d = k_pool.stride()
+        svp_l, svp_p, svp_h, svp_s, svp_d = v_pool.stride()
+    else:
+        skp_l, svp_l = 0, 0
+        skp_p, skp_h, skp_s, skp_d = k_pool.stride()
+        svp_p, svp_h, svp_s, svp_d = v_pool.stride()
     kernel: Any = wrap_triton(_write_kernel, traced=traced)
     bd = next_pow2(head_dim, minimum=16)
     kernel[(seq_len, bsz * hkv)](
@@ -71,16 +79,19 @@ def _launch_paged_kv_write(
         v.stride(0),
         v.stride(1),
         v.stride(2),
-        k_pool.stride(0),
-        k_pool.stride(1),
-        k_pool.stride(2),
-        k_pool.stride(3),
-        v_pool.stride(0),
-        v_pool.stride(1),
-        v_pool.stride(2),
-        v_pool.stride(3),
+        skp_l,
+        skp_p,
+        skp_h,
+        skp_s,
+        skp_d,
+        svp_l,
+        svp_p,
+        svp_h,
+        svp_s,
+        svp_d,
         block_table.stride(0),
         block_table.stride(1),
+        layer_idx,
         hkv,
         s_cap,
         num_pages,
@@ -99,17 +110,19 @@ def _run_paged_kv_write(
     block_table: torch.Tensor,
     cache_position: torch.Tensor,
     *,
+    layer_idx: int | None = None,
     traced: bool = False,
 ) -> None:
-    """Validates inputs and scatters K/V tokens into paged KV pools on CUDA."""
+    """Validates inputs and scatters K/V tokens into 4D or 5D paged KV pools on CUDA."""
     require_cuda_triton(k, _write_kernel)
 
     bsz, hkv, seq_len, num_pages, page_size, max_blocks, head_dim = validate_paged_kv_write_args(
-        k, v, k_pool, v_pool, block_table, cache_position
+        k, v, k_pool, v_pool, block_table, cache_position, layer_idx=layer_idx
     )
     if head_dim > PAGED_KV_WRITE_MAX_HEAD_DIM:
+        op_name = "paged_kv_write" if layer_idx is None else "paged_kv_write_layer"
         raise ValueError(
-            f"paged_kv_write gpu_triton supports head_dim <= {PAGED_KV_WRITE_MAX_HEAD_DIM}, got {head_dim}"
+            f"{op_name} gpu_triton supports head_dim <= {PAGED_KV_WRITE_MAX_HEAD_DIM}, got {head_dim}"
         )
     if seq_len == 0:
         return
@@ -134,6 +147,7 @@ def _run_paged_kv_write(
             page_size,
             s_cap,
             head_dim,
+            layer_idx=0 if layer_idx is None else layer_idx,
             traced=traced,
         )
 
@@ -148,6 +162,19 @@ def _paged_kv_write_triton_op(
     cache_position: torch.Tensor,
 ) -> None:
     _run_paged_kv_write(k, v, k_pool, v_pool, block_table, cache_position, traced=True)
+
+
+@register_triton_op("vxpu_triton::paged_kv_write_layer", mutates_args=("k_pool", "v_pool"))
+def _paged_kv_write_layer_triton_op(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k_pool: torch.Tensor,
+    v_pool: torch.Tensor,
+    block_table: torch.Tensor,
+    cache_position: torch.Tensor,
+    layer_idx: int,
+) -> None:
+    _run_paged_kv_write(k, v, k_pool, v_pool, block_table, cache_position, layer_idx=layer_idx, traced=True)
 
 
 @variant(

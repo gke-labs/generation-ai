@@ -29,15 +29,21 @@ def validate_paged_kv_pool_args(
     v_pool: torch.Tensor,
     block_table: torch.Tensor,
     cache_position: torch.Tensor,
+    *,
+    layer_idx: int | None = None,
 ) -> tuple[int, int, int, int]:
     """Validates shared pool, block_table, and cache_position arguments.
 
     Checks ranks, dtypes, device agreement with expected_device, matching shapes,
-    and positive pool/table dimensions. Returns (num_pages, hkv, page_size, max_blocks).
+    and positive pool/table dimensions. When layer_idx is set, expects rank-5
+    [num_layers, num_pages, Hkv, page_size, D] pools and checks layer_idx bounds.
+    Returns (num_pages, hkv, page_size, max_blocks).
     """
-    if k_pool.ndim != 4 or v_pool.ndim != 4:
+    pool_ndim = 4 if layer_idx is None else 5
+    if k_pool.ndim != pool_ndim or v_pool.ndim != pool_ndim:
         raise ValueError(
-            f"{op_name}: k_pool {tuple(k_pool.shape)} and v_pool {tuple(v_pool.shape)} must be rank-4 tensors"
+            f"{op_name}: k_pool {tuple(k_pool.shape)} and v_pool {tuple(v_pool.shape)} "
+            f"must be rank-{pool_ndim} tensors"
         )
     if k_pool.dtype != expected_dtype or v_pool.dtype != expected_dtype:
         raise ValueError(
@@ -67,7 +73,14 @@ def validate_paged_kv_pool_args(
                 f"{op_name}: {name} device ({tensor.device}) must match device ({expected_device})"
             )
 
-    num_pages, hkv, page_size, pool_dim = k_pool.shape
+    if layer_idx is None:
+        num_pages, hkv, page_size, pool_dim = k_pool.shape
+    else:
+        num_layers, num_pages, hkv, page_size, pool_dim = k_pool.shape
+        if num_layers <= 0:
+            raise ValueError(f"{op_name}: num_layers must be positive, got {num_layers}")
+        if layer_idx < 0 or layer_idx >= num_layers:
+            raise ValueError(f"{op_name}: layer_idx ({layer_idx}) out of range [0, {num_layers})")
     bt_bsz, max_blocks = block_table.shape
     if pool_dim != head_dim:
         raise ValueError(f"{op_name}: k_pool head_dim ({pool_dim}) must match head_dim ({head_dim})")
