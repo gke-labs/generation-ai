@@ -1112,7 +1112,11 @@ handle. When callers set `DefineFunctionRequest.bound_input_handles`, the
 worker validates that every bound handle is non-zero and live in the session,
 binds those handles to trailing value slots `num_inputs` through
 `num_inputs + len(bound_input_handles) - 1`, and requires `CallFunction` and
-`StreamCallFunction` to pass only the `num_inputs` dynamic input handles. When
+`StreamCallFunction` to pass only the `num_inputs` dynamic input handles. The
+router planner may also attach `DefineFunctionRequest.bound_input_tiers` to
+assign each bound weight explicitly to `DEVICE`, `HOST_RAM`, or `HOST_MMAP`
+under accelerator HBM and host RAM budgets. When present, `TensorWorker` obeys
+each explicit tier directly rather than applying local size thresholds. When
 memory budgets and idle spilling are inactive, `TensorMemoryManager` caches the
 resolved resident bound entries per function and invalidates that cache
 immediately whenever a bound handle is freed, evicted, spilled, rebound, or

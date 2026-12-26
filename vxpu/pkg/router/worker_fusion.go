@@ -189,16 +189,16 @@ func activeRewriteRulesWithLookup(device string, rules []ssaRewriteRule, lookup 
 // CallFunction, so mislabeled graphs rely on kernel argument validators failing
 // closed at runtime (and hoisting across pure intervening ops may shift runtime
 // error ordering).
-func rewriteDefineFunctionForDevice(req *pb.DefineFunctionRequest, device string, hbmBudgetBytes ...int64) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
-	return rewriteDefineFunctionForDeviceWithRules(req, device, activeRewriteRulesForDevice(device, defaultRewriteRules), hbmBudgetBytes...)
+func rewriteDefineFunctionForDevice(req *pb.DefineFunctionRequest, device string, memoryBudgets ...int64) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
+	return rewriteDefineFunctionForDeviceWithRules(req, device, activeRewriteRulesForDevice(device, defaultRewriteRules), memoryBudgets...)
 }
 
-func rewriteDefineFunctionForDeviceWithRules(req *pb.DefineFunctionRequest, device string, active []ssaRewriteRule, hbmBudgetBytes ...int64) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
-	out, summary, _ := rewriteDefineFunctionWithPagedKV(req, device, active, 0, hbmBudgetBytes...)
+func rewriteDefineFunctionForDeviceWithRules(req *pb.DefineFunctionRequest, device string, active []ssaRewriteRule, memoryBudgets ...int64) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
+	out, summary, _ := rewriteDefineFunctionWithPagedKV(req, device, active, 0, memoryBudgets...)
 	return out, summary
 }
 
-func rewriteDefineFunctionWithPagedKV(req *pb.DefineFunctionRequest, device string, active []ssaRewriteRule, pagedKVPageSize int64, hbmBudgetBytes ...int64) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo, *pagedKVFunctionPlan) {
+func rewriteDefineFunctionWithPagedKV(req *pb.DefineFunctionRequest, device string, active []ssaRewriteRule, pagedKVPageSize int64, memoryBudgets ...int64) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo, *pagedKVFunctionPlan) {
 	cur := req
 	var summary []*pb.FunctionRewriteRuleInfo
 	var pagedPlan *pagedKVFunctionPlan
@@ -215,11 +215,14 @@ func rewriteDefineFunctionWithPagedKV(req *pb.DefineFunctionRequest, device stri
 			})
 		}
 	}
-	var budget int64
-	if len(hbmBudgetBytes) > 0 {
-		budget = hbmBudgetBytes[0]
+	var hbmBudget, hostRAMBudget int64
+	if len(memoryBudgets) > 0 {
+		hbmBudget = memoryBudgets[0]
 	}
-	if offloaded, offSummary := rewriteHostOffloads(cur, device, budget); len(offSummary) > 0 {
+	if len(memoryBudgets) > 1 {
+		hostRAMBudget = memoryBudgets[1]
+	}
+	if offloaded, offSummary := rewriteHostOffloads(cur, device, hbmBudget, hostRAMBudget); len(offSummary) > 0 {
 		cur = offloaded
 		summary = append(summary, offSummary...)
 	}

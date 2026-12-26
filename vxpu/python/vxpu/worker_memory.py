@@ -738,23 +738,32 @@ class TensorMemoryManager:
         self._bump_session_epoch_locked(entry.key[0])
         self._invalidate_bound_caches_locked(entry.key[0], (entry.key[1],))
 
-    def _offload_shared_to_host(self, key: HandleKey, mmap_min: int | None) -> None:
+    def _offload_shared_to_host(
+        self, key: HandleKey, mmap_min: int | None, force_mmap: bool | None = None
+    ) -> None:
         blob_source: WeightSource | None = None
-        shared_id, mmap_direct, device_is_cpu = -1, False, False
+        shared_id, mmap_direct, device_is_cpu, upgrading_to_mmap = -1, False, False, False
         mmap_spill_path: Path | None = None
         with self._locked_flush():
             entry = self._entries.get(key)
             if entry is None or (shared := entry.shared) is None:
                 return
             device_is_cpu = entry.device.type == "cpu"
-            use_mmap = mmap_min is not None and shared.nbytes >= mmap_min
+            use_mmap = (
+                force_mmap
+                if force_mmap is not None
+                else (mmap_min is not None and shared.nbytes >= mmap_min)
+            )
             if device_is_cpu and not use_mmap:
                 return
-            if shared.host_tensor is None:
+            upgrading_to_mmap = shared.host_tensor is not None and use_mmap and not shared.host_mmap
+            if shared.host_tensor is None or upgrading_to_mmap:
                 if use_mmap and _can_mmap_weight_source(shared.source):
                     blob_source, shared_id, mmap_direct = shared.source, shared.shared_id, True
                 elif use_mmap and (spill_path := self._alloc_host_mmap_path_locked()) is not None:
                     blob_source, shared_id, mmap_spill_path = shared.source, shared.shared_id, spill_path
+                elif upgrading_to_mmap:
+                    pass
                 elif device_is_cpu or not self._can_fit_host_locked(shared.nbytes):
                     return
                 elif shared.tensor is not None:
@@ -781,7 +790,7 @@ class TensorMemoryManager:
                 used_spill_path = mmap_spill_path
         is_mmap = cpu_tensor is not None
         if cpu_tensor is None:
-            if device_is_cpu:
+            if device_is_cpu or upgrading_to_mmap:
                 return
             if mmap_direct or mmap_spill_path is not None:
                 # Re-check host RAM budget before reading a large blob into anonymous RAM.
@@ -797,11 +806,17 @@ class TensorMemoryManager:
                 _unlink_quietly(used_spill_path)
                 return
             shared = entry.shared
-            if shared.host_tensor is not None:
+            if shared.host_tensor is not None and not (is_mmap and not shared.host_mmap):
                 cpu_tensor = None
                 _unlink_quietly(used_spill_path)
             elif is_mmap:
+                was_host_ram = shared.host_tensor is not None and not shared.host_mmap
                 shared.host_tensor, shared.host_mmap, shared.host_spill_path = cpu_tensor, True, used_spill_path
+                if was_host_ram:
+                    self._host_bytes -= shared.nbytes
+                    for sk in shared.handles:
+                        self._bump_session_epoch_locked(sk[0])
+                        self._invalidate_bound_caches_locked(sk[0], (sk[1],))
                 if used_spill_path is not None:
                     self._disk_bytes += shared.nbytes
             elif self._can_fit_host_locked(shared.nbytes):
@@ -813,13 +828,19 @@ class TensorMemoryManager:
             if shared.tensor is not None and shared.pin_count == 0 and len(shared.handles) == 1 and not shared.alias_handles:
                 self._evict_shared_weight_locked(shared)
 
-    def _offload_private_to_host(self, key: HandleKey, mmap_min: int | None) -> None:
+    def _offload_private_to_host(
+        self, key: HandleKey, mmap_min: int | None, force_mmap: bool | None = None
+    ) -> None:
         with self._locked_flush():
             entry = self._entries.get(key)
             if entry is None or entry.shared is not None:
                 return
             device_is_cpu = entry.device.type == "cpu"
-            use_mmap = entry.read_only and mmap_min is not None and entry.nbytes >= mmap_min
+            use_mmap = entry.read_only and (
+                force_mmap
+                if force_mmap is not None
+                else (mmap_min is not None and entry.nbytes >= mmap_min)
+            )
             if device_is_cpu and not use_mmap:
                 return
             if entry.tier == Tier.HOST and (entry.host_mmap or not use_mmap):
@@ -863,16 +884,20 @@ class TensorMemoryManager:
                         _sync_evict_event(entry)
                         self._demote_private_to_host_locked(entry, _copy_to_host(entry.tensor), None)
 
-    def offload_to_host(self, session_id: str, handle: int) -> None:
+    def offload_to_host(
+        self, session_id: str, handle: int, *, use_mmap: bool | None = None
+    ) -> None:
         """Moves an unpinned, non-aliased handle into host RAM or read-only file-backed mmap."""
-        mmap_min = self._host_mmap_min_bytes()
+        mmap_min = self._host_mmap_min_bytes() if use_mmap is None else None
         key: HandleKey = (session_id, int(handle))
         with self._lock:
             entry = self._entries.get(key)
             if entry is None:
                 return
             is_shared = entry.shared is not None
-        (self._offload_shared_to_host if is_shared else self._offload_private_to_host)(key, mmap_min)
+        (self._offload_shared_to_host if is_shared else self._offload_private_to_host)(
+            key, mmap_min, use_mmap
+        )
 
     def _ready_host_locked(self, entry: _HandleEntry) -> ResidentTensor | None:
         if (shared := entry.shared) is not None:

@@ -824,6 +824,30 @@ message DefineFunctionRequest {
   // bound handle before invocation causes CallFunction or StreamCallFunction to
   // fail with NOT_FOUND.
   repeated uint64 bound_input_handles = 10;
+  // BoundInputTiers optionally assigns an explicit storage tier to each entry
+  // in bound_input_handles. When empty, TensorWorker falls back to its local
+  // host-offload defaults for weights consumed exclusively by host-offload ops.
+  // When non-empty, its length must equal len(bound_input_handles), every value
+  // must be a valid BoundWeightTier, and duplicate handles must not specify
+  // conflicting non-unspecified tiers; TensorWorker rejects violations with
+  // INVALID_ARGUMENT.
+  repeated BoundWeightTier bound_input_tiers = 11;
+}
+
+// BoundWeightTier identifies the storage tier selected by the planner for a
+// bound input tensor in DefineFunctionRequest.
+enum BoundWeightTier {
+  // BOUND_WEIGHT_TIER_UNSPECIFIED leaves tier placement unset so the worker
+  // falls back to its local defaults for host-offloaded ops.
+  BOUND_WEIGHT_TIER_UNSPECIFIED = 0;
+  // BOUND_WEIGHT_TIER_DEVICE keeps the bound tensor resident in accelerator
+  // device memory.
+  BOUND_WEIGHT_TIER_DEVICE = 1;
+  // BOUND_WEIGHT_TIER_HOST_RAM places the bound tensor in host RAM.
+  BOUND_WEIGHT_TIER_HOST_RAM = 2;
+  // BOUND_WEIGHT_TIER_HOST_MMAP backs the bound tensor with a read-only
+  // file-backed mmap on local storage so it consumes minimal host RAM.
+  BOUND_WEIGHT_TIER_HOST_MMAP = 3;
 }
 
 // DefineFunctionResponse returns the handle and signature of a defined function.
