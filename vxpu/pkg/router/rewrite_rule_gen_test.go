@@ -22,13 +22,18 @@ import (
 )
 
 func TestGeneratedRuleDescriptors(t *testing.T) {
-	if got := GeneratedRuleDescriptors(); len(got) != 7 {
-		t.Fatalf("len(GeneratedRuleDescriptors()) = %d, want 7", len(got))
+	if got := GeneratedRuleDescriptors(); len(got) != 8 {
+		t.Fatalf("len(GeneratedRuleDescriptors()) = %d, want 8", len(got))
 	}
 	bf16 := GeneratedRuleDescriptor(bf16IndexedMatvecRuleName)
 	if bf16 == nil || bf16.CatalogOp != bf16IndexedMatvecCatalogOp || bf16.PureOp != bf16IndexedMatvecWorkerOp ||
 		len(bf16.Nodes) != 2 || bf16.Nodes[1].Field != "Squeeze.Squeeze" || !bf16.Nodes[1].Optional || bf16.Nodes[1].Edge != "use:BMM.0" {
 		t.Fatalf("unexpected bf16_indexed_matvec descriptor: %+v", bf16)
+	}
+	fp4 := GeneratedRuleDescriptor(fp4IndexedMatvecRuleName)
+	if fp4 == nil || fp4.CatalogOp != fp4IndexedMatvecCatalogOp || fp4.PureOp != fp4IndexedMatvecWorkerOp ||
+		len(fp4.Nodes) != 2 || fp4.Nodes[1].Field != "Squeeze.Squeeze" || !fp4.Nodes[1].Optional || fp4.Nodes[1].Edge != "use:BMM.0" {
+		t.Fatalf("unexpected fp4_indexed_matvec descriptor: %+v", fp4)
 	}
 	norm := GeneratedRuleDescriptor(fusedAddRMSNormRuleName)
 	if norm == nil {

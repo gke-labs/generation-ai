@@ -20,6 +20,7 @@ import "slices"
 
 func init() {
 	registerRewriteRule(ssaRewriteRule{name: "bf16_indexed_matvec", catalogOp: "vxpu::bf16_indexed_matvec", opNames: []string{"aten.bmm.default"}, pureOps: []string{"vxpu.bf16_indexed_matvec.default"}, match: matchBf16IndexedMatvec})
+	registerRewriteRule(ssaRewriteRule{name: "fp4_indexed_matvec", catalogOp: "vxpu::fp4_indexed_matvec", opNames: []string{"aten.bmm.default"}, pureOps: []string{"vxpu.fp4_indexed_matvec.default"}, match: matchFp4IndexedMatvec})
 	registerRewriteRule(ssaRewriteRule{name: "fused_add_rmsnorm", catalogOp: "vxpu::fused_add_rmsnorm", opNames: []string{"aten.rms_norm.default"}, pureOps: []string{"vxpu.fused_add_rmsnorm.default"}, match: matchFusedAddRMSNorm})
 	registerRewriteRule(ssaRewriteRule{name: "moe_topk_softmax", catalogOp: "vxpu::moe_topk_softmax", opNames: []string{"aten.topk.default"}, pureOps: []string{"vxpu.moe_topk_softmax.default"}, matchBounded: matchMoeTopKSoftmax})
 	registerRewriteRule(ssaRewriteRule{name: "fp8_block_linear", catalogOp: "vxpu::fp8_block_linear", opNames: []string{"aten.linear.default", "aten.mm.default", "aten.addmm.default"}, pureOps: []string{"vxpu.fp8_block_linear.default"}, match: matchFp8BlockLinear})
@@ -30,6 +31,10 @@ func init() {
 
 var generatedRuleDescriptors = []SSARuleDescriptor{
 	{Name: "bf16_indexed_matvec", CatalogOp: "vxpu::bf16_indexed_matvec", PureOp: "vxpu.bf16_indexed_matvec.default", Anchor: "BMM", Bounded: false, RootOps: []string{"aten.bmm.default"}, Nodes: []SSANodeDescriptor{
+		{Field: "BMM", Ops: []string{"aten.bmm.default"}, Edge: "root", Peel: "", Optional: false},
+		{Field: "Squeeze.Squeeze", Ops: []string{"aten.squeeze.dim", "aten.squeeze.dims", "aten.squeeze.default", "aten.view.default", "aten.reshape.default", "aten._unsafe_view.default"}, Edge: "use:BMM.0", Peel: "", Optional: true},
+	}},
+	{Name: "fp4_indexed_matvec", CatalogOp: "vxpu::fp4_indexed_matvec", PureOp: "vxpu.fp4_indexed_matvec.default", Anchor: "BMM", Bounded: false, RootOps: []string{"aten.bmm.default"}, Nodes: []SSANodeDescriptor{
 		{Field: "BMM", Ops: []string{"aten.bmm.default"}, Edge: "root", Peel: "", Optional: false},
 		{Field: "Squeeze.Squeeze", Ops: []string{"aten.squeeze.dim", "aten.squeeze.dims", "aten.squeeze.default", "aten.view.default", "aten.reshape.default", "aten._unsafe_view.default"}, Edge: "use:BMM.0", Peel: "", Optional: true},
 	}},
@@ -72,6 +77,44 @@ var generatedRuleDescriptors = []SSARuleDescriptor{
 
 func matchBf16IndexedMatvec(g *ssaGraph, root *ssaNode) *ssaRewrite {
 	var m bf16IndexedMatvecMatch
+	var matched []*ssaNode
+	if root.op.GetOp() != "aten.bmm.default" || root.op.GetUnpackOutputs() != 0 {
+		return nil
+	}
+	m.BMM = root
+	matched = append(matched, root)
+	slotLHS, okSlotLHS := opSlot(m.BMM.op, 0, "self")
+	if !okSlotLHS {
+		return nil
+	}
+	m.LHS = slotLHS
+	if g.meta(m.LHS) == nil || g.meta(m.LHS).GetDtype() != "bfloat16" || !validSlotMeta(g.meta(m.LHS), 3) {
+		return nil
+	}
+	slotRHS, okSlotRHS := opSlot(m.BMM.op, 1, "mat2")
+	if !okSlotRHS {
+		return nil
+	}
+	m.RHS = slotRHS
+	if g.meta(m.RHS) == nil || g.meta(m.RHS).GetDtype() != "bfloat16" || !validSlotMeta(g.meta(m.RHS), 3) {
+		return nil
+	}
+	m.Out = m.BMM.outputs[0]
+	if g.meta(m.Out) == nil || g.meta(m.Out).GetDtype() != "bfloat16" || !validSlotMeta(g.meta(m.Out), 3) {
+		return nil
+	}
+	if subSqueeze, snSqueeze, ok := matchFp8Squeeze2D(g, m.Out, root); ok {
+		m.Squeeze = subSqueeze
+		matched = append(matched, snSqueeze...)
+	}
+	rw := g.newRewrite(m.BMM, matched...)
+	if m.rewrite(g, rw) {
+		return rw
+	}
+	return nil
+}
+func matchFp4IndexedMatvec(g *ssaGraph, root *ssaNode) *ssaRewrite {
+	var m fp4IndexedMatvecMatch
 	var matched []*ssaNode
 	if root.op.GetOp() != "aten.bmm.default" || root.op.GetUnpackOutputs() != 0 {
 		return nil
