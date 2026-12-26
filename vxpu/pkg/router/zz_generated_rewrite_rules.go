@@ -20,6 +20,7 @@ import "slices"
 
 func init() {
 	registerRewriteRule(ssaRewriteRule{name: "bf16_indexed_matvec", catalogOp: "vxpu::bf16_indexed_matvec", opNames: []string{"aten.bmm.default"}, pureOps: []string{"vxpu.bf16_indexed_matvec.default"}, match: matchBf16IndexedMatvec})
+	registerRewriteRule(ssaRewriteRule{name: "fp4_grouped_mm", catalogOp: "vxpu::fp4_grouped_mm", opNames: []string{"aten._grouped_mm.default"}, pureOps: []string{"vxpu.fp4_grouped_mm.default"}, match: matchFp4GroupedMM})
 	registerRewriteRule(ssaRewriteRule{name: "fp4_indexed_matvec", catalogOp: "vxpu::fp4_indexed_matvec", opNames: []string{"aten.bmm.default"}, pureOps: []string{"vxpu.fp4_indexed_matvec.default"}, match: matchFp4IndexedMatvec})
 	registerRewriteRule(ssaRewriteRule{name: "fused_add_rmsnorm", catalogOp: "vxpu::fused_add_rmsnorm", opNames: []string{"aten.rms_norm.default"}, pureOps: []string{"vxpu.fused_add_rmsnorm.default"}, match: matchFusedAddRMSNorm})
 	registerRewriteRule(ssaRewriteRule{name: "moe_topk_softmax", catalogOp: "vxpu::moe_topk_softmax", opNames: []string{"aten.topk.default"}, pureOps: []string{"vxpu.moe_topk_softmax.default"}, matchBounded: matchMoeTopKSoftmax})
@@ -33,6 +34,10 @@ var generatedRuleDescriptors = []SSARuleDescriptor{
 	{Name: "bf16_indexed_matvec", CatalogOp: "vxpu::bf16_indexed_matvec", PureOp: "vxpu.bf16_indexed_matvec.default", Anchor: "BMM", Bounded: false, RootOps: []string{"aten.bmm.default"}, Nodes: []SSANodeDescriptor{
 		{Field: "BMM", Ops: []string{"aten.bmm.default"}, Edge: "root", Peel: "", Optional: false},
 		{Field: "Squeeze.Squeeze", Ops: []string{"aten.squeeze.dim", "aten.squeeze.dims", "aten.squeeze.default", "aten.view.default", "aten.reshape.default", "aten._unsafe_view.default"}, Edge: "use:BMM.0", Peel: "", Optional: true},
+	}},
+	{Name: "fp4_grouped_mm", CatalogOp: "vxpu::fp4_grouped_mm", PureOp: "vxpu.fp4_grouped_mm.default", Anchor: "Op", Bounded: false, RootOps: []string{"aten._grouped_mm.default"}, Nodes: []SSANodeDescriptor{
+		{Field: "Op", Ops: []string{"aten._grouped_mm.default"}, Edge: "root", Peel: "", Optional: false},
+		{Field: "Trans.Trans", Ops: []string{"aten.t.default", "aten.transpose.int", "aten.permute.default"}, Edge: "from:Op.1:mat2", Peel: "fp_casts", Optional: true},
 	}},
 	{Name: "fp4_indexed_matvec", CatalogOp: "vxpu::fp4_indexed_matvec", PureOp: "vxpu.fp4_indexed_matvec.default", Anchor: "BMM", Bounded: false, RootOps: []string{"aten.bmm.default"}, Nodes: []SSANodeDescriptor{
 		{Field: "BMM", Ops: []string{"aten.bmm.default"}, Edge: "root", Peel: "", Optional: false},
@@ -108,6 +113,52 @@ func matchBf16IndexedMatvec(g *ssaGraph, root *ssaNode) *ssaRewrite {
 		matched = append(matched, snSqueeze...)
 	}
 	rw := g.newRewrite(m.BMM, matched...)
+	if m.rewrite(g, rw) {
+		return rw
+	}
+	return nil
+}
+func matchFp4GroupedMM(g *ssaGraph, root *ssaNode) *ssaRewrite {
+	var m fp4GroupedMMMatch
+	var matched []*ssaNode
+	if root.op.GetOp() != "aten._grouped_mm.default" || root.op.GetUnpackOutputs() != 0 {
+		return nil
+	}
+	m.Op = root
+	matched = append(matched, root)
+	slotX, okSlotX := opSlot(m.Op.op, 0, "self")
+	if !okSlotX {
+		return nil
+	}
+	m.X = slotX
+	if g.meta(m.X) == nil || !fusedAddRMSNormDtypes[g.meta(m.X).GetDtype()] || !validSlotMeta(g.meta(m.X), 2) {
+		return nil
+	}
+	slotMat2, okSlotMat2 := opSlot(m.Op.op, 1, "mat2")
+	if !okSlotMat2 {
+		return nil
+	}
+	m.Mat2 = slotMat2
+	if g.meta(m.Mat2) == nil || g.meta(m.X) == nil || g.meta(m.Mat2).GetDtype() != g.meta(m.X).GetDtype() || !validSlotMeta(g.meta(m.Mat2), 3) {
+		return nil
+	}
+	slotOffs, okSlotOffs := opSlot(m.Op.op, 2, "offs")
+	if !okSlotOffs {
+		return nil
+	}
+	m.Offs = slotOffs
+	if g.meta(m.Offs) == nil || g.meta(m.Offs).GetDtype() != "int32" || !validSlotMeta(g.meta(m.Offs), 1) {
+		return nil
+	}
+	m.Out = m.Op.outputs[0]
+	if g.meta(m.Out) == nil || g.meta(m.X) == nil || g.meta(m.Out).GetDtype() != g.meta(m.X).GetDtype() || !validSlotMeta(g.meta(m.Out), 2) {
+		return nil
+	}
+	if subTrans, snTrans, ok := matchFp8Transpose(g, m.Mat2, root); ok {
+		m.Trans = subTrans
+		matched = append(matched, snTrans...)
+	}
+	rw := g.newRewrite(m.Op, matched...)
 	if m.rewrite(g, rw) {
 		return rw
 	}

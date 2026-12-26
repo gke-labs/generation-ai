@@ -360,6 +360,8 @@ func opRooflineCost(op *pb.FunctionOp, outSlot uint32, slotMeta []*pb.SlotMeta, 
 		}
 	} else if (name == fp8BlockLinearWorkerOp || name == fp8BlockIndexedMatvecWorkerOp || name == fp8BlockGroupedMMWorkerOp) && len(op.GetArgs()) >= 2 {
 		aArg, bArg, forceFP8 = op.GetArgs()[0], op.GetArgs()[1], true
+	} else if name == fp4GroupedMMWorkerOp && len(op.GetArgs()) >= 2 {
+		aArg, bArg = op.GetArgs()[0], op.GetArgs()[1]
 	} else if name == bf16IndexedMatvecWorkerOp || name == hostBF16IndexedMatvecWorkerOp {
 		a, okB := bindOp(op, name, 0, "x", "weight", "expert_indices")
 		if !okB {
@@ -407,7 +409,7 @@ func gemmFLOPs(opName string, a, b, out []int64) float64 {
 		return mulFLOPs(out[0], out[1], out[2], b[2])
 	case (opName == fp4IndexedMatvecWorkerOp || opName == hostFP4IndexedMatvecWorkerOp) && len(b) == 3 && len(out) == 3:
 		return mulFLOPs(out[0], out[1], out[2], b[2]*2)
-	case opName == fp8BlockGroupedMMWorkerOp && len(a) == 2 && len(out) == 2:
+	case (opName == fp8BlockGroupedMMWorkerOp || opName == fp4GroupedMMWorkerOp) && len(a) == 2 && len(out) == 2:
 		return mulFLOPs(a[0], out[1], a[1])
 	case opName == "aten.matmul.default":
 		switch {
