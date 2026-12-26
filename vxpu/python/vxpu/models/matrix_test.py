@@ -34,7 +34,14 @@ from vxpu.models import benchmark, hf_loader, matrix, qwen2_5
 
 class MatrixTest(unittest.TestCase):
     def test_synthetic_matrix_all_families_and_markdown_json(self) -> None:
-        self.assertIn("llama", matrix.SYNTHETIC_MODEL_NAMES)
+        expected_types = {
+            "qwen3": "qwen3",
+            "qwen3_moe": "qwen3_moe",
+            "deepseek_v41": "deepseek_v41_text",
+            "llama": "llama",
+        }
+        for name in expected_types:
+            self.assertIn(name, matrix.SYNTHETIC_MODEL_NAMES)
         report = matrix.run_matrix(
             models=matrix.SYNTHETIC_MODEL_NAMES, device=torch.device("cpu"), dtype_name="float32",
             prompt_len=4, warmup_steps=1, decode_steps=2, hbm_gbps=1e-6, badplan_min_roofline_pct=40.0,
@@ -42,6 +49,10 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual(report["schema_version"], matrix.SCHEMA_VERSION)
         self.assertTrue(report["passed"])
         self.assertEqual([r["name"] for r in report["results"]], list(matrix.SYNTHETIC_MODEL_NAMES))
+        by_name = {r["name"]: r for r in report["results"]}
+        for name, expected_type in expected_types.items():
+            self.assertEqual(by_name[name]["model_type"], expected_type)
+            self.assertEqual(by_name[name]["source"], "synthetic")
         for item in report["results"]:
             perf = item["perf"]
             self.assertGreater(perf["warm_decode_ms_per_step"], 0.0)

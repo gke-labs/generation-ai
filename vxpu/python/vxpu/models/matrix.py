@@ -31,13 +31,15 @@ from typing import TYPE_CHECKING, TypedDict, cast
 import torch
 import torch.nn as nn
 
-from . import benchmark, deepseek_v2, gemma4, hf_loader, llama, muse_glimmer, qwen2_5, qwen4
+from . import benchmark, deepseek_v2, deepseek_v41, gemma4, hf_loader, llama, muse_glimmer, qwen2_5, qwen3, qwen4
 
 if TYPE_CHECKING:
     from vxpu.remote import SessionStats
 
 SCHEMA_VERSION: int = 1
-SYNTHETIC_MODEL_NAMES: tuple[str, ...] = ("qwen2_5", "qwen4", "gemma4", "deepseek_v2", "muse_glimmer", "llama")
+SYNTHETIC_MODEL_NAMES: tuple[str, ...] = (
+    "qwen2_5", "qwen3", "qwen3_moe", "qwen4", "gemma4", "deepseek_v2", "deepseek_v41", "muse_glimmer", "llama",
+)
 
 
 class MatrixModelReport(TypedDict):
@@ -68,6 +70,12 @@ def build_synthetic_model(name: str, *, device: torch.device, dtype: torch.dtype
     builders: dict[str, tuple[str, Callable[[], nn.Module]]] = {
         "qwen2_5": ("qwen2", lambda: qwen2_5.Qwen2_5ForCausalLM(qwen2_5.Qwen2_5Config(
             vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, tie_word_embeddings=True, dtype=dtype))),
+        "qwen3": ("qwen3", lambda: qwen3.Qwen3ForCausalLM(qwen3.Qwen3Config(
+            model_type="qwen3", vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
+            head_dim=16, tie_word_embeddings=True, dtype=dtype))),
+        "qwen3_moe": ("qwen3_moe", lambda: qwen3.Qwen3ForCausalLM(qwen3.Qwen3Config(
+            model_type="qwen3_moe", vocab_size=64, hidden_size=32, intermediate_size=48, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
+            head_dim=16, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=16, norm_topk_prob=True, tie_word_embeddings=False, dtype=dtype))),
         "qwen4": ("qwen4_moe_text", lambda: qwen4.Qwen4ForCausalLM(qwen4.Qwen4Config(
             vocab_size=64, hidden_size=32, num_hidden_layers=2, layer_types=("linear_attention", "full_attention"), num_attention_heads=2, num_key_value_heads=1, head_dim=16,
             linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=8, linear_value_head_dim=8, linear_conv_kernel_dim=4, moe_intermediate_size=32,
@@ -82,6 +90,14 @@ def build_synthetic_model(name: str, *, device: torch.device, dtype: torch.dtype
             vocab_size=64, hidden_size=32, intermediate_size=48, moe_intermediate_size=16, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=4, n_shared_experts=1,
             n_routed_experts=4, num_experts_per_tok=2, moe_layer_freq=1, first_k_dense_replace=1, kv_lora_rank=16, qk_nope_head_dim=8, qk_rope_head_dim=8, v_head_dim=12,
             max_position_embeddings=128, dtype=dtype))),
+        "deepseek_v41": ("deepseek_v41_text", lambda: deepseek_v41.DeepSeekV41ForCausalLM(deepseek_v41.DeepSeekV41Config(
+            vocab_size=64, hidden_size=32, moe_intermediate_size=16, num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=1, head_dim=16,
+            qk_rope_head_dim=8, q_lora_rank=16, o_lora_rank=16, o_groups=2, swiglu_limit=6.0, rms_norm_eps=1e-6, max_position_embeddings=128,
+            rope_scaling_factor=4.0, rope_original_max_position_embeddings=64, n_routed_experts=4, n_shared_experts=1, num_experts_per_tok=2,
+            sliding_window=4, compress_ratios=(0, 2, 2, 1), kv_source_layer_ids=(1, 3), index_source_layer_ids=(1, 2, 3), index_n_heads=4,
+            index_head_dim=16, index_topk=4, candidate_source_layer_id=1, candidate_topk_blocks=2, candidate_block_size=2, hc_mult=2,
+            hc_sinkhorn_iters=4, engram_layer_ids=(1,), engram_max_ngram_size=3, engram_vocab_size=29, engram_n_heads=2, engram_head_dim=8,
+            dtype=dtype))),
         "muse_glimmer": ("muse_glimmer_text", lambda: muse_glimmer.MuseGlimmerForCausalLM(muse_glimmer.MuseGlimmerConfig(
             vocab_size=64, hidden_size=48, intermediate_size=96, num_hidden_layers=2, num_attention_heads=16, num_key_value_heads=1, head_dim=4, sliding_window=4, dtype=dtype))),
         "llama": ("llama", lambda: llama.LlamaForCausalLM(llama.LlamaConfig(
