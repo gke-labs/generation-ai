@@ -358,6 +358,7 @@ func TestRewriteDefineFunction_BoundInputHandles(t *testing.T) {
 	req := baseAddRMSNormReq()
 	req.NumInputs = 2
 	req.BoundInputHandles = []uint64{42}
+	req.BoundInputTiers = []pb.BoundWeightTier{pb.BoundWeightTier_BOUND_WEIGHT_TIER_HOST_RAM}
 	orig := proto.CloneOf(req)
 
 	got, fused := rewriteDefineFunction(req, "cuda:0")
@@ -373,6 +374,9 @@ func TestRewriteDefineFunction_BoundInputHandles(t *testing.T) {
 	if !slices.Equal(got.GetBoundInputHandles(), []uint64{42}) {
 		t.Fatalf("BoundInputHandles = %v, want [42]", got.GetBoundInputHandles())
 	}
+	if !slices.Equal(got.GetBoundInputTiers(), []pb.BoundWeightTier{pb.BoundWeightTier_BOUND_WEIGHT_TIER_HOST_RAM}) {
+		t.Fatalf("BoundInputTiers = %v, want [HOST_RAM]", got.GetBoundInputTiers())
+	}
 	if len(got.GetOps()) != 2 || got.GetOps()[0].GetOp() != fusedAddRMSNormWorkerOp {
 		t.Fatalf("ops = %v, want fused %s + downstream add", got.GetOps(), fusedAddRMSNormWorkerOp)
 	}
@@ -387,10 +391,11 @@ func TestRewriteDefineFunction_BoundInputHandles(t *testing.T) {
 		t.Fatalf("len(slot_meta) = %d, want 6 (2 dynamic + 1 bound + 3 op slots)", len(got.GetSlotMeta()))
 	}
 
-	// Mutating the returned BoundInputHandles slice must not mutate the caller's request.
+	// Mutating the returned bound slices must not mutate the caller's request.
 	got.BoundInputHandles[0] = 99
-	if req.GetBoundInputHandles()[0] != 42 {
-		t.Fatalf("BoundInputHandles aliased caller slice")
+	got.BoundInputTiers[0] = pb.BoundWeightTier_BOUND_WEIGHT_TIER_DEVICE
+	if req.GetBoundInputHandles()[0] != 42 || req.GetBoundInputTiers()[0] != pb.BoundWeightTier_BOUND_WEIGHT_TIER_HOST_RAM {
+		t.Fatalf("BoundInputHandles or BoundInputTiers aliased caller slice")
 	}
 
 	// Zero bound handle skips fusion so TensorWorker rejects it with INVALID_ARGUMENT.

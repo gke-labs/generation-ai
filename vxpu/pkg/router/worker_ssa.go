@@ -1444,6 +1444,7 @@ func rebuildGraph(g *ssaGraph, applied []*ssaRewrite) (*pb.DefineFunctionRequest
 		Provenance:        proto.CloneOf(g.req.GetProvenance()),
 		CompileMode:       g.req.GetCompileMode(),
 		BoundInputHandles: slices.Clone(g.req.GetBoundInputHandles()),
+		BoundInputTiers:   slices.Clone(g.req.GetBoundInputTiers()),
 	}, true
 }
 

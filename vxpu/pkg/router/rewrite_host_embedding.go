@@ -113,6 +113,33 @@ func isHostTier(tier pb.BoundWeightTier) bool {
 		tier == pb.BoundWeightTier_BOUND_WEIGHT_TIER_HOST_MMAP
 }
 
+func callerBoundTiersValid(handles []uint64, tiers []pb.BoundWeightTier) bool {
+	if len(tiers) == 0 {
+		return true
+	}
+	if len(tiers) != len(handles) {
+		return false
+	}
+	seen := make(map[uint64]pb.BoundWeightTier, len(handles))
+	for i, h := range handles {
+		t := tiers[i]
+		switch t {
+		case pb.BoundWeightTier_BOUND_WEIGHT_TIER_UNSPECIFIED:
+			continue
+		case pb.BoundWeightTier_BOUND_WEIGHT_TIER_DEVICE,
+			pb.BoundWeightTier_BOUND_WEIGHT_TIER_HOST_RAM,
+			pb.BoundWeightTier_BOUND_WEIGHT_TIER_HOST_MMAP:
+			if prev, ok := seen[h]; ok && prev != t {
+				return false
+			}
+			seen[h] = t
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // rewriteHostOffloads places read-only bound weights across DEVICE, HOST_RAM,
 // and HOST_MMAP under accelerator HBM and host RAM budgets. It scores every
 // offloadable weight (pure-gather embedding tables, BF16 MoE expert banks, and
@@ -127,8 +154,18 @@ func rewriteHostOffloads(req *pb.DefineFunctionRequest, device string, hbmBudget
 	if dev := kernelplan.NormalizeDeviceType(device); dev != "cuda" && dev != "tpu" {
 		return req, nil
 	}
+	if !callerBoundTiersValid(req.GetBoundInputHandles(), req.GetBoundInputTiers()) {
+		return req, nil
+	}
 	bound := rootBoundInputs(req)
 	info, totalBoundBytes := collectHostOffloadInfo(req, bound)
+	for i, t := range req.GetBoundInputTiers() {
+		if t != pb.BoundWeightTier_BOUND_WEIGHT_TIER_UNSPECIFIED {
+			if entry := info[req.GetBoundInputHandles()[i]]; entry != nil {
+				entry.disqualified = true
+			}
+		}
+	}
 	sparseHBMTrigger := int64(float64(hbmBudgetBytes) * defaultMassiveSparseHBMFraction)
 	hbmLimit := int64(float64(hbmBudgetBytes) * defaultHostOffloadHBMFraction)
 	if totalBoundBytes <= sparseHBMTrigger && totalBoundBytes <= hbmLimit {
@@ -136,7 +173,7 @@ func rewriteHostOffloads(req *pb.DefineFunctionRequest, device string, hbmBudget
 	}
 	hasCandidate := false
 	for _, entry := range info {
-		if entry.bytes <= 0 || entry.rows <= 0 {
+		if entry.bytes <= 0 || entry.rows <= 0 || entry.disqualified {
 			continue
 		}
 		if (entry.is2D && entry.bytes >= defaultMassiveSparseMinBytes) ||
@@ -178,12 +215,18 @@ func rewriteHostOffloads(req *pb.DefineFunctionRequest, device string, hbmBudget
 	if embedCount == 0 && moeCount == 0 {
 		return req, nil
 	}
-	tiers := make([]pb.BoundWeightTier, len(out.GetBoundInputHandles()))
+	var tiers []pb.BoundWeightTier
+	if len(out.GetBoundInputTiers()) > 0 {
+		tiers = slices.Clone(out.GetBoundInputTiers())
+	} else {
+		tiers = make([]pb.BoundWeightTier, len(out.GetBoundInputHandles()))
+	}
 	for i, h := range out.GetBoundInputHandles() {
+		if tiers[i] != pb.BoundWeightTier_BOUND_WEIGHT_TIER_UNSPECIFIED {
+			continue
+		}
 		if entry := info[h]; entry != nil && isHostTier(entry.tier) {
 			tiers[i] = entry.tier
-		} else {
-			tiers[i] = pb.BoundWeightTier_BOUND_WEIGHT_TIER_DEVICE
 		}
 	}
 	out.BoundInputTiers = tiers
@@ -390,9 +433,17 @@ func scanHostOffloadWhileLoop(
 			innerMetaMap[nCarried+uint32(j)] = m
 		}
 	}
-	innerMeta := func(slot uint32) *pb.SlotMeta { return innerMetaMap[slot] }
 	for _, sub := range []*pb.FunctionSubgraph{wl.GetCond(), wl.GetBody()} {
-		if sub != nil && !scanHostOffloadSubgraph(sub.GetNumInputs(), sub.GetOps(), sub.GetOutputSlots(), inner, innerMeta, info, depth+1) {
+		if sub == nil {
+			continue
+		}
+		subMeta := func(slot uint32) *pb.SlotMeta {
+			if m := slotMetaAt(sub.GetSlotMeta(), slot); m != nil && m.GetDtype() != "" {
+				return m
+			}
+			return innerMetaMap[slot]
+		}
+		if !scanHostOffloadSubgraph(sub.GetNumInputs(), sub.GetOps(), sub.GetOutputSlots(), inner, subMeta, info, depth+1) {
 			return false
 		}
 	}
