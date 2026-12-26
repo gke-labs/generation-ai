@@ -10655,6 +10655,12 @@ def add_worker_arguments(parser: argparse.ArgumentParser) -> None:
         help="directory for local disk spill files; empty creates a temporary directory on first spill",
     )
     parser.add_argument(
+        "--host-mmap-min-bytes",
+        type=int,
+        default=None,
+        help="minimum read-only tensor bytes to back via read-only file mmap on host offload; defaults to VXPU_HOST_MMAP_MIN_BYTES (0 disables)",
+    )
+    parser.add_argument(
         "--idle-spill",
         type=float,
         default=0.0,
@@ -10707,6 +10713,7 @@ def swap_config_from_args(args: argparse.Namespace) -> worker_memory.SwapConfig:
         disk_swap_bandwidth_bps=args.disk_swap_bandwidth_bps,
         max_remat_depth=args.max_remat_depth,
         prefetch_ops=args.prefetch_ops,
+        host_mmap_min_bytes=args.host_mmap_min_bytes,
     )
 
 

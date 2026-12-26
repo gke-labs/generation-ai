@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 import enum
 import io
 import math
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -34,11 +35,12 @@ import threading
 
 import torch
 
-from . import torchtpu_runtime, xla_runtime
+from . import plan, torchtpu_runtime, xla_runtime
 
 HandleKey = tuple[str, int]
 StorageKey = tuple[torch.device, int]
 SharedWeightKey = tuple[torch.device, str, int, tuple[int, ...], torch.dtype]
+_HOST_MMAP_MIN_BYTES_ENV = "VXPU_HOST_MMAP_MIN_BYTES"
 
 
 class Tier(enum.Enum):
@@ -76,6 +78,7 @@ class SwapConfig:
     disk_swap_bandwidth_bps: float = 2e9
     max_remat_depth: int = 4
     prefetch_ops: int = 2
+    host_mmap_min_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if self.device_budget_bytes is not None and self.device_budget_bytes < 0:
@@ -94,6 +97,8 @@ class SwapConfig:
             raise ValueError(f"max_remat_depth must be >= 0, got {self.max_remat_depth}")
         if self.prefetch_ops < 0:
             raise ValueError(f"prefetch_ops must be >= 0, got {self.prefetch_ops}")
+        if self.host_mmap_min_bytes is not None and self.host_mmap_min_bytes < 0:
+            raise ValueError(f"host_mmap_min_bytes must be >= 0, got {self.host_mmap_min_bytes}")
 
 
 @dataclass(frozen=True)
@@ -232,6 +237,8 @@ class _SharedWeight:
     last_used: int = 0
     ready_event: torch.cuda.Event | None = None
     host_tensor: torch.Tensor | None = None
+    host_mmap: bool = False
+    host_spill_path: Path | None = None
 
 
 @dataclass
@@ -248,6 +255,7 @@ class _HandleEntry:
     pin_count: int = 0
     read_only: bool = False
     host_resident: bool = False
+    host_mmap: bool = False
     shared: _SharedWeight | None = None
     shared_aliases: tuple[int, ...] = ()
     created_seq: int = 0
@@ -471,6 +479,61 @@ def _read_tensor_file(
     return torch.frombuffer(buf, dtype=dtype).reshape(shape)
 
 
+def _can_mmap_weight_source(source: WeightSource) -> bool:
+    """Reports whether source can be directly read-only mmapped at source.data_offset."""
+    elem = source.dtype.itemsize
+    if source.nbytes <= 0 or source.data_offset < 0 or elem <= 0 or source.data_offset % elem != 0:
+        return False
+    try:
+        return os.path.getsize(source.blob_path) >= source.data_offset + source.nbytes
+    except OSError:
+        return False
+
+
+def _try_mmap_file_tensor(
+    path: Path, offset: int, shape: tuple[int, ...], dtype: torch.dtype, nbytes: int
+) -> torch.Tensor | None:
+    """Maps a read-only private view of [offset, offset + nbytes) from path onto CPU, or None on error."""
+    if nbytes == 0:
+        return torch.empty(shape, dtype=dtype, device="cpu")
+    try:
+        raw = torch.from_file(str(path), shared=False, size=offset + nbytes, dtype=torch.uint8)
+        return raw.narrow(0, offset, nbytes).view(dtype).reshape(shape)
+    except (OSError, RuntimeError):
+        return None
+
+
+def _copy_source_bytes(source: WeightSource, dst_path: Path) -> None:
+    with open(source.blob_path, "rb") as src, dst_path.open("wb") as dst:
+        src.seek(source.data_offset)
+        remaining = source.nbytes
+        while remaining > 0:
+            chunk = src.read(min(remaining, 1 << 20))
+            if not chunk:
+                raise RuntimeError(f"unexpected EOF reading weight bytes ({source.nbytes - remaining}/{source.nbytes})")
+            dst.write(chunk)
+            remaining -= len(chunk)
+
+
+def _try_spill_mmap(
+    path: Path, shape: tuple[int, ...], dtype: torch.dtype, nbytes: int, write_fn: Callable[[Path], None]
+) -> torch.Tensor | None:
+    """Writes bytes via write_fn and maps path read-only, returning None on OSError or mmap failure."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_fn(path)
+    except OSError:
+        _unlink_quietly(path)
+        return None
+    except BaseException:
+        _unlink_quietly(path)
+        raise
+    mapped = _try_mmap_file_tensor(path, 0, shape, dtype, nbytes)
+    if mapped is None:
+        _unlink_quietly(path)
+    return mapped
+
+
 class _FlushMask(enum.IntFlag):
     NONE = 0
     CUDA = 1
@@ -597,6 +660,56 @@ class TensorMemoryManager:
                 self._bound_handle_refs[key] = self._bound_handle_refs.get(key, 0) + 1
         return cache
 
+    def _host_mmap_min_bytes(self) -> int | None:
+        if self._config.host_mmap_min_bytes is not None:
+            return self._config.host_mmap_min_bytes or None
+        raw = plan.env_text(_HOST_MMAP_MIN_BYTES_ENV, "")[0].strip()
+        if not raw:
+            return None
+        try:
+            val = int(raw) if raw.isascii() else -1
+        except ValueError:
+            val = -1
+        if val < 0:
+            raise plan.ConfigError(f"{_HOST_MMAP_MIN_BYTES_ENV}={raw!r}: expected a non-negative integer")
+        return val or None
+
+    def _alloc_host_mmap_path_locked(self) -> Path | None:
+        if not self._config.spill_dir:
+            return None
+        path = Path(self._config.spill_dir) / f"host_mmap_{self._next_spill_seq}.bin"
+        self._next_spill_seq += 1
+        return path
+
+    def _load_shared_weight(self, source: WeightSource, device: torch.device) -> torch.Tensor:
+        if device.type == "cpu" and (mmap_min := self._host_mmap_min_bytes()) is not None and source.nbytes >= mmap_min and _can_mmap_weight_source(source):
+            if (mapped := _try_mmap_file_tensor(Path(source.blob_path), source.data_offset, source.shape, source.dtype, source.nbytes)) is not None:
+                return mapped
+        return _load_weight_tensor(source, device)
+
+    def _unlink_host_mmap_locked(self, spill_path: Path | None, nbytes: int) -> None:
+        if spill_path is not None:
+            _unlink_quietly(spill_path)
+            self._disk_bytes = max(0, self._disk_bytes - nbytes)
+
+    def _clear_shared_host_locked(self, shared: _SharedWeight) -> None:
+        if shared.host_tensor is None:
+            return
+        shared.host_tensor = None
+        if shared.host_mmap:
+            self._unlink_host_mmap_locked(shared.host_spill_path, shared.nbytes)
+            shared.host_spill_path, shared.host_mmap = None, False
+        else:
+            self._host_bytes = max(0, self._host_bytes - shared.nbytes)
+
+    def _release_entry_host_locked(self, entry: _HandleEntry) -> None:
+        if entry.host_mmap:
+            entry.tensor = None
+            self._unlink_host_mmap_locked(entry.spill_path, entry.nbytes)
+            entry.spill_path, entry.host_mmap = None, False
+        else:
+            self._host_bytes -= entry.nbytes
+
     def _can_fit_host_locked(self, nbytes: int) -> bool:
         budget = self._config.host_budget_bytes
         if budget is None:
@@ -606,64 +719,160 @@ class TensorMemoryManager:
         self._evict_host_for_locked(nbytes)
         return self._host_bytes + nbytes <= budget
 
-    def offload_to_host(self, session_id: str, handle: int) -> None:
-        """Moves an unpinned, non-aliased handle out of accelerator HBM into host RAM."""
+    def _demote_private_to_host_locked(
+        self, entry: _HandleEntry, host_tensor: torch.Tensor, spill_path: Path | None
+    ) -> None:
+        if entry.tier == Tier.HOST:
+            self._host_bytes -= entry.nbytes
+        else:
+            self._release_device_bytes_locked(entry.storage_key, entry.nbytes)
+            entry.storage_key = None
+            self._pending_flush |= _flush_for_device(entry.device)
+            self._entries.move_to_end(entry.key)
+        entry.tensor, entry.tier, entry.host_resident, entry.ready_event = host_tensor, Tier.HOST, True, None
+        if spill_path is not None:
+            entry.host_mmap, entry.spill_path = True, spill_path
+            self._disk_bytes += entry.nbytes
+        else:
+            self._host_bytes += entry.nbytes
+        self._bump_session_epoch_locked(entry.key[0])
+        self._invalidate_bound_caches_locked(entry.key[0], (entry.key[1],))
+
+    def _offload_shared_to_host(self, key: HandleKey, mmap_min: int | None) -> None:
         blob_source: WeightSource | None = None
-        shared_id = -1
+        shared_id, mmap_direct, device_is_cpu = -1, False, False
+        mmap_spill_path: Path | None = None
         with self._locked_flush():
-            entry = self._entries.get((session_id, int(handle)))
-            if entry is None or entry.device.type == "cpu":
+            entry = self._entries.get(key)
+            if entry is None or (shared := entry.shared) is None:
                 return
-            if (shared := entry.shared) is not None:
-                if shared.host_tensor is None:
-                    if not self._can_fit_host_locked(shared.nbytes):
-                        return
-                    if shared.tensor is not None:
-                        if shared.ready_event is not None:
-                            shared.ready_event.synchronize()
-                            shared.ready_event = None
-                        shared.host_tensor = _copy_to_host(shared.tensor)
-                        self._host_bytes += shared.nbytes
-                    else:
-                        blob_source, shared_id = shared.source, shared.shared_id
-                if blob_source is None:
-                    entry.host_resident = True
-                    if shared.tensor is not None and shared.pin_count == 0 and len(shared.handles) == 1 and not shared.alias_handles:
-                        self._evict_shared_weight_locked(shared)
+            device_is_cpu = entry.device.type == "cpu"
+            use_mmap = mmap_min is not None and shared.nbytes >= mmap_min
+            if device_is_cpu and not use_mmap:
+                return
+            if shared.host_tensor is None:
+                if use_mmap and _can_mmap_weight_source(shared.source):
+                    blob_source, shared_id, mmap_direct = shared.source, shared.shared_id, True
+                elif use_mmap and (spill_path := self._alloc_host_mmap_path_locked()) is not None:
+                    blob_source, shared_id, mmap_spill_path = shared.source, shared.shared_id, spill_path
+                elif device_is_cpu or not self._can_fit_host_locked(shared.nbytes):
                     return
-            else:
-                if entry.tier == Tier.HOST:
-                    entry.host_resident = True
-                    return
-                if entry.tier != Tier.DEVICE or entry.tensor is None or entry.pin_count > 0 or self._is_handle_aliased_locked(entry, entry.tensor, entry.storage_key):
-                    return
-                if not self._can_fit_host_locked(entry.nbytes):
-                    return
-                _sync_evict_event(entry)
-                host_tensor = _copy_to_host(entry.tensor)
-                self._release_device_bytes_locked(entry.storage_key, entry.nbytes)
-                entry.storage_key, entry.tensor, entry.tier, entry.host_resident = None, host_tensor, Tier.HOST, True
-                self._pending_flush |= _flush_for_device(entry.device)
-                self._entries.move_to_end(entry.key)
-                self._host_bytes += entry.nbytes
-                self._bump_session_epoch_locked(entry.key[0])
-                self._invalidate_bound_caches_locked(entry.key[0], (entry.key[1],))
+                elif shared.tensor is not None:
+                    if shared.ready_event is not None:
+                        shared.ready_event.synchronize()
+                        shared.ready_event = None
+                    shared.host_tensor = _copy_to_host(shared.tensor)
+                    self._host_bytes += shared.nbytes
+                else:
+                    blob_source, shared_id = shared.source, shared.shared_id
+            if blob_source is None:
+                entry.host_resident = True
+                if shared.tensor is not None and shared.pin_count == 0 and len(shared.handles) == 1 and not shared.alias_handles:
+                    self._evict_shared_weight_locked(shared)
                 return
         assert blob_source is not None
-        cpu_tensor = _load_weight_tensor(blob_source, torch.device("cpu")).contiguous()
+        cpu_tensor: torch.Tensor | None = None
+        used_spill_path: Path | None = None
+        if mmap_direct:
+            cpu_tensor = _try_mmap_file_tensor(Path(blob_source.blob_path), blob_source.data_offset, blob_source.shape, blob_source.dtype, blob_source.nbytes)
+        elif mmap_spill_path is not None:
+            cpu_tensor = _try_spill_mmap(mmap_spill_path, blob_source.shape, blob_source.dtype, blob_source.nbytes, lambda p: _copy_source_bytes(blob_source, p))
+            if cpu_tensor is not None:
+                used_spill_path = mmap_spill_path
+        is_mmap = cpu_tensor is not None
+        if cpu_tensor is None:
+            if device_is_cpu:
+                return
+            if mmap_direct or mmap_spill_path is not None:
+                # Re-check host RAM budget before reading a large blob into anonymous RAM.
+                with self._locked_flush():
+                    entry = self._entries.get(key)
+                    if entry is None or entry.shared is None or entry.shared.shared_id != shared_id or entry.shared.host_tensor is not None or not self._can_fit_host_locked(entry.shared.nbytes):
+                        return
+            cpu_tensor = _load_weight_tensor(blob_source, torch.device("cpu")).contiguous()
         with self._locked_flush():
-            entry = self._entries.get((session_id, int(handle)))
+            entry = self._entries.get(key)
             if entry is None or entry.shared is None or entry.shared.shared_id != shared_id:
+                cpu_tensor = None
+                _unlink_quietly(used_spill_path)
                 return
             shared = entry.shared
-            if shared.host_tensor is None:
-                if not self._can_fit_host_locked(shared.nbytes):
-                    return
+            if shared.host_tensor is not None:
+                cpu_tensor = None
+                _unlink_quietly(used_spill_path)
+            elif is_mmap:
+                shared.host_tensor, shared.host_mmap, shared.host_spill_path = cpu_tensor, True, used_spill_path
+                if used_spill_path is not None:
+                    self._disk_bytes += shared.nbytes
+            elif self._can_fit_host_locked(shared.nbytes):
                 shared.host_tensor = cpu_tensor
                 self._host_bytes += shared.nbytes
+            else:
+                return
             entry.host_resident = True
             if shared.tensor is not None and shared.pin_count == 0 and len(shared.handles) == 1 and not shared.alias_handles:
                 self._evict_shared_weight_locked(shared)
+
+    def _offload_private_to_host(self, key: HandleKey, mmap_min: int | None) -> None:
+        with self._locked_flush():
+            entry = self._entries.get(key)
+            if entry is None or entry.shared is not None:
+                return
+            device_is_cpu = entry.device.type == "cpu"
+            use_mmap = entry.read_only and mmap_min is not None and entry.nbytes >= mmap_min
+            if device_is_cpu and not use_mmap:
+                return
+            if entry.tier == Tier.HOST and (entry.host_mmap or not use_mmap):
+                entry.host_resident = True
+                return
+            if entry.tier not in (Tier.DEVICE, Tier.HOST) or entry.tensor is None or entry.pin_count > 0 or (entry.tier == Tier.DEVICE and self._is_handle_aliased_locked(entry, entry.tensor, entry.storage_key)):
+                return
+            if use_mmap and (spill_path := self._alloc_host_mmap_path_locked()) is not None:
+                src_tensor, src_event, expected_tier, expected_version = entry.tensor, entry.ready_event, entry.tier, entry.version
+                entry.pin_count += 1
+            elif entry.tier == Tier.HOST:
+                entry.host_resident = True
+                return
+            elif not device_is_cpu and self._can_fit_host_locked(entry.nbytes):
+                _sync_evict_event(entry)
+                self._demote_private_to_host_locked(entry, _copy_to_host(entry.tensor), None)
+                return
+            else:
+                return
+        mapped: torch.Tensor | None = None
+        try:
+            if src_event is not None:
+                src_event.synchronize()
+            mapped = _try_spill_mmap(spill_path, tuple(src_tensor.shape), src_tensor.dtype, src_tensor.numel() * src_tensor.element_size(), lambda p: _write_tensor_file(src_tensor, p))
+        finally:
+            with self._locked_flush():
+                entry.pin_count -= 1
+                still_valid = (
+                    self._entries.get(key) is entry and entry.version == expected_version and entry.tier == expected_tier
+                    and entry.pin_count == 0 and not entry.host_mmap
+                    and (expected_tier != Tier.DEVICE or not self._is_handle_aliased_locked(entry, entry.tensor, entry.storage_key))
+                )
+                if mapped is not None and still_valid:
+                    self._demote_private_to_host_locked(entry, mapped, spill_path)
+                else:
+                    mapped = None
+                    _unlink_quietly(spill_path)
+                    if still_valid and expected_tier == Tier.HOST:
+                        entry.host_resident = True
+                    elif still_valid and not device_is_cpu and self._can_fit_host_locked(entry.nbytes):
+                        _sync_evict_event(entry)
+                        self._demote_private_to_host_locked(entry, _copy_to_host(entry.tensor), None)
+
+    def offload_to_host(self, session_id: str, handle: int) -> None:
+        """Moves an unpinned, non-aliased handle into host RAM or read-only file-backed mmap."""
+        mmap_min = self._host_mmap_min_bytes()
+        key: HandleKey = (session_id, int(handle))
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return
+            is_shared = entry.shared is not None
+        (self._offload_shared_to_host if is_shared else self._offload_private_to_host)(key, mmap_min)
 
     def _ready_host_locked(self, entry: _HandleEntry) -> ResidentTensor | None:
         if (shared := entry.shared) is not None:
@@ -928,7 +1137,7 @@ class TensorMemoryManager:
             if entry.tier == Tier.DEVICE:
                 self._release_device_bytes_locked(entry.storage_key, entry.nbytes)
             elif entry.tier == Tier.HOST:
-                self._host_bytes -= entry.nbytes
+                self._release_entry_host_locked(entry)
             elif entry.tier == Tier.DISK:
                 self._disk_bytes -= entry.nbytes
                 _unlink_quietly(entry.spill_path)
@@ -940,6 +1149,7 @@ class TensorMemoryManager:
             entry.dtype = tensor.dtype
             entry.nbytes = nbytes
             entry.tier = Tier.DEVICE
+            entry.host_resident = False
             entry.tensor = tensor
             entry.storage_key = skey
             entry.ready_event = None
@@ -1171,7 +1381,7 @@ class TensorMemoryManager:
                 shared.handles.add(key)
             else:
                 self._evict_device_for_locked(source.nbytes)
-                dev_tensor = _load_weight_tensor(source, device)
+                dev_tensor = self._load_shared_weight(source, device)
                 loaded_bytes = source.nbytes
                 skey = storage_key(dev_tensor)
                 if shared is None:
@@ -1478,7 +1688,7 @@ class TensorMemoryManager:
             self._evict_device_for_locked(entry.nbytes)
             if entry.shared is not None:
                 device, src = entry.shared.device, entry.shared.source
-                load_cpu: Callable[[], torch.Tensor] = lambda: _read_weight_cpu(src)
+                load_cpu: Callable[[], torch.Tensor] = lambda: self._load_shared_weight(src, device) if device.type == "cpu" else _read_weight_cpu(src)
             elif entry.tier == Tier.DISK:
                 assert entry.spill_path is not None
                 is_disk = True
@@ -1488,7 +1698,8 @@ class TensorMemoryManager:
             else:
                 assert entry.tensor is not None
                 device, host_tensor = entry.device, entry.tensor
-                load_cpu = lambda: host_tensor
+                clone_for_cpu = entry.host_mmap and device.type == "cpu"
+                load_cpu = (lambda: host_tensor.clone()) if clone_for_cpu else (lambda: host_tensor)
 
         try:
             cpu_tensor = load_cpu()
@@ -1598,7 +1809,7 @@ class TensorMemoryManager:
             self._disk_bytes -= entry.nbytes
             self._faults_from_disk += 1
         elif entry.tier == Tier.HOST:
-            self._host_bytes -= entry.nbytes
+            self._release_entry_host_locked(entry)
             self._faults_from_host += 1
         skey = storage_key(dev_tensor)
         entry.tensor = dev_tensor
@@ -1655,6 +1866,8 @@ class TensorMemoryManager:
                     if entry.shared.tensor is not None:
                         tensor = entry.shared.tensor
                         ready_event = entry.shared.ready_event
+                    elif entry.shared.host_tensor is not None:
+                        tensor = entry.shared.host_tensor
                     else:
                         shared_source = entry.shared.source
                 elif entry.tier == Tier.DISK:
@@ -1748,9 +1961,7 @@ class TensorMemoryManager:
             shared.handles.discard(key)
             shared.tensor = None
             shared.storage_key = None
-            if shared.host_tensor is not None:
-                self._host_bytes = max(0, self._host_bytes - shared.nbytes)
-                shared.host_tensor = None
+            self._clear_shared_host_locked(shared)
             shared.pin_count = 0
             entry.shared = None
             entry.host_resident = False
@@ -1824,7 +2035,7 @@ class TensorMemoryManager:
                         continue
                     self._evict_from_device_locked(entry, to_disk=to_disk)
                     spilled += 1
-                elif to_disk and entry.tier == Tier.HOST:
+                elif to_disk and entry.tier == Tier.HOST and not entry.host_mmap:
                     if self._should_rematerialize_locked(entry, to_disk=True):
                         self._drop_entry_locked(entry)
                     else:
@@ -1845,16 +2056,13 @@ class TensorMemoryManager:
             if not free_keys:
                 return 0
             materialized = self._protect_dependents_locked(free_keys, free_keys)
-            invalidated_bound = False
+            if any(key in self._bound_handle_refs for key in free_keys):
+                self._invalidate_bound_caches_locked(session_id, [k[1] for k in free_keys])
             for key in free_keys:
                 if self._remove_entry_locked(key):
                     freed += 1
-                    if key in self._bound_handle_refs:
-                        invalidated_bound = True
             if freed:
                 self._bump_session_epoch_locked(session_id)
-            if invalidated_bound:
-                self._invalidate_bound_caches_locked(session_id, [k[1] for k in free_keys])
             if materialized:
                 self._evict_device_for_locked(0)
         return freed
@@ -2147,14 +2355,12 @@ class TensorMemoryManager:
                     self._release_device_bytes_locked(shared.storage_key, shared.nbytes)
                     shared.tensor = None
                     shared.storage_key = None
-                if shared.host_tensor is not None:
-                    self._host_bytes = max(0, self._host_bytes - shared.nbytes)
-                    shared.host_tensor = None
+                self._clear_shared_host_locked(shared)
             return True
         if entry.tier == Tier.DEVICE:
             self._release_device_bytes_locked(entry.storage_key, entry.nbytes)
         elif entry.tier == Tier.HOST:
-            self._host_bytes -= entry.nbytes
+            self._release_entry_host_locked(entry)
         elif entry.tier == Tier.DISK:
             self._disk_bytes -= entry.nbytes
             _unlink_quietly(entry.spill_path)
@@ -2321,7 +2527,7 @@ class TensorMemoryManager:
         for entry in list(self._entries.values()):
             if self._host_bytes + needed_bytes <= budget:
                 break
-            if entry.shared is not None or entry.tier != Tier.HOST or entry.pin_count > 0 or entry.nbytes == 0 or entry.host_resident:
+            if entry.shared is not None or entry.tier != Tier.HOST or entry.pin_count > 0 or entry.nbytes == 0 or entry.host_resident or entry.host_mmap:
                 continue
             if self._should_rematerialize_locked(entry, to_disk=True):
                 self._drop_entry_locked(entry)
@@ -2343,7 +2549,7 @@ class TensorMemoryManager:
 
     def _fault_shared_weight_locked(self, shared: _SharedWeight) -> None:
         self._evict_device_for_locked(shared.nbytes)
-        dev_tensor = _load_weight_tensor(shared.source, shared.device)
+        dev_tensor = self._load_shared_weight(shared.source, shared.device)
         skey = storage_key(dev_tensor)
         shared.tensor = dev_tensor
         shared.storage_key = skey
@@ -2460,6 +2666,6 @@ class TensorMemoryManager:
             src = _read_tensor_file(entry.spill_path, entry.shape, entry.dtype, entry.nbytes)
         else:
             assert entry.tier == Tier.HOST and entry.tensor is not None
-            src = entry.tensor
+            src = entry.tensor.clone() if (entry.host_mmap and entry.device.type == "cpu") else entry.tensor
         dev_tensor = _to_device(src, entry.device)
         self._commit_device_tensor_locked(entry, dev_tensor, None, count_prefetch=False)

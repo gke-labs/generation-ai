@@ -23,8 +23,10 @@ import contextlib
 import gc
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import time
 from typing import TYPE_CHECKING, cast
@@ -35,7 +37,7 @@ import weakref
 if TYPE_CHECKING:
     import grpc
     import torch
-    from . import testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server, xla_runtime
+    from . import ops, plan, testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server, xla_runtime
 
 try:
     import torch
@@ -46,7 +48,7 @@ except ImportError:
 
 if _has_torch:
     import grpc
-    from . import testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server, xla_runtime
+    from . import ops, plan, testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server, xla_runtime
 
 
 def _start_worker(
@@ -1886,6 +1888,128 @@ class TestWorkerTieredSwapping(unittest.TestCase):
                 self.assertTrue(synced[1][2])
         finally:
             mgr.close()
+
+    def test_host_mmap_offload_parity_and_cleanup(self) -> None:
+        assert ops is not None
+        gen = torch.Generator().manual_seed(7)
+        embed_w = torch.randn(32, 16, dtype=torch.bfloat16, generator=gen)
+        moe_w = torch.randn(4, 8, 16, dtype=torch.bfloat16, generator=gen)
+        small_w = torch.randn(4, 4, dtype=torch.bfloat16, generator=gen)
+        indices = torch.tensor([[0, 5, 31], [12, 3, 19]], dtype=torch.int64)
+        x = torch.randn(2, 16, dtype=torch.bfloat16, generator=gen)
+        eidx = torch.tensor([[0, 2], [3, 1]], dtype=torch.int64)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            spill_dir = Path(tmpdir) / "spill"
+            mem = worker_memory.TensorMemoryManager(
+                worker_memory.SwapConfig(spill_dir=str(spill_dir), host_budget_bytes=1)
+            )
+            try:
+                with plan.override_env("VXPU_HOST_MMAP_MIN_BYTES", "++5"):
+                    with self.assertRaises(plan.ConfigError):
+                        mem.offload_to_host("s1", 1)
+                with plan.override_env("VXPU_HOST_MMAP_MIN_BYTES", str(embed_w.nbytes)):
+                    for h, t, ro in ((1, embed_w, True), (2, moe_w, True), (3, embed_w, False), (4, small_w, True)):
+                        mem.store("s1", h, t.clone(), read_only=ro)
+                    lock_free: list[bool] = []
+                    real_spill = worker_memory._try_spill_mmap  # pyright: ignore[reportPrivateUsage]
+
+                    def spy_spill(
+                        path: Path, shape: tuple[int, ...], dtype: torch.dtype, nbytes: int, write_fn: Callable[[Path], None]
+                    ) -> torch.Tensor | None:
+                        acquired = mem._lock.acquire(blocking=False)  # pyright: ignore[reportPrivateUsage]
+                        if acquired:
+                            mem._lock.release()  # pyright: ignore[reportPrivateUsage]
+                        lock_free.append(acquired)
+                        return real_spill(path, shape, dtype, nbytes, write_fn)
+
+                    with mock.patch.object(worker_memory, "_try_spill_mmap", side_effect=spy_spill):
+                        for h in (1, 2, 3, 4):
+                            mem.offload_to_host("s1", h)
+                    self.assertEqual(lock_free, [True, True])
+                    self.assertEqual((mem.stats().host_bytes, mem.stats().disk_bytes), (0, embed_w.nbytes + moe_w.nbytes))
+                    self.assertEqual(
+                        [mem.handle_tier("s1", h) for h in (1, 2, 3, 4)],
+                        [worker_memory.Tier.HOST, worker_memory.Tier.HOST, worker_memory.Tier.DEVICE, worker_memory.Tier.DEVICE],
+                    )
+                    self.assertEqual(len(list(spill_dir.iterdir())), 2)
+                    cache = mem.register_bound_cache("s1", (1, 2), host_handles=frozenset({1, 2}))
+                    bound = mem.resolve_bound_cache(cache)
+                    assert bound is not None
+                    h1, h2 = bound[0].tensor, bound[1].tensor
+                    self.assertEqual(h1.data_ptr(), mem.resolve_host_entry("s1", 1).tensor.data_ptr())
+                    if sys.platform == "linux":
+                        self.assertIn(str(spill_dir), Path("/proc/self/maps").read_text(encoding="utf-8"))
+                    self.assertTrue(torch.equal(torch.ops.vxpu.host_embedding.default(h1, indices), torch.ops.aten.embedding.default(embed_w, indices)))
+                    self.assertTrue(torch.equal(torch.ops.vxpu.host_bf16_indexed_matvec.default(x, h2, eidx), torch.ops.vxpu.bf16_indexed_matvec.default(x, moe_w, eidx)))
+                    del bound, h1, h2
+                    mem.free_handles("s1", [1])
+                    self.assertEqual((len(list(spill_dir.iterdir())), mem.stats().disk_bytes), (1, moe_w.nbytes))
+                    mem.free_session("s1")
+                    self.assertEqual((list(spill_dir.iterdir()), mem.stats().disk_bytes), ([], 0))
+                    mem.store("s2", 10, embed_w.clone(), read_only=True)
+                    mem.offload_to_host("s2", 10)
+                    self.assertTrue(torch.equal(mem.get_resident("s2", 10), embed_w))
+                    self.assertEqual((list(spill_dir.iterdir()), mem.stats().disk_bytes), ([], 0))
+                    mem.free_session("s2")
+            finally:
+                mem.close()
+
+    def test_host_mmap_staged_blobs_and_fallbacks(self) -> None:
+        assert ops is not None
+        weight = torch.randn(24, 16, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(11))
+        indices = torch.tensor([[1, 7, 23]], dtype=torch.int64)
+        want_emb = torch.ops.aten.embedding.default(weight, indices)
+        raw_bytes = weight.contiguous().view(torch.uint8).numpy().tobytes()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            aligned_path = Path(tmpdir) / "aligned.bin"
+            aligned_path.write_bytes(b"\x00" * 16 + raw_bytes)
+            os.chmod(aligned_path, 0o444)
+            aligned_src = worker_memory.WeightSource("sha-a", str(aligned_path), "engram", 16, len(raw_bytes), tuple(weight.shape), weight.dtype)
+            mem = worker_memory.TensorMemoryManager(worker_memory.SwapConfig(host_mmap_min_bytes=len(raw_bytes), host_budget_bytes=1))
+            try:
+                mem.store_shared_weight("s1", 1, aligned_src, torch.device("cpu"))
+                mem.offload_to_host("s1", 1)
+                self.assertEqual((mem.stats().host_bytes, mem.stats().disk_bytes), (0, 0))
+                host_w = mem.resolve_host_entry("s1", 1).tensor
+                self.assertTrue(torch.equal(torch.ops.vxpu.host_embedding.default(host_w, indices), want_emb))
+                mem.store("s1", 2, weight.clone(), read_only=True)
+                mem.offload_to_host("s1", 2)
+                self.assertEqual(mem.handle_tier("s1", 2), worker_memory.Tier.DEVICE)
+                del host_w
+                mem.free_session("s1")
+                self.assertTrue(aligned_path.exists())
+            finally:
+                mem.close()
+
+            unaligned_path = Path(tmpdir) / "unaligned.bin"
+            unaligned_path.write_bytes(b"\x00" * 3 + raw_bytes)
+            unaligned_src = worker_memory.WeightSource("sha-u", str(unaligned_path), "engram", 3, len(raw_bytes), tuple(weight.shape), weight.dtype)
+            spill_dir = Path(tmpdir) / "spill"
+            mem_spill = worker_memory.TensorMemoryManager(
+                worker_memory.SwapConfig(spill_dir=str(spill_dir), host_mmap_min_bytes=len(raw_bytes), host_budget_bytes=1)
+            )
+            try:
+                mem_spill.store_shared_weight("s2", 1, unaligned_src, torch.device("cpu"))
+                mem_spill.offload_to_host("s2", 1)
+                self.assertEqual((len(list(spill_dir.iterdir())), mem_spill.stats().disk_bytes), (1, len(raw_bytes)))
+                host_u = mem_spill.resolve_host_entry("s2", 1).tensor
+                self.assertTrue(torch.equal(torch.ops.vxpu.host_embedding.default(host_u, indices), want_emb))
+                del host_u
+                mem_spill.free_handles("s2", [1])
+                self.assertEqual((list(spill_dir.iterdir()), mem_spill.stats().disk_bytes), ([], 0))
+                self.assertTrue(unaligned_path.exists())
+                with _fake_xla_runtime():
+                    mem_spill.store_shared_weight("s3", 1, unaligned_src, torch.device("xla", 0))
+                    with (
+                        mock.patch.object(worker_memory, "_try_spill_mmap", return_value=None),
+                        mock.patch.object(worker_memory, "_load_weight_tensor") as load_spy,
+                    ):
+                        mem_spill.offload_to_host("s3", 1)
+                    load_spy.assert_not_called()
+                    self.assertEqual(mem_spill.stats().host_bytes, 0)
+                    mem_spill.free_session("s3")
+            finally:
+                mem_spill.close()
 
 
 def _define_prefetch_chain(
