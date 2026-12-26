@@ -11213,6 +11213,149 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         assert isinstance(got_ind, tuple) and isinstance(got_ind[0], torch.Tensor)
         self.assertTrue(torch.equal(got_ind[0], expected_step))
 
+    def test_define_function_explicit_bound_input_tiers(self) -> None:
+        from . import plan
+        from .kernels import fp4_indexed_matvec as fp4_mod
+
+        gen = torch.Generator().manual_seed(29)
+        embed_w = torch.randn(32, 16, generator=gen, dtype=torch.bfloat16)
+        tok_idx = torch.tensor([[1, 5, 19]], dtype=torch.int64)
+        x_fp4, fp4_w, fp4_s, exp_idx = fp4_mod.inputs("2x64->32 e=8 k=3", device="cpu", seed=3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            server, servicer = worker_server.create_server(
+                max_workers=2,
+                device="cpu",
+                keep_alive_s=0,
+                swap_config=worker_memory.SwapConfig(spill_dir=tmp),
+            )
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            try:
+                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                sid = stub.CreateSession(worker_pb2.CreateSessionRequest()).session_id
+                session = servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+
+                def store_ro(t: torch.Tensor) -> int:
+                    return session.store_tensor(t.clone(), read_only=True).handle
+
+                def put(t: torch.Tensor) -> int:
+                    return stub.PutTensor(
+                        worker_pb2.PutTensorRequest(
+                            session_id=sid,
+                            shape=list(t.shape),
+                            dtype=worker_server.dtype_to_name(t.dtype),
+                            data=worker_server.tensor_to_bytes(t),
+                        )
+                    ).tensor.handle
+
+                def get(h: int) -> torch.Tensor:
+                    resp = stub.GetTensor(worker_pb2.GetTensorRequest(session_id=sid, handle=h))
+                    return worker_server.bytes_to_tensor(
+                        resp.data, list(resp.tensor.shape), resp.tensor.dtype, torch.device("cpu")
+                    )
+
+                h_ram = store_ro(embed_w)
+                h_mmap = store_ro(embed_w)
+                h_dev = store_ro(embed_w)
+                h_fp4_w = store_ro(fp4_w)
+                h_fp4_s = store_ro(fp4_s)
+                h_tok, h_x, h_exp = put(tok_idx), put(x_fp4), put(exp_idx)
+
+                # Explicit HOST_RAM overrides VXPU_HOST_MMAP_MIN_BYTES=1, while explicit HOST_MMAP
+                # spills to read-only mmap and DEVICE stays excluded from host_bound_handles.
+                with plan.override_env("VXPU_HOST_MMAP_MIN_BYTES", "1"):
+                    fn_h = stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=sid,
+                            name="explicit_tiers",
+                            num_inputs=3,
+                            bound_input_handles=[h_ram, h_mmap, h_dev, h_fp4_w, h_fp4_s],
+                            bound_input_tiers=[
+                                worker_pb2.BOUND_WEIGHT_TIER_HOST_RAM,
+                                worker_pb2.BOUND_WEIGHT_TIER_HOST_MMAP,
+                                worker_pb2.BOUND_WEIGHT_TIER_DEVICE,
+                                worker_pb2.BOUND_WEIGHT_TIER_HOST_MMAP,
+                                worker_pb2.BOUND_WEIGHT_TIER_HOST_MMAP,
+                            ],
+                            ops=[
+                                worker_pb2.FunctionOp(op="vxpu.host_embedding.default", args=[worker_pb2.OpArg(value_slot=3), worker_pb2.OpArg(value_slot=0)]),
+                                worker_pb2.FunctionOp(op="vxpu.host_embedding.default", args=[worker_pb2.OpArg(value_slot=4), worker_pb2.OpArg(value_slot=0)]),
+                                worker_pb2.FunctionOp(op="vxpu.host_embedding.default", args=[worker_pb2.OpArg(value_slot=5), worker_pb2.OpArg(value_slot=0)]),
+                                worker_pb2.FunctionOp(
+                                    op="vxpu.host_fp4_indexed_matvec.default",
+                                    args=[worker_pb2.OpArg(value_slot=1), worker_pb2.OpArg(value_slot=6), worker_pb2.OpArg(value_slot=7), worker_pb2.OpArg(value_slot=2)],
+                                ),
+                            ],
+                            output_slots=[8, 9, 10, 11],
+                        )
+                    ).handle
+                fn = session.functions[fn_h]
+                assert isinstance(fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(fn.host_bound_handles, frozenset({h_ram, h_mmap, h_fp4_w, h_fp4_s}))
+                entries = session.memory._entries  # pyright: ignore[reportPrivateUsage]
+                self.assertFalse(entries[(sid, h_ram)].host_mmap)
+                self.assertTrue(entries[(sid, h_mmap)].host_mmap)
+                self.assertFalse(entries[(sid, h_dev)].host_mmap)
+                self.assertTrue(entries[(sid, h_fp4_w)].host_mmap)
+                self.assertTrue(entries[(sid, h_fp4_s)].host_mmap)
+                self.assertEqual(
+                    session.memory.stats().disk_bytes,
+                    embed_w.nbytes + fp4_w.nbytes + fp4_s.nbytes,
+                )
+
+                outs = stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid, handle=fn_h, input_handles=[h_tok, h_x, h_exp]
+                    )
+                ).outputs
+                want_embed = torch.ops.aten.embedding.default(embed_w, tok_idx)
+                want_fp4 = torch.ops.vxpu.fp4_indexed_matvec.default(x_fp4, fp4_w, fp4_s, exp_idx)
+                for idx_out in (0, 1, 2):
+                    self.assertTrue(torch.equal(get(outs[idx_out].handle), want_embed))
+                self.assertTrue(torch.equal(get(outs[3].handle), want_fp4))
+
+                # Unspecified tier falls back to VXPU_HOST_MMAP_MIN_BYTES.
+                h_fb = store_ro(embed_w)
+                with plan.override_env("VXPU_HOST_MMAP_MIN_BYTES", "1"):
+                    stub.DefineFunction(
+                        worker_pb2.DefineFunctionRequest(
+                            session_id=sid,
+                            name="fallback_tier",
+                            num_inputs=1,
+                            bound_input_handles=[h_fb],
+                            bound_input_tiers=[worker_pb2.BOUND_WEIGHT_TIER_UNSPECIFIED],
+                            ops=[worker_pb2.FunctionOp(op="vxpu.host_embedding.default", args=[worker_pb2.OpArg(value_slot=1), worker_pb2.OpArg(value_slot=0)])],
+                            output_slots=[2],
+                        )
+                    )
+                self.assertTrue(entries[(sid, h_fb)].host_mmap)
+
+                # Validation rejects mismatched lengths, unknown enums, and conflicting duplicate handles.
+                for bad_handles, bad_tiers in (
+                    ([h_ram], [worker_pb2.BOUND_WEIGHT_TIER_HOST_RAM, worker_pb2.BOUND_WEIGHT_TIER_HOST_MMAP]),
+                    ([h_ram], [99]),  # type: ignore[list-item]
+                    ([h_ram, h_ram], [worker_pb2.BOUND_WEIGHT_TIER_HOST_RAM, worker_pb2.BOUND_WEIGHT_TIER_HOST_MMAP]),
+                ):
+                    with self.assertRaises(grpc.RpcError) as cm:
+                        stub.DefineFunction(
+                            worker_pb2.DefineFunctionRequest(
+                                session_id=sid,
+                                name="bad_tiers",
+                                num_inputs=1,
+                                bound_input_handles=bad_handles,
+                                bound_input_tiers=bad_tiers,  # type: ignore[arg-type]
+                                ops=[worker_pb2.FunctionOp(op="vxpu.host_embedding.default", args=[worker_pb2.OpArg(value_slot=1), worker_pb2.OpArg(value_slot=0)])],
+                                output_slots=[1 + len(bad_handles)],
+                            )
+                        )
+                    self.assertEqual(cm.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+            finally:
+                channel.close()
+                server.stop(0)
+                servicer.close()
+
 
 @unittest.skipUnless(_has_torch, "requires torch")
 class TestWorkerServicerXLA(unittest.TestCase):

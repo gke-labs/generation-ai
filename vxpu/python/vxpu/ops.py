@@ -2294,4 +2294,46 @@ def _host_bf16_indexed_matvec_fake(
 torch._dynamo.disallow_in_graph(torch.ops.vxpu.host_bf16_indexed_matvec)
 torch._dynamo.disallow_in_graph(torch.ops.vxpu.host_bf16_indexed_matvec.default)
 
+
+@custom_op("vxpu::host_fp4_indexed_matvec", mutates_args=(), tags=(torch.Tag.cudagraph_unsafe,))
+def host_fp4_indexed_matvec(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+) -> torch.Tensor:
+    """Computes indexed FP4 expert matvecs on host-resident weight and scale banks and returns the result on x's device."""
+    target_device = x.device
+    cpu_x = x if x.device.type == "cpu" else x.detach().to(device="cpu")
+    cpu_weight = (
+        packed_weight
+        if packed_weight.device.type == "cpu"
+        else packed_weight.detach().to(device="cpu")
+    )
+    cpu_scale = scale if scale.device.type == "cpu" else scale.detach().to(device="cpu")
+    cpu_indices = (
+        expert_indices
+        if expert_indices.device.type == "cpu"
+        else expert_indices.detach().to(device="cpu")
+    )
+    out: torch.Tensor = torch.ops.vxpu.fp4_indexed_matvec.default(
+        cpu_x, cpu_weight, cpu_scale, cpu_indices
+    )
+    return out if target_device.type == "cpu" else out.to(device=target_device)
+
+
+@host_fp4_indexed_matvec.register_fake
+def _host_fp4_indexed_matvec_fake(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+) -> torch.Tensor:
+    del scale
+    return x.new_empty((x.shape[0], expert_indices.shape[1], packed_weight.shape[1]), dtype=x.dtype)
+
+
+torch._dynamo.disallow_in_graph(torch.ops.vxpu.host_fp4_indexed_matvec)
+torch._dynamo.disallow_in_graph(torch.ops.vxpu.host_fp4_indexed_matvec.default)
+
 kernels.discover()

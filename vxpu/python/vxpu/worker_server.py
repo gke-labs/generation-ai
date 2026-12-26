@@ -1951,6 +1951,7 @@ class _CompiledFunction:
     dynamic_input_slots: frozenset[int] = frozenset()
     static_input_slots: frozenset[int] = frozenset()
     host_bound_handles: frozenset[int] = frozenset()
+    bound_handle_tiers: dict[int, int] = field(default_factory=dict[int, int])
     fold_plan: _ConstantFoldPlan | None = None
     _compiled_entry: _CompiledGraphCacheEntry | None = None
     _compiled_succeeded: bool = False
@@ -6337,16 +6338,26 @@ def _compile_subgraph(
     return fn
 
 
-_HOST_OFFLOAD_WEIGHT_ARG_POS: Mapping[str, int] = {
-    "vxpu.host_embedding.default": 0,
-    "vxpu.host_bf16_indexed_matvec.default": 1,
+_HOST_OFFLOAD_WEIGHT_ARGS: Mapping[str, tuple[tuple[int, str], ...]] = {
+    "vxpu.host_embedding.default": ((0, "weight"),),
+    "vxpu.host_bf16_indexed_matvec.default": ((1, "weight"),),
+    "vxpu.host_fp4_indexed_matvec.default": ((1, "packed_weight"), (2, "scale")),
 }
+
+_VALID_BOUND_WEIGHT_TIERS: frozenset[int] = frozenset(
+    {
+        worker_pb2.BOUND_WEIGHT_TIER_UNSPECIFIED,
+        worker_pb2.BOUND_WEIGHT_TIER_DEVICE,
+        worker_pb2.BOUND_WEIGHT_TIER_HOST_RAM,
+        worker_pb2.BOUND_WEIGHT_TIER_HOST_MMAP,
+    }
+)
 
 
 def _has_host_offload_op(fn: _CompiledFunction) -> bool:
     """Reports whether fn or any nested while-loop subgraph executes a host-offload op."""
     for op in fn.ops:
-        if op.op_name in _HOST_OFFLOAD_WEIGHT_ARG_POS:
+        if op.op_name in _HOST_OFFLOAD_WEIGHT_ARGS:
             return True
         if (wl := op.while_loop) is not None and (_has_host_offload_op(wl.cond) or _has_host_offload_op(wl.body)):
             return True
@@ -6383,20 +6394,53 @@ def _collect_host_bound_handles(fn: _CompiledFunction) -> frozenset[int]:
                         g_map = {j: slot_to_handle[inv] for j, inv in enumerate(wl.invariant_slots) if inv in slot_to_handle}
                         scan(sp.sample_guard, g_map)
                 continue
-            w_pos = _HOST_OFFLOAD_WEIGHT_ARG_POS.get(op.op_name)
-            w_arg = (
-                op.args[w_pos] if len(op.args) > w_pos else next((v for k, v in op.kwargs if k == "weight"), None)
-            ) if w_pos is not None else None
+            w_args: list[_CompiledArg] = []
+            for w_pos, kw_name in _HOST_OFFLOAD_WEIGHT_ARGS.get(op.op_name, ()):
+                w_arg = (
+                    op.args[w_pos]
+                    if len(op.args) > w_pos
+                    else next((v for k, v in op.kwargs if k == kw_name), None)
+                )
+                if w_arg is not None:
+                    w_args.append(w_arg)
+            w_arg_ids = {id(a) for a in w_args}
             other: set[int] = set()
             for a in (*op.args, *(v for _, v in op.kwargs)):
-                if a is not w_arg:
+                if id(a) not in w_arg_ids:
                     _collect_compiled_arg_slots(a, other)
             disqualified.update(slot_to_handle[s] for s in other if s in slot_to_handle)
-            if w_arg is not None and w_arg.slot is not None and w_arg.slot in slot_to_handle and w_arg.slot not in other:
-                used_host.add(slot_to_handle[w_arg.slot])
+            for w_arg in w_args:
+                if w_arg.slot is not None and w_arg.slot in slot_to_handle and w_arg.slot not in other:
+                    used_host.add(slot_to_handle[w_arg.slot])
 
     scan(fn, {fn.num_inputs + i: h for i, h in enumerate(fn.bound_input_handles)})
     return frozenset(used_host - disqualified)
+
+
+def _validate_bound_input_tiers(
+    bound_handles: Sequence[int], raw_tiers: Sequence[int]
+) -> dict[int, int]:
+    """Validates DefineFunctionRequest.bound_input_tiers and maps handles to explicit tiers."""
+    if not raw_tiers:
+        return {}
+    if len(raw_tiers) != len(bound_handles):
+        raise ValueError(
+            f"bound_input_tiers length ({len(raw_tiers)}) must equal bound_input_handles length ({len(bound_handles)})"
+        )
+    tiers: dict[int, int] = {}
+    for idx, (h, raw_tier) in enumerate(zip(bound_handles, raw_tiers, strict=True)):
+        tier = int(raw_tier)
+        if tier not in _VALID_BOUND_WEIGHT_TIERS:
+            raise ValueError(f"bound_input_tiers[{idx}] has unknown BoundWeightTier {tier}")
+        if tier == worker_pb2.BOUND_WEIGHT_TIER_UNSPECIFIED:
+            continue
+        prev = tiers.get(h)
+        if prev is not None and prev != tier:
+            raise ValueError(
+                f"bound_input_tiers[{idx}] conflicts on handle {h} ({prev} vs {tier})"
+            )
+        tiers[h] = tier
+    return tiers
 
 
 def compile_function(
@@ -6418,6 +6462,9 @@ def compile_function(
         if h == 0:
             raise ValueError(f"bound_input_handles[{idx}] must be non-zero")
         bound_input_handles_list.append(h)
+    bound_handle_tiers = _validate_bound_input_tiers(
+        bound_input_handles_list, request.bound_input_tiers
+    )
     fn = _compile_subgraph(
         name=request.name,
         num_inputs=int(request.num_inputs),
@@ -6428,6 +6475,13 @@ def compile_function(
         compile_mode=compile_mode,
         bound_input_handles=tuple(bound_input_handles_list),
     )
+    fn.bound_handle_tiers = bound_handle_tiers
+    if bound_handle_tiers:
+        fn.host_bound_handles = frozenset(
+            h
+            for h in fn.host_bound_handles
+            if bound_handle_tiers.get(h) != worker_pb2.BOUND_WEIGHT_TIER_DEVICE
+        )
     fn.provenance = _validate_provenance(request)
     if request.compile:
         fn.compile(
@@ -6801,6 +6855,19 @@ def _host_bf16_indexed_matvec_eager_impl(
     return out
 
 
+def _host_fp4_indexed_matvec_eager_impl(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+) -> torch.Tensor:
+    """Executes vxpu::host_fp4_indexed_matvec eagerly so TorchDynamo graph-breaks around it."""
+    out: torch.Tensor = torch.ops.vxpu.host_fp4_indexed_matvec.default(
+        x, packed_weight, scale, expert_indices
+    )
+    return out
+
+
 _disable_compiler: _CompilerDisable = getattr(torch.compiler, "disable")
 _call_host_embedding_eager = _disable_compiler(
     _host_embedding_eager_impl,
@@ -6810,9 +6877,14 @@ _call_host_bf16_indexed_matvec_eager = _disable_compiler(
     _host_bf16_indexed_matvec_eager_impl,
     reason="vxpu::host_bf16_indexed_matvec runs eagerly on host CPU",
 )
+_call_host_fp4_indexed_matvec_eager = _disable_compiler(
+    _host_fp4_indexed_matvec_eager_impl,
+    reason="vxpu::host_fp4_indexed_matvec runs eagerly on host CPU",
+)
 _HOST_OFFLOAD_EAGER_CALLERS: Mapping[str, Callable[..., object]] = {
     "vxpu.host_embedding.default": _call_host_embedding_eager,
     "vxpu.host_bf16_indexed_matvec.default": _call_host_bf16_indexed_matvec_eager,
+    "vxpu.host_fp4_indexed_matvec.default": _call_host_fp4_indexed_matvec_eager,
 }
 
 
@@ -9170,7 +9242,21 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                     if fn.host_bound_handles:
                         session.invalidate_fast_table()
                         for h in fn.host_bound_handles:
-                            session.memory.offload_to_host(session.session_id, h)
+                            tier = fn.bound_handle_tiers.get(
+                                h, worker_pb2.BOUND_WEIGHT_TIER_UNSPECIFIED
+                            )
+                            use_mmap: bool | None = (
+                                True
+                                if tier == worker_pb2.BOUND_WEIGHT_TIER_HOST_MMAP
+                                else (
+                                    False
+                                    if tier == worker_pb2.BOUND_WEIGHT_TIER_HOST_RAM
+                                    else None
+                                )
+                            )
+                            session.memory.offload_to_host(
+                                session.session_id, h, use_mmap=use_mmap
+                            )
                     fold_plan = fn.fold_plan
                     cached_handles = (
                         tuple(fn.bound_input_handles[s - fn.num_inputs] for s in fold_plan.kept_bound_slots)

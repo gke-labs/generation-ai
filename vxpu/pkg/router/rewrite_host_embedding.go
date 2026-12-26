@@ -26,55 +26,101 @@ import (
 )
 
 const (
-	hostEmbeddingRuleName             = "host_embedding_offload"
-	hostEmbeddingWorkerOp             = "vxpu.host_embedding.default"
-	hostMoERuleName                   = "host_moe_offload"
-	hostBF16IndexedMatvecWorkerOp     = "vxpu.host_bf16_indexed_matvec.default"
-	defaultHostEmbeddingMinTableBytes = int64(256) << 20
-	defaultHostEmbeddingHBMFraction   = 0.50
-	defaultHostMoEHBMFraction         = 0.85
+	hostEmbeddingRuleName               = "host_embedding_offload"
+	hostEmbeddingWorkerOp               = "vxpu.host_embedding.default"
+	hostMoERuleName                     = "host_moe_offload"
+	hostBF16IndexedMatvecWorkerOp       = "vxpu.host_bf16_indexed_matvec.default"
+	hostFP4IndexedMatvecWorkerOp        = "vxpu.host_fp4_indexed_matvec.default"
+	defaultMassiveSparseMinBytes        = int64(256) << 20
+	defaultMassiveSparseMinScore        = 16.0
+	defaultMassiveSparseHBMFraction     = 0.50
+	defaultHostOffloadHBMFraction       = 0.85
+	defaultHostRAMFraction              = 0.75
+	defaultMassiveSparseHostRAMFraction = 0.50
 )
 
 func init() {
 	pureOps[hostEmbeddingWorkerOp] = true
 	pureOps[hostBF16IndexedMatvecWorkerOp] = true
+	pureOps[hostFP4IndexedMatvecWorkerOp] = true
 }
+
+type offloadCandidateKind uint8
+
+const (
+	candidateEmbedding offloadCandidateKind = iota + 1
+	candidateBF16MoE
+	candidateFP4MoE
+)
 
 type hostOffloadInfo struct {
 	bytes        int64
+	rows         int64
+	activeRows   int64
 	is2D         bool
 	isBF16Bank   bool
+	isFP4Weight  bool
+	isFP4Scale   bool
 	usedEmbed    bool
-	usedMoE      bool
+	usedBF16MoE  bool
+	usedFP4W     bool
+	usedFP4S     bool
+	fp4Partner   uint64
+	hasPartner   bool
 	disqualified bool
-	offloadEmbed bool
-	offloadMoE   bool
+	tier         pb.BoundWeightTier
 }
 
-func (h *hostOffloadInfo) embedCandidate() bool {
-	return h != nil && h.is2D && h.bytes >= defaultHostEmbeddingMinTableBytes
+type placementCandidate struct {
+	kind   offloadCandidateKind
+	weight uint64
+	scale  uint64
+	bytes  int64
+	score  float64
+}
+
+func (c placementCandidate) isMassiveSparse() bool {
+	return c.kind == candidateEmbedding && c.bytes >= defaultMassiveSparseMinBytes && c.score >= defaultMassiveSparseMinScore
 }
 
 func (h *hostOffloadInfo) embedEligible() bool {
-	return h.embedCandidate() && h.usedEmbed && !h.disqualified
+	return h != nil && h.is2D && h.bytes > 0 && h.rows > 0 &&
+		h.usedEmbed && !h.usedBF16MoE && !h.usedFP4W && !h.usedFP4S && !h.disqualified
 }
 
-func (h *hostOffloadInfo) moeCandidate() bool {
-	return h != nil && h.isBF16Bank && h.bytes > 0
+func (h *hostOffloadInfo) bf16MoEEligible() bool {
+	return h != nil && h.isBF16Bank && h.bytes > 0 && h.rows > 0 &&
+		h.usedBF16MoE && !h.usedEmbed && !h.usedFP4W && !h.usedFP4S && !h.disqualified
 }
 
-func (h *hostOffloadInfo) moeEligible() bool {
-	return h.moeCandidate() && h.usedMoE && !h.disqualified
+func fp4MoEEligible(info map[uint64]*hostOffloadInfo, wHandle uint64) (uint64, int64, bool) {
+	w := info[wHandle]
+	if w == nil || !w.isFP4Weight || w.bytes <= 0 || w.rows <= 0 || !w.usedFP4W || !w.hasPartner ||
+		w.usedEmbed || w.usedBF16MoE || w.usedFP4S || w.disqualified {
+		return 0, 0, false
+	}
+	sHandle := w.fp4Partner
+	s := info[sHandle]
+	if s == nil || !s.isFP4Scale || s.bytes <= 0 || s.rows != w.rows || !s.usedFP4S || !s.hasPartner || s.fp4Partner != wHandle ||
+		s.usedEmbed || s.usedBF16MoE || s.usedFP4W || s.disqualified {
+		return 0, 0, false
+	}
+	return sHandle, satAddInt64(w.bytes, s.bytes), true
 }
 
-// rewriteHostOffloads offloads eligible read-only bound weight tables to host
-// RAM under an accelerator HBM budget. Tier 1 offloads large pure-gather
-// embedding tables to vxpu.host_embedding.default. If remaining bound weights
-// still exceed the HBM budget, Tier 2 ranks eligible [E, N, K] BF16 routed MoE
-// expert banks by byte size and rewrites their vxpu.bf16_indexed_matvec.default
-// ops to vxpu.host_bf16_indexed_matvec.default until remaining resident weights
-// fit within budget.
-func rewriteHostOffloads(req *pb.DefineFunctionRequest, device string, hbmBudgetBytes int64) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
+func isHostTier(tier pb.BoundWeightTier) bool {
+	return tier == pb.BoundWeightTier_BOUND_WEIGHT_TIER_HOST_RAM ||
+		tier == pb.BoundWeightTier_BOUND_WEIGHT_TIER_HOST_MMAP
+}
+
+// rewriteHostOffloads places read-only bound weights across DEVICE, HOST_RAM,
+// and HOST_MMAP under accelerator HBM and host RAM budgets. It scores every
+// offloadable weight (pure-gather embedding tables, BF16 MoE expert banks, and
+// packed FP4 MoE weight-and-scale pairs) by total_bytes / active_bytes_per_step,
+// spills the lowest-value weights off DEVICE until resident weights fit within
+// HBM headroom, places hotter offloaded weights in HOST_RAM up to the host RAM
+// budget, and spills colder or massive sparse weights to HOST_MMAP.
+func rewriteHostOffloads(req *pb.DefineFunctionRequest, device string, hbmBudgetBytes, hostRAMBudgetBytes int64) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
 	if req == nil || len(req.GetOps()) == 0 || len(req.GetBoundInputHandles()) == 0 || hbmBudgetBytes <= 0 {
 		return req, nil
 	}
@@ -83,14 +129,18 @@ func rewriteHostOffloads(req *pb.DefineFunctionRequest, device string, hbmBudget
 	}
 	bound := rootBoundInputs(req)
 	info, totalBoundBytes := collectHostOffloadInfo(req, bound)
-	embedTrigger := int64(float64(hbmBudgetBytes) * defaultHostEmbeddingHBMFraction)
-	moeBudget := int64(float64(hbmBudgetBytes) * defaultHostMoEHBMFraction)
-	if totalBoundBytes < embedTrigger && totalBoundBytes <= moeBudget {
+	sparseHBMTrigger := int64(float64(hbmBudgetBytes) * defaultMassiveSparseHBMFraction)
+	hbmLimit := int64(float64(hbmBudgetBytes) * defaultHostOffloadHBMFraction)
+	if totalBoundBytes <= sparseHBMTrigger && totalBoundBytes <= hbmLimit {
 		return req, nil
 	}
 	hasCandidate := false
 	for _, entry := range info {
-		if entry.embedCandidate() || (totalBoundBytes > moeBudget && entry.moeCandidate()) {
+		if entry.bytes <= 0 || entry.rows <= 0 {
+			continue
+		}
+		if (entry.is2D && entry.bytes >= defaultMassiveSparseMinBytes) ||
+			(totalBoundBytes > hbmLimit && (entry.is2D || entry.isBF16Bank || entry.isFP4Weight)) {
 			hasCandidate = true
 			break
 		}
@@ -99,47 +149,45 @@ func rewriteHostOffloads(req *pb.DefineFunctionRequest, device string, hbmBudget
 		return req, nil
 	}
 	rootInputs := req.GetNumInputs() + uint32(len(req.GetBoundInputHandles()))
-	if !scanHostOffloadSubgraph(rootInputs, req.GetOps(), req.GetOutputSlots(), bound, info, 0) {
+	rootMeta := func(slot uint32) *pb.SlotMeta { return slotMetaAt(req.GetSlotMeta(), slot) }
+	if !scanHostOffloadSubgraph(rootInputs, req.GetOps(), req.GetOutputSlots(), bound, rootMeta, info, 0) {
 		return req, nil
 	}
-	var offloadedEmbedBytes int64
-	hasEmbedOffload := false
-	if totalBoundBytes >= embedTrigger {
-		for _, entry := range info {
-			if entry.embedEligible() {
-				entry.offloadEmbed = true
-				hasEmbedOffload = true
-				offloadedEmbedBytes = satAddInt64(offloadedEmbedBytes, entry.bytes)
-			}
-		}
-	}
-	residentBytes := totalBoundBytes - offloadedEmbedBytes
-	hasMoEOffload := false
-	if residentBytes > moeBudget {
-		var moeHandles []uint64
-		for h, entry := range info {
-			if entry.moeEligible() {
-				moeHandles = append(moeHandles, h)
-			}
-		}
-		slices.SortFunc(moeHandles, func(a, b uint64) int {
-			return cmp.Or(cmp.Compare(info[b].bytes, info[a].bytes), cmp.Compare(a, b))
-		})
-		for _, h := range moeHandles {
-			if residentBytes <= moeBudget {
-				break
-			}
-			entry := info[h]
-			entry.offloadMoE = true
-			hasMoEOffload = true
-			residentBytes -= entry.bytes
-		}
-	}
-	if !hasEmbedOffload && !hasMoEOffload {
+	candidates := collectPlacementCandidates(info)
+	if len(candidates) == 0 {
 		return req, nil
 	}
+	residentBytes := totalBoundBytes
+	var offloaded []placementCandidate
+	for _, c := range candidates {
+		if residentBytes <= sparseHBMTrigger {
+			break
+		}
+		if residentBytes > hbmLimit || (c.isMassiveSparse() && residentBytes > sparseHBMTrigger) {
+			residentBytes -= c.bytes
+			offloaded = append(offloaded, c)
+		}
+	}
+	if len(offloaded) == 0 {
+		return req, nil
+	}
+	assignHostTiers(offloaded, info, hostRAMBudgetBytes)
+
 	out := proto.CloneOf(req)
 	embedCount, moeCount := rewriteHostOffloadOps(out.GetOps(), bound, info)
+	if embedCount == 0 && moeCount == 0 {
+		return req, nil
+	}
+	tiers := make([]pb.BoundWeightTier, len(out.GetBoundInputHandles()))
+	for i, h := range out.GetBoundInputHandles() {
+		if entry := info[h]; entry != nil && isHostTier(entry.tier) {
+			tiers[i] = entry.tier
+		} else {
+			tiers[i] = pb.BoundWeightTier_BOUND_WEIGHT_TIER_DEVICE
+		}
+	}
+	out.BoundInputTiers = tiers
+
 	var summary []*pb.FunctionRewriteRuleInfo
 	if embedCount > 0 {
 		summary = append(summary, &pb.FunctionRewriteRuleInfo{Rule: hostEmbeddingRuleName, AppliedCount: uint32(embedCount)})
@@ -148,6 +196,87 @@ func rewriteHostOffloads(req *pb.DefineFunctionRequest, device string, hbmBudget
 		summary = append(summary, &pb.FunctionRewriteRuleInfo{Rule: hostMoERuleName, AppliedCount: uint32(moeCount)})
 	}
 	return out, summary
+}
+
+func collectPlacementCandidates(info map[uint64]*hostOffloadInfo) []placementCandidate {
+	var candidates []placementCandidate
+	for h, entry := range info {
+		switch {
+		case entry.embedEligible():
+			candidates = append(candidates, placementCandidate{
+				kind:   candidateEmbedding,
+				weight: h,
+				bytes:  entry.bytes,
+				score:  candidateScore(entry.rows, entry.activeRows),
+			})
+		case entry.bf16MoEEligible():
+			candidates = append(candidates, placementCandidate{
+				kind:   candidateBF16MoE,
+				weight: h,
+				bytes:  entry.bytes,
+				score:  candidateScore(entry.rows, entry.activeRows),
+			})
+		default:
+			if sHandle, totalBytes, ok := fp4MoEEligible(info, h); ok {
+				candidates = append(candidates, placementCandidate{
+					kind:   candidateFP4MoE,
+					weight: h,
+					scale:  sHandle,
+					bytes:  totalBytes,
+					score:  candidateScore(entry.rows, entry.activeRows),
+				})
+			}
+		}
+	}
+	slices.SortFunc(candidates, func(a, b placementCandidate) int {
+		return cmp.Or(
+			cmp.Compare(b.score, a.score),
+			cmp.Compare(b.bytes, a.bytes),
+			cmp.Compare(a.weight, b.weight),
+			cmp.Compare(a.scale, b.scale),
+		)
+	})
+	return candidates
+}
+
+func assignHostTiers(offloaded []placementCandidate, info map[uint64]*hostOffloadInfo, hostRAMBudgetBytes int64) {
+	var hostRAMLimit, massiveSparseRAMLimit int64
+	if hostRAMBudgetBytes > 0 {
+		hostRAMLimit = int64(float64(hostRAMBudgetBytes) * defaultHostRAMFraction)
+		massiveSparseRAMLimit = int64(float64(hostRAMBudgetBytes) * defaultMassiveSparseHostRAMFraction)
+	}
+	var hostRAMUsed int64
+	// Walk offloaded candidates from hottest (lowest score) to coldest so active
+	// MoE banks claim host RAM before sparse tables spill to read-only mmap.
+	for i := len(offloaded) - 1; i >= 0; i-- {
+		c := offloaded[i]
+		tier := pb.BoundWeightTier_BOUND_WEIGHT_TIER_HOST_MMAP
+		if hostRAMBudgetBytes <= 0 {
+			if !c.isMassiveSparse() {
+				tier = pb.BoundWeightTier_BOUND_WEIGHT_TIER_HOST_RAM
+			}
+		} else {
+			limit := hostRAMLimit
+			if c.isMassiveSparse() {
+				limit = massiveSparseRAMLimit
+			}
+			if satAddInt64(hostRAMUsed, c.bytes) <= limit {
+				tier = pb.BoundWeightTier_BOUND_WEIGHT_TIER_HOST_RAM
+				hostRAMUsed = satAddInt64(hostRAMUsed, c.bytes)
+			}
+		}
+		info[c.weight].tier = tier
+		if c.kind == candidateFP4MoE {
+			info[c.scale].tier = tier
+		}
+	}
+}
+
+func candidateScore(rows, activeRows int64) float64 {
+	if rows <= 0 {
+		return 0
+	}
+	return float64(rows) / float64(max(activeRows, 1))
 }
 
 func collectHostOffloadInfo(req *pb.DefineFunctionRequest, bound map[uint32]uint64) (map[uint64]*hostOffloadInfo, int64) {
@@ -163,20 +292,27 @@ func collectHostOffloadInfo(req *pb.DefineFunctionRequest, bound map[uint32]uint
 		meta := slotMetaAt(req.GetSlotMeta(), slot)
 		nbytes, ok := slotMetaBytes(meta)
 		sh := meta.GetShape()
+		var rows int64
+		if ok && len(sh) > 0 && sh[0] > 0 {
+			rows = sh[0]
+		}
 		is2D := ok && len(sh) == 2 && sh[0] > 0 && sh[1] > 0
-		isBF16Bank := ok && meta.GetDtype() == "bfloat16" && len(sh) == 3 && sh[0] > 0 && sh[1] > 0 && sh[2] > 0
+		is3D := ok && len(sh) == 3 && sh[0] > 0 && sh[1] > 0 && sh[2] > 0
+		isBF16Bank := is3D && meta.GetDtype() == "bfloat16"
+		isFP4Weight := is3D && isFP4WeightDtype(meta.GetDtype())
+		isFP4Scale := is3D && isFP4ScaleDtype(meta.GetDtype())
 		if cur, seen := info[handle]; !seen {
-			info[handle] = &hostOffloadInfo{bytes: nbytes, is2D: is2D, isBF16Bank: isBF16Bank}
+			info[handle] = &hostOffloadInfo{
+				bytes: nbytes, rows: rows, is2D: is2D, isBF16Bank: isBF16Bank,
+				isFP4Weight: isFP4Weight, isFP4Scale: isFP4Scale,
+			}
 		} else {
-			if cur.bytes != nbytes || !is2D {
-				cur.is2D = false
-			}
-			if cur.bytes != nbytes || !isBF16Bank {
-				cur.isBF16Bank = false
-			}
-			if nbytes > cur.bytes {
-				cur.bytes = nbytes
-			}
+			same := cur.bytes == nbytes && cur.rows == rows
+			cur.is2D = cur.is2D && same && is2D
+			cur.isBF16Bank = cur.isBF16Bank && same && isBF16Bank
+			cur.isFP4Weight = cur.isFP4Weight && same && isFP4Weight
+			cur.isFP4Scale = cur.isFP4Scale && same && isFP4Scale
+			cur.bytes = max(cur.bytes, nbytes)
 		}
 	}
 	var totalBytes int64
@@ -191,6 +327,7 @@ func scanHostOffloadSubgraph(
 	ops []*pb.FunctionOp,
 	outputSlots []uint32,
 	slotHandle map[uint32]uint64,
+	slotMeta func(uint32) *pb.SlotMeta,
 	info map[uint64]*hostOffloadInfo,
 	depth int,
 ) bool {
@@ -212,10 +349,10 @@ func scanHostOffloadSubgraph(
 			return false
 		}
 		if wl := op.GetWhileLoop(); wl != nil {
-			if !scanHostOffloadWhileLoop(wl, slotHandle, info, disqualify, depth) {
+			if !scanHostOffloadWhileLoop(wl, slotHandle, slotMeta, info, disqualify, depth) {
 				return false
 			}
-		} else if !scanHostOffloadOp(op, curSlot, slotHandle, info, disqualify) {
+		} else if !scanHostOffloadOp(op, curSlot, slotHandle, slotMeta, info, disqualify) {
 			return false
 		}
 		curSlot += uint32(outCount)
@@ -226,6 +363,7 @@ func scanHostOffloadSubgraph(
 func scanHostOffloadWhileLoop(
 	wl *pb.WhileLoopOp,
 	slotHandle map[uint32]uint64,
+	slotMeta func(uint32) *pb.SlotMeta,
 	info map[uint64]*hostOffloadInfo,
 	disqualify func(...uint32),
 	depth int,
@@ -240,8 +378,21 @@ func scanHostOffloadWhileLoop(
 			info[h].disqualified = true
 		}
 	}
+	innerMetaMap := make(map[uint32]*pb.SlotMeta, len(wl.GetCarriedSlots())+len(wl.GetInvariantSlots()))
+	for i, s := range wl.GetCarriedSlots() {
+		if m := slotMeta(s); m != nil {
+			innerMetaMap[uint32(i)] = m
+		}
+	}
+	nCarried := uint32(len(wl.GetCarriedSlots()))
+	for j, s := range wl.GetInvariantSlots() {
+		if m := slotMeta(s); m != nil {
+			innerMetaMap[nCarried+uint32(j)] = m
+		}
+	}
+	innerMeta := func(slot uint32) *pb.SlotMeta { return innerMetaMap[slot] }
 	for _, sub := range []*pb.FunctionSubgraph{wl.GetCond(), wl.GetBody()} {
-		if sub != nil && !scanHostOffloadSubgraph(sub.GetNumInputs(), sub.GetOps(), sub.GetOutputSlots(), inner, info, depth+1) {
+		if sub != nil && !scanHostOffloadSubgraph(sub.GetNumInputs(), sub.GetOps(), sub.GetOutputSlots(), inner, innerMeta, info, depth+1) {
 			return false
 		}
 	}
@@ -252,6 +403,7 @@ func scanHostOffloadOp(
 	op *pb.FunctionOp,
 	curSlot uint32,
 	slotHandle map[uint32]uint64,
+	slotMeta func(uint32) *pb.SlotMeta,
 	info map[uint64]*hostOffloadInfo,
 	disqualify func(...uint32),
 ) bool {
@@ -259,17 +411,34 @@ func scanHostOffloadOp(
 	if !ok {
 		return false
 	}
-	if wSlot, okE := pureEmbeddingWeightSlot(op); okE {
-		disqualifyExcept(inSlots, wSlot, disqualify)
+	if wSlot, idxSlot, okE := pureEmbeddingSlots(op); okE {
+		disqualifyExcept(inSlots, disqualify, wSlot)
 		if h, okH := slotHandle[wSlot]; okH {
-			info[h].usedEmbed = true
+			entry := info[h]
+			entry.usedEmbed = true
+			entry.activeRows = satAddInt64(entry.activeRows, activeSliceRows(idxSlot, entry.rows, slotMeta))
 		}
 		return true
 	}
-	if wSlot, okM := pureBF16IndexedMatvecWeightSlot(op); okM {
-		disqualifyExcept(inSlots, wSlot, disqualify)
+	if wSlot, idxSlot, okM := pureBF16IndexedMatvecSlots(op); okM {
+		disqualifyExcept(inSlots, disqualify, wSlot)
 		if h, okH := slotHandle[wSlot]; okH {
-			info[h].usedMoE = true
+			entry := info[h]
+			entry.usedBF16MoE = true
+			entry.activeRows = satAddInt64(entry.activeRows, activeSliceRows(idxSlot, entry.rows, slotMeta))
+		}
+		return true
+	}
+	if wSlot, sSlot, idxSlot, okF := pureFP4IndexedMatvecSlots(op); okF {
+		disqualifyExcept(inSlots, disqualify, wSlot, sSlot)
+		wh, okW := slotHandle[wSlot]
+		sh, okS := slotHandle[sSlot]
+		if okW && okS && wh != sh {
+			recordFP4Pair(info, wh, sh)
+			w := info[wh]
+			w.activeRows = satAddInt64(w.activeRows, activeSliceRows(idxSlot, w.rows, slotMeta))
+		} else {
+			disqualify(wSlot, sSlot)
 		}
 		return true
 	}
@@ -277,9 +446,39 @@ func scanHostOffloadOp(
 	return true
 }
 
-func disqualifyExcept(inSlots []uint32, keep uint32, disqualify func(...uint32)) {
+func activeSliceRows(idxSlot uint32, totalRows int64, slotMeta func(uint32) *pb.SlotMeta) int64 {
+	if meta := slotMeta(idxSlot); meta != nil && meta.GetDtype() != "" {
+		if elems, ok := shapeProduct(meta.GetShape()); ok && elems > 0 {
+			if totalRows > 0 {
+				return min(elems, totalRows)
+			}
+			return elems
+		}
+	}
+	return 1
+}
+
+func recordFP4Pair(info map[uint64]*hostOffloadInfo, wHandle, sHandle uint64) {
+	w, s := info[wHandle], info[sHandle]
+	if w.hasPartner && w.fp4Partner != sHandle {
+		w.disqualified = true
+		info[w.fp4Partner].disqualified = true
+		s.disqualified = true
+		return
+	}
+	if s.hasPartner && s.fp4Partner != wHandle {
+		s.disqualified = true
+		info[s.fp4Partner].disqualified = true
+		w.disqualified = true
+		return
+	}
+	w.hasPartner, w.fp4Partner, w.usedFP4W = true, sHandle, true
+	s.hasPartner, s.fp4Partner, s.usedFP4S = true, wHandle, true
+}
+
+func disqualifyExcept(inSlots []uint32, disqualify func(...uint32), keep ...uint32) {
 	for _, s := range inSlots {
-		if s != keep {
+		if !slices.Contains(keep, s) {
 			disqualify(s)
 		}
 	}
@@ -300,16 +499,25 @@ func rewriteHostOffloadOps(ops []*pb.FunctionOp, slotHandle map[uint32]uint64, i
 			}
 			continue
 		}
-		if wSlot, ok := pureEmbeddingWeightSlot(op); ok {
-			if h, okH := slotHandle[wSlot]; okH && info[h].offloadEmbed {
+		if wSlot, _, ok := pureEmbeddingSlots(op); ok {
+			if h, okH := slotHandle[wSlot]; okH && isHostTier(info[h].tier) {
 				op.Op = hostEmbeddingWorkerOp
 				embedCount++
 			}
 			continue
 		}
-		if wSlot, ok := pureBF16IndexedMatvecWeightSlot(op); ok {
-			if h, okH := slotHandle[wSlot]; okH && info[h].offloadMoE {
+		if wSlot, _, ok := pureBF16IndexedMatvecSlots(op); ok {
+			if h, okH := slotHandle[wSlot]; okH && isHostTier(info[h].tier) {
 				op.Op = hostBF16IndexedMatvecWorkerOp
+				moeCount++
+			}
+			continue
+		}
+		if wSlot, sSlot, _, ok := pureFP4IndexedMatvecSlots(op); ok {
+			wh, okW := slotHandle[wSlot]
+			sh, okS := slotHandle[sSlot]
+			if okW && okS && isHostTier(info[wh].tier) && isHostTier(info[sh].tier) {
+				op.Op = hostFP4IndexedMatvecWorkerOp
 				moeCount++
 			}
 		}
@@ -328,31 +536,48 @@ func whileLoopInvariantHandles(wl *pb.WhileLoopOp, slotHandle map[uint32]uint64)
 	return inner
 }
 
-func pureEmbeddingWeightSlot(op *pb.FunctionOp) (uint32, bool) {
+func pureEmbeddingSlots(op *pb.FunctionOp) (uint32, uint32, bool) {
 	if op.GetOp() != "aten.embedding.default" || op.GetUnpackOutputs() != 0 {
-		return 0, false
+		return 0, 0, false
 	}
 	args, ok := bindOp(op, "aten.embedding.default", 0, "weight", "indices", "padding_idx", "scale_grad_by_freq", "sparse")
 	if !ok {
-		return 0, false
+		return 0, 0, false
 	}
 	wSlot, okW := argSlot(args[0])
 	idxSlot, okI := argSlot(args[1])
-	return wSlot, okW && okI && wSlot != idxSlot
+	return wSlot, idxSlot, okW && okI && wSlot != idxSlot
 }
 
-func pureBF16IndexedMatvecWeightSlot(op *pb.FunctionOp) (uint32, bool) {
+func pureBF16IndexedMatvecSlots(op *pb.FunctionOp) (uint32, uint32, bool) {
 	if op.GetOp() != bf16IndexedMatvecWorkerOp || op.GetUnpackOutputs() != 0 {
-		return 0, false
+		return 0, 0, false
 	}
 	args, ok := bindOp(op, bf16IndexedMatvecWorkerOp, 0, "x", "weight", "expert_indices")
 	if !ok {
-		return 0, false
+		return 0, 0, false
 	}
 	xSlot, okX := argSlot(args[0])
 	wSlot, okW := argSlot(args[1])
 	idxSlot, okI := argSlot(args[2])
-	return wSlot, okX && okW && okI && wSlot != xSlot && wSlot != idxSlot
+	return wSlot, idxSlot, okX && okW && okI && wSlot != xSlot && wSlot != idxSlot
+}
+
+func pureFP4IndexedMatvecSlots(op *pb.FunctionOp) (uint32, uint32, uint32, bool) {
+	if op.GetOp() != fp4IndexedMatvecWorkerOp || op.GetUnpackOutputs() != 0 {
+		return 0, 0, 0, false
+	}
+	args, ok := bindOp(op, fp4IndexedMatvecWorkerOp, 0, "x", "packed_weight", "scale", "expert_indices")
+	if !ok {
+		return 0, 0, 0, false
+	}
+	xSlot, okX := argSlot(args[0])
+	wSlot, okW := argSlot(args[1])
+	sSlot, okS := argSlot(args[2])
+	idxSlot, okI := argSlot(args[3])
+	valid := okX && okW && okS && okI &&
+		wSlot != xSlot && wSlot != idxSlot && sSlot != xSlot && sSlot != idxSlot && wSlot != sSlot
+	return wSlot, sSlot, idxSlot, valid
 }
 
 func hasHostOffloadOp(g *loopGraph) bool {
@@ -361,7 +586,7 @@ func hasHostOffloadOp(g *loopGraph) bool {
 	}
 	for i := range g.ops {
 		name := g.ops[i].op.GetOp()
-		if name == hostEmbeddingWorkerOp || name == hostBF16IndexedMatvecWorkerOp ||
+		if name == hostEmbeddingWorkerOp || name == hostBF16IndexedMatvecWorkerOp || name == hostFP4IndexedMatvecWorkerOp ||
 			hasHostOffloadOp(g.ops[i].cond) || hasHostOffloadOp(g.ops[i].body) {
 			return true
 		}

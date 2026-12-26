@@ -1146,10 +1146,11 @@ func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionReque
 		)
 	} else {
 		var rewritten *pb.DefineFunctionRequest
+		hbmBudget, hostRAMBudget := s.resolveAcceleratorMemoryBytes(rs), s.resolveHostMemoryBytes(rs)
 		if pageSize := s.pagedKVPageSize.Load(); pageSize > 0 {
-			rewritten, rewrites, pagedPlan = rewriteDefineFunctionWithPagedKV(fwd, rs.device, activeRewriteRulesForDevice(rs.device, defaultRewriteRules), pageSize, s.resolveAcceleratorMemoryBytes(rs))
+			rewritten, rewrites, pagedPlan = rewriteDefineFunctionWithPagedKV(fwd, rs.device, activeRewriteRulesForDevice(rs.device, defaultRewriteRules), pageSize, hbmBudget, hostRAMBudget)
 		} else {
-			rewritten, rewrites = rewriteDefineFunctionForDevice(fwd, rs.device, s.resolveAcceleratorMemoryBytes(rs))
+			rewritten, rewrites = rewriteDefineFunctionForDevice(fwd, rs.device, hbmBudget, hostRAMBudget)
 		}
 		if len(rewrites) > 0 {
 			klog.FromContext(ctx).V(1).Info(

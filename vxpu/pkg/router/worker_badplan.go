@@ -230,6 +230,21 @@ func (s *Server) resolveAcceleratorMemoryBytes(rs resolvedWorkerSession) int64 {
 	return 0
 }
 
+func (s *Server) resolveHostMemoryBytes(rs resolvedWorkerSession) int64 {
+	if rs.endpoint != "" {
+		s.mu.RLock()
+		info := s.executors[rs.endpoint]
+		s.mu.RUnlock()
+		if ram := executorRAMBytes(&info); ram > 0 {
+			return ram
+		}
+	}
+	if m := s.resolveSessionMachine(rs); m != nil && m.RAMBytes > 0 {
+		return m.RAMBytes
+	}
+	return 0
+}
+
 func (s *Server) resolveRooflineHardware(rs resolvedWorkerSession) (string, RooflineHardware) {
 	m := s.resolveSessionMachine(rs)
 	if m == nil {

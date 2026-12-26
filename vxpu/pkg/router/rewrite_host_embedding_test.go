@@ -15,6 +15,7 @@
 package router
 
 import (
+	"slices"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -306,6 +307,103 @@ func TestRewriteHostMoEOffload(t *testing.T) {
 		wl := got.GetOps()[1].GetWhileLoop()
 		if ruleCount(sum, hostMoERuleName) != 1 || wl.GetBody().GetOps()[0].GetOp() != hostBF16IndexedMatvecWorkerOp || wl.GetLowering() != pb.WhileLoopLowering_WHILE_LOOP_LOWERING_SUBGRAPHS {
 			t.Fatalf("sum=%v op=%q lowering=%v", sum, wl.GetBody().GetOps()[0].GetOp(), wl.GetLowering())
+		}
+	})
+}
+
+func TestRewriteHostThreeTierPlacement(t *testing.T) {
+	const giB = int64(1) << 30
+	const (
+		tierDevice   = pb.BoundWeightTier_BOUND_WEIGHT_TIER_DEVICE
+		tierHostRAM  = pb.BoundWeightTier_BOUND_WEIGHT_TIER_HOST_RAM
+		tierHostMMap = pb.BoundWeightTier_BOUND_WEIGHT_TIER_HOST_MMAP
+	)
+	// Slots:
+	//   0=tok[1,2], 1=x[1,4096], 2=idx[1,4]
+	//   3=core(5GiB, dense), 4=bf16_moe(4GiB, E=64 -> score 16),
+	//   5=fp4_w(4GiB, E=256) + 6=fp4_s(256MiB, E=256) -> 4.25GiB, score 64,
+	//   7=engram(6GiB, V=262144 -> score 131072).
+	// Total = 19.25 GiB.
+	req := &pb.DefineFunctionRequest{
+		NumInputs:         3,
+		BoundInputHandles: []uint64{701, 702, 703, 704, 705},
+		Ops: []*pb.FunctionOp{
+			{Op: "aten.embedding.default", Args: []*pb.OpArg{slotArg(7), slotArg(0)}},
+			{Op: bf16IndexedMatvecWorkerOp, Args: []*pb.OpArg{slotArg(1), slotArg(4), slotArg(2)}},
+			{Op: fp4IndexedMatvecWorkerOp, Args: []*pb.OpArg{slotArg(1), slotArg(5), slotArg(6), slotArg(2)}},
+		},
+		OutputSlots: []uint32{8, 9, 10},
+		SlotMeta: []*pb.SlotMeta{
+			testSlotMeta("int64", 1, 2),
+			testSlotMeta("bfloat16", 1, 4096),
+			testSlotMeta("int64", 1, 4),
+			testSlotMeta("bfloat16", 65536, 40960),         // 5 GiB dense core
+			testSlotMeta("bfloat16", 64, 8192, 4096),       // 4 GiB BF16 MoE
+			testSlotMeta("uint8", 256, 8192, 2048),         // 4 GiB packed FP4 weight
+			testSlotMeta("float8_e8m0fnu", 256, 8192, 128), // 256 MiB FP4 scale
+			testSlotMeta("bfloat16", 262144, 12288),        // 6 GiB Engram table
+			testSlotMeta("bfloat16", 1, 2, 12288),
+			testSlotMeta("bfloat16", 1, 4, 8192),
+			testSlotMeta("bfloat16", 1, 4, 8192),
+		},
+	}
+
+	t.Run("ample_hbm_keeps_all_on_device", func(t *testing.T) {
+		got, sum := rewriteDefineFunctionForDevice(req, "cuda:0", 64*giB, 64*giB)
+		if len(sum) != 0 || got != req || len(got.GetBoundInputTiers()) != 0 {
+			t.Fatalf("ample HBM unexpectedly rewrote: sum=%v tiers=%v", sum, got.GetBoundInputTiers())
+		}
+	})
+
+	t.Run("tight_hbm_and_tight_ram_splits_three_tiers", func(t *testing.T) {
+		// HBM=12GiB (limit 10.2GiB): spills Engram(6) + FP4(4.25), leaving core(5)+BF16(4)=9GiB on DEVICE.
+		// RAM=8GiB (limit 6GiB, massive-sparse limit 4GiB): FP4(4.25)->HOST_RAM, Engram(6)->HOST_MMAP.
+		got, sum := rewriteDefineFunctionForDevice(req, "cuda:0", 12*giB, 8*giB)
+		wantTiers := []pb.BoundWeightTier{tierDevice, tierDevice, tierHostRAM, tierHostRAM, tierHostMMap}
+		if ruleCount(sum, hostEmbeddingRuleName) != 1 || ruleCount(sum, hostMoERuleName) != 1 ||
+			got.GetOps()[0].GetOp() != hostEmbeddingWorkerOp ||
+			got.GetOps()[1].GetOp() != bf16IndexedMatvecWorkerOp ||
+			got.GetOps()[2].GetOp() != hostFP4IndexedMatvecWorkerOp ||
+			!slices.Equal(got.GetBoundInputTiers(), wantTiers) {
+			t.Fatalf("12GiB/8GiB: sum=%v ops=(%q,%q,%q) tiers=%v want=%v",
+				sum, got.GetOps()[0].GetOp(), got.GetOps()[1].GetOp(), got.GetOps()[2].GetOp(),
+				got.GetBoundInputTiers(), wantTiers)
+		}
+
+		// Tighter HBM=8GiB (limit 6.8GiB) + RAM=8GiB (limit 6GiB):
+		// All 3 offloadable weights spill off DEVICE; hottest BF16(4) claims HOST_RAM,
+		// while colder FP4(4.25) and Engram(6) spill to HOST_MMAP.
+		gotAll, sumAll := rewriteDefineFunctionForDevice(req, "cuda:0", 8*giB, 8*giB)
+		wantAllTiers := []pb.BoundWeightTier{tierDevice, tierHostRAM, tierHostMMap, tierHostMMap, tierHostMMap}
+		if ruleCount(sumAll, hostEmbeddingRuleName) != 1 || ruleCount(sumAll, hostMoERuleName) != 2 ||
+			gotAll.GetOps()[0].GetOp() != hostEmbeddingWorkerOp ||
+			gotAll.GetOps()[1].GetOp() != hostBF16IndexedMatvecWorkerOp ||
+			gotAll.GetOps()[2].GetOp() != hostFP4IndexedMatvecWorkerOp ||
+			!slices.Equal(gotAll.GetBoundInputTiers(), wantAllTiers) {
+			t.Fatalf("8GiB/8GiB: sum=%v ops=(%q,%q,%q) tiers=%v want=%v",
+				sumAll, gotAll.GetOps()[0].GetOp(), gotAll.GetOps()[1].GetOp(), gotAll.GetOps()[2].GetOp(),
+				gotAll.GetBoundInputTiers(), wantAllTiers)
+		}
+	})
+
+	t.Run("tight_hbm_and_abundant_ram_places_offloads_in_host_ram", func(t *testing.T) {
+		// HBM=12GiB spills Engram(6) + FP4(4.25); RAM=64GiB (massive-sparse limit 32GiB) has ample headroom -> both HOST_RAM.
+		got, sum := rewriteDefineFunctionForDevice(req, "cuda:0", 12*giB, 64*giB)
+		wantTiers := []pb.BoundWeightTier{tierDevice, tierDevice, tierHostRAM, tierHostRAM, tierHostRAM}
+		if ruleCount(sum, hostEmbeddingRuleName) != 1 || ruleCount(sum, hostMoERuleName) != 1 ||
+			!slices.Equal(got.GetBoundInputTiers(), wantTiers) {
+			t.Fatalf("12GiB/64GiB: sum=%v tiers=%v want=%v", sum, got.GetBoundInputTiers(), wantTiers)
+		}
+	})
+
+	t.Run("fp4_scale_disqualification_keeps_pair_on_device", func(t *testing.T) {
+		disq := proto.CloneOf(req)
+		disq.OutputSlots = append(disq.OutputSlots, 6) // expose FP4 scale handle as output
+		got, sum := rewriteDefineFunctionForDevice(disq, "cuda:0", 8*giB, 64*giB)
+		wantTiers := []pb.BoundWeightTier{tierDevice, tierHostRAM, tierDevice, tierDevice, tierHostRAM}
+		if ruleCount(sum, hostMoERuleName) != 1 || got.GetOps()[2].GetOp() != fp4IndexedMatvecWorkerOp ||
+			!slices.Equal(got.GetBoundInputTiers(), wantTiers) {
+			t.Fatalf("disq FP4: sum=%v op2=%q tiers=%v want=%v", sum, got.GetOps()[2].GetOp(), got.GetBoundInputTiers(), wantTiers)
 		}
 	})
 }
