@@ -18,12 +18,15 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -770,6 +773,440 @@ func (g *TPSessionGroup) remapBatchOpsLocked(ops []*pb.BatchOp, rank int) error 
 		op.FreeHandles = g.freeHandlesLocked(op.GetFreeHandles(), rank)
 	}
 	return nil
+}
+
+func (g *TPSessionGroup) remapStreamOpLocked(op *pb.StreamRunOp, rank int) error {
+	if err := g.remapArgsLocked(op.GetArgs(), op.GetKwargs(), rank); err != nil {
+		return err
+	}
+	op.FreeHandles = g.freeHandlesLocked(op.GetFreeHandles(), rank)
+	return nil
+}
+
+func streamRequestID(req *pb.StreamRequest) uint64 {
+	if gt := req.GetGetTensor(); gt != nil {
+		return gt.GetRequestId()
+	}
+	return req.GetSync().GetRequestId()
+}
+
+type tpRankStreamEvent struct {
+	rank int
+	resp *pb.StreamResponse
+	err  error
+}
+
+func (g *TPSessionGroup) openRankStreams(ctx context.Context, cancel context.CancelFunc) ([]pb.TensorWorker_TensorStreamClient, string, *pb.StreamErrorReply, error) {
+	streams := make([]pb.TensorWorker_TensorStreamClient, len(g.ranks))
+	var device string
+	var wg sync.WaitGroup
+	var firstOnce sync.Once
+	var firstErrReply *pb.StreamErrorReply
+	var firstErr error
+	fail := func(rank int, er *pb.StreamErrorReply, err error) {
+		firstOnce.Do(func() {
+			if er != nil {
+				firstErrReply = proto.CloneOf(er)
+				firstErrReply.Message = fmt.Sprintf("tp rank %d: %s", rank, er.GetMessage())
+			} else {
+				firstErr = tpRankStatusError(rank, err)
+			}
+			cancel()
+		})
+	}
+	for r, rs := range g.ranks {
+		wg.Add(1)
+		go func(rank int, rs TPRankSession) {
+			defer wg.Done()
+			st, err := rs.Client.TensorStream(ctx)
+			if err != nil {
+				fail(rank, nil, err)
+				return
+			}
+			streams[rank] = st
+			if err := st.Send(&pb.StreamRequest{Frame: &pb.StreamRequest_OpenStream{OpenStream: &pb.StreamOpen{SessionId: rs.SessionID}}}); err != nil && !errors.Is(err, io.EOF) {
+				fail(rank, nil, err)
+				return
+			}
+			resp, err := st.Recv()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					err = status.Error(codes.Internal, "stream closed before stream_opened")
+				}
+				fail(rank, nil, err)
+				return
+			}
+			if er := resp.GetErrorReply(); er != nil {
+				fail(rank, er, nil)
+			} else if opened := resp.GetStreamOpened(); opened == nil {
+				fail(rank, nil, status.Error(codes.Internal, "expected stream_opened response"))
+			} else if rank == 0 {
+				device = opened.GetDevice()
+			}
+		}(r, rs)
+	}
+	wg.Wait()
+	if firstErrReply != nil || firstErr != nil {
+		for rank, st := range streams {
+			if st == nil {
+				continue
+			}
+			if err := st.CloseSend(); err != nil && !errors.Is(err, io.EOF) {
+				klog.FromContext(ctx).V(1).Info("Failed to close rolled-back TP rank stream", "session_id", g.sessionID, "rank", rank, "error", err)
+			}
+		}
+		return nil, "", firstErrReply, firstErr
+	}
+	return streams, device, nil, nil
+}
+
+func (g *TPSessionGroup) prepareStreamFrame(req *pb.StreamRequest) ([]*pb.StreamRequest, []uint64, bool, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return nil, nil, false, status.Errorf(codes.NotFound, "session %q not found", g.sessionID)
+	}
+	n := len(g.ranks)
+	reqs := make([]*pb.StreamRequest, n)
+	var drop []uint64
+	recordDrop := func(hs []uint64) {
+		for _, h := range hs {
+			if _, ok := g.tensorHandles[h]; ok {
+				drop = append(drop, h)
+			}
+		}
+	}
+	isBarrier := false
+	switch f := req.GetFrame().(type) {
+	case *pb.StreamRequest_OpenStream:
+		return nil, nil, false, status.Error(codes.InvalidArgument, "open_stream may only be sent as the first frame")
+	case *pb.StreamRequest_InternOp, *pb.StreamRequest_PutTensor:
+		for r := range n {
+			reqs[r] = req
+		}
+	case *pb.StreamRequest_Sync:
+		isBarrier = true
+		for r := range n {
+			reqs[r] = req
+		}
+	case *pb.StreamRequest_RunOp:
+		for r := range n {
+			rReq := proto.CloneOf(req)
+			if err := g.remapStreamOpLocked(rReq.GetRunOp(), r); err != nil {
+				return nil, nil, false, err
+			}
+			reqs[r] = rReq
+		}
+		recordDrop(f.RunOp.GetFreeHandles())
+	case *pb.StreamRequest_RunOpsBatch:
+		for r := range n {
+			rReq := proto.CloneOf(req)
+			batch := rReq.GetRunOpsBatch()
+			for _, op := range batch.GetOps() {
+				if err := g.remapStreamOpLocked(op, r); err != nil {
+					return nil, nil, false, err
+				}
+			}
+			batch.FreeHandles = g.freeHandlesLocked(batch.GetFreeHandles(), r)
+			reqs[r] = rReq
+		}
+		recordDrop(f.RunOpsBatch.GetFreeHandles())
+		for _, op := range f.RunOpsBatch.GetOps() {
+			recordDrop(op.GetFreeHandles())
+		}
+	case *pb.StreamRequest_FreeHandles:
+		for r := range n {
+			reqs[r] = &pb.StreamRequest{Frame: &pb.StreamRequest_FreeHandles{
+				FreeHandles: &pb.StreamFreeHandles{Handles: g.freeHandlesLocked(f.FreeHandles.GetHandles(), r)},
+			}}
+		}
+		recordDrop(f.FreeHandles.GetHandles())
+	case *pb.StreamRequest_CallFunction:
+		fn, ok := g.functions[f.CallFunction.GetFunctionHandle()]
+		if !ok {
+			return nil, nil, false, status.Errorf(codes.NotFound, "function handle %d not found", f.CallFunction.GetFunctionHandle())
+		}
+		for r := range n {
+			inputs, err := g.resolveHandlesLocked(f.CallFunction.GetInputHandles(), r)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			rReq := proto.CloneOf(req)
+			cf := rReq.GetCallFunction()
+			cf.FunctionHandle, cf.InputHandles, cf.FreeHandles = fn.rankHandles[r], inputs, g.freeHandlesLocked(cf.GetFreeHandles(), r)
+			reqs[r] = rReq
+		}
+		recordDrop(f.CallFunction.GetFreeHandles())
+	case *pb.StreamRequest_GetTensor:
+		isBarrier = true
+		h0, err := g.resolveHandleLocked(f.GetTensor.GetHandle(), 0)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		reqs[0] = &pb.StreamRequest{Frame: &pb.StreamRequest_GetTensor{
+			GetTensor: &pb.StreamGetTensor{RequestId: f.GetTensor.GetRequestId(), Handle: h0},
+		}}
+		syncReq := &pb.StreamRequest{Frame: &pb.StreamRequest_Sync{
+			Sync: &pb.StreamSync{RequestId: f.GetTensor.GetRequestId(), Wait: proto.Bool(true)},
+		}}
+		for r := 1; r < n; r++ {
+			reqs[r] = syncReq
+		}
+	default:
+		return nil, nil, false, status.Error(codes.InvalidArgument, "StreamRequest frame is required")
+	}
+	return reqs, drop, isBarrier, nil
+}
+
+type tpStreamProxy struct {
+	group        *TPSessionGroup
+	stream       grpc.BidiStreamingServer[pb.StreamRequest, pb.StreamResponse]
+	ctx          context.Context
+	cancel       context.CancelFunc
+	sendChs      []chan *pb.StreamRequest
+	acks         []chan struct{}
+	events       chan tpRankStreamEvent
+	asyncErrCh   chan error
+	localErrCh   chan *pb.StreamErrorReply
+	dropsMu      sync.Mutex
+	tailDrops    []uint64
+	barrierDrops [][]uint64
+}
+
+func (p *tpStreamProxy) recordAsyncErr(err error) {
+	select {
+	case p.asyncErrCh <- err:
+	default:
+	}
+	p.cancel()
+}
+
+func (p *tpStreamProxy) firstAsync(fallback error) error {
+	select {
+	case err := <-p.asyncErrCh:
+		return err
+	default:
+		return fallback
+	}
+}
+
+func (p *tpStreamProxy) queueDrops(drop []uint64, isBarrier bool) {
+	p.dropsMu.Lock()
+	if len(drop) > 0 {
+		p.tailDrops = append(p.tailDrops, drop...)
+	}
+	if isBarrier {
+		p.barrierDrops = append(p.barrierDrops, p.tailDrops)
+		p.tailDrops = nil
+	}
+	p.dropsMu.Unlock()
+}
+
+func (p *tpStreamProxy) commitBarrierDrops() {
+	p.dropsMu.Lock()
+	var drop []uint64
+	if len(p.barrierDrops) > 0 {
+		drop = p.barrierDrops[0]
+		p.barrierDrops = p.barrierDrops[1:]
+	}
+	p.dropsMu.Unlock()
+	p.group.dropHandles(drop, nil)
+}
+
+func (p *tpStreamProxy) commitRemainingDrops() {
+	p.dropsMu.Lock()
+	var drop []uint64
+	for _, batch := range p.barrierDrops {
+		drop = append(drop, batch...)
+	}
+	drop = append(drop, p.tailDrops...)
+	p.barrierDrops, p.tailDrops = nil, nil
+	p.dropsMu.Unlock()
+	p.group.dropHandles(drop, nil)
+}
+
+func (p *tpStreamProxy) startRankPumps(rankStreams []pb.TensorWorker_TensorStreamClient, wg *sync.WaitGroup) {
+	for r, rs := range rankStreams {
+		p.sendChs[r], p.acks[r] = make(chan *pb.StreamRequest, 64), make(chan struct{}, 1)
+		wg.Add(2)
+		go func(rank int, st pb.TensorWorker_TensorStreamClient, ch <-chan *pb.StreamRequest) {
+			defer wg.Done()
+			for {
+				select {
+				case <-p.ctx.Done():
+					return
+				case req, ok := <-ch:
+					if !ok {
+						if err := st.CloseSend(); err != nil && !errors.Is(err, io.EOF) {
+							p.recordAsyncErr(tpRankStatusError(rank, err))
+						}
+						return
+					}
+					if err := st.Send(req); err != nil {
+						if !errors.Is(err, io.EOF) {
+							p.recordAsyncErr(tpRankStatusError(rank, err))
+						}
+						return
+					}
+				}
+			}
+		}(r, rs, p.sendChs[r])
+		go func(rank int, st pb.TensorWorker_TensorStreamClient, ack <-chan struct{}) {
+			defer wg.Done()
+			for {
+				resp, err := st.Recv()
+				select {
+				case p.events <- tpRankStreamEvent{rank: rank, resp: resp, err: err}:
+				case <-p.ctx.Done():
+					return
+				}
+				if err != nil || resp.GetErrorReply() != nil {
+					return
+				}
+				select {
+				case <-ack:
+				case <-p.ctx.Done():
+					return
+				}
+			}
+		}(r, rs, p.acks[r])
+	}
+}
+
+func (p *tpStreamProxy) forwardClientFrames() {
+	closeSendChs := func() {
+		for _, ch := range p.sendChs {
+			close(ch)
+		}
+	}
+	for frameIdx := uint64(1); ; frameIdx++ {
+		req, err := p.stream.Recv()
+		if p.ctx.Err() != nil {
+			return
+		}
+		if errors.Is(err, io.EOF) {
+			closeSendChs()
+			return
+		}
+		if err != nil {
+			p.recordAsyncErr(err)
+			return
+		}
+		rankReqs, drop, isBarrier, err := p.group.prepareStreamFrame(req)
+		if err != nil {
+			st := status.Convert(err)
+			p.localErrCh <- &pb.StreamErrorReply{
+				RequestId: streamRequestID(req), FrameIndex: frameIdx,
+				Code: int32(st.Code()), Message: st.Message(),
+			}
+			closeSendChs()
+			return
+		}
+		p.queueDrops(drop, isBarrier)
+		for r, rReq := range rankReqs {
+			select {
+			case p.sendChs[r] <- rReq:
+			case <-p.ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+func (p *tpStreamProxy) collectReplies() error {
+	n := len(p.acks)
+	for {
+		replies := make([]*pb.StreamResponse, n)
+		eofCount := 0
+		for range n {
+			var ev tpRankStreamEvent
+			select {
+			case ev = <-p.events:
+			case <-p.ctx.Done():
+				return p.firstAsync(p.ctx.Err())
+			}
+			if errors.Is(ev.err, io.EOF) {
+				eofCount++
+				continue
+			}
+			if ev.err != nil {
+				return p.firstAsync(tpRankStatusError(ev.rank, ev.err))
+			}
+			if er := ev.resp.GetErrorReply(); er != nil {
+				reply := proto.CloneOf(ev.resp)
+				reply.GetErrorReply().Message = fmt.Sprintf("tp rank %d: %s", ev.rank, er.GetMessage())
+				return p.stream.Send(reply)
+			}
+			if ev.resp.GetGetTensorReply() == nil && ev.resp.GetSyncReply() == nil {
+				return status.Errorf(codes.Internal, "tp rank %d: unexpected stream response", ev.rank)
+			}
+			replies[ev.rank] = ev.resp
+		}
+		if eofCount == n {
+			select {
+			case er := <-p.localErrCh:
+				return p.stream.Send(&pb.StreamResponse{Frame: &pb.StreamResponse_ErrorReply{ErrorReply: er}})
+			default:
+			}
+			if err := p.firstAsync(nil); err != nil {
+				return err
+			}
+			p.commitRemainingDrops()
+			return nil
+		}
+		if eofCount > 0 {
+			return status.Errorf(codes.Internal, "tp rank %d: stream closed unexpectedly", slices.Index(replies, nil))
+		}
+		p.commitBarrierDrops()
+		if err := p.stream.Send(replies[0]); err != nil {
+			return err
+		}
+		for _, ack := range p.acks {
+			ack <- struct{}{}
+		}
+	}
+}
+
+// serveTensorStream fans a bidirectional TensorStream out across every rank
+// session in this group after the caller consumes frame 0 (StreamOpen).
+func (g *TPSessionGroup) serveTensorStream(stream grpc.BidiStreamingServer[pb.StreamRequest, pb.StreamResponse]) error {
+	if err := g.checkOpen(); err != nil {
+		st := status.Convert(err)
+		return sendStreamErrorReply(stream, 0, st.Code(), st.Message())
+	}
+	rankCtx, cancelRanks := context.WithCancel(stream.Context())
+	defer cancelRanks()
+
+	rankStreams, device, openErrReply, openErr := g.openRankStreams(rankCtx, cancelRanks)
+	if openErrReply != nil {
+		return stream.Send(&pb.StreamResponse{Frame: &pb.StreamResponse_ErrorReply{ErrorReply: openErrReply}})
+	}
+	if openErr != nil {
+		return openErr
+	}
+	if device == "" {
+		device = g.device
+	}
+	if err := stream.Send(&pb.StreamResponse{
+		Frame: &pb.StreamResponse_StreamOpened{StreamOpened: &pb.StreamOpened{SessionId: g.sessionID, Device: device}},
+	}); err != nil {
+		return err
+	}
+
+	n := len(rankStreams)
+	proxy := &tpStreamProxy{
+		group: g, stream: stream, ctx: rankCtx, cancel: cancelRanks,
+		sendChs: make([]chan *pb.StreamRequest, n), acks: make([]chan struct{}, n),
+		events: make(chan tpRankStreamEvent, n), asyncErrCh: make(chan error, 1), localErrCh: make(chan *pb.StreamErrorReply, 1),
+	}
+	var wg sync.WaitGroup
+	defer func() {
+		cancelRanks()
+		wg.Wait()
+	}()
+	proxy.startRankPumps(rankStreams, &wg)
+	go proxy.forwardClientFrames()
+	return proxy.collectReplies()
 }
 
 func collectResultHandles(results ...*pb.OpResult) []uint64 {

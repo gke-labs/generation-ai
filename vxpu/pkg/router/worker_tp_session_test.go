@@ -419,6 +419,10 @@ type mockTPRankServer struct {
 	createDev, tpRank, tpWorldSize string
 	onCreate                       func(context.Context) error
 	onClose                        func(context.Context) error
+	onStreamOpen                   func(context.Context) error
+	onStreamFrame                  func(context.Context, uint64, *pb.StreamRequest) *pb.StreamErrorReply
+	onStreamExit                   func()
+	streamFrames                   []*pb.StreamRequest
 }
 
 func (s *mockTPRankServer) setOnCreate(fn func(context.Context) error) {
@@ -430,6 +434,16 @@ func (s *mockTPRankServer) setOnCreate(fn func(context.Context) error) {
 func (s *mockTPRankServer) setOnClose(fn func(context.Context) error) {
 	s.rank.mu.Lock()
 	s.onClose = fn
+	s.rank.mu.Unlock()
+}
+
+func (s *mockTPRankServer) setStreamHooks(
+	onOpen func(context.Context) error,
+	onFrame func(context.Context, uint64, *pb.StreamRequest) *pb.StreamErrorReply,
+	onExit func(),
+) {
+	s.rank.mu.Lock()
+	s.onStreamOpen, s.onStreamFrame, s.onStreamExit = onOpen, onFrame, onExit
 	s.rank.mu.Unlock()
 }
 
@@ -463,6 +477,9 @@ func (s *mockTPRankServer) CreateSession(ctx context.Context, req *pb.CreateSess
 func (s *mockTPRankServer) PutTensor(c context.Context, r *pb.PutTensorRequest) (*pb.PutTensorResponse, error) {
 	return s.rank.PutTensor(c, r)
 }
+func (s *mockTPRankServer) GetTensor(c context.Context, r *pb.GetTensorRequest) (*pb.GetTensorResponse, error) {
+	return s.rank.GetTensor(c, r)
+}
 func (s *mockTPRankServer) RunOps(c context.Context, r *pb.RunOpsRequest) (*pb.RunOpsResponse, error) {
 	return s.rank.RunOps(c, r)
 }
@@ -485,6 +502,141 @@ func (s *mockTPRankServer) CloseSession(c context.Context, r *pb.CloseSessionReq
 		}
 	}
 	return s.rank.CloseSession(c, r)
+}
+
+func (s *mockTPRankServer) TensorStream(stream grpc.BidiStreamingServer[pb.StreamRequest, pb.StreamResponse]) error {
+	s.rank.mu.Lock()
+	onOpen, onFrame, onExit := s.onStreamOpen, s.onStreamFrame, s.onStreamExit
+	s.rank.mu.Unlock()
+	if onExit != nil {
+		defer onExit()
+	}
+	sendErr := func(frame, reqID uint64, code codes.Code, msg string) error {
+		return stream.Send(&pb.StreamResponse{Frame: &pb.StreamResponse_ErrorReply{
+			ErrorReply: &pb.StreamErrorReply{RequestId: reqID, FrameIndex: frame, Code: int32(code), Message: msg},
+		}})
+	}
+	first, err := stream.Recv()
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if onOpen != nil {
+		if err := onOpen(stream.Context()); err != nil {
+			return err
+		}
+	}
+	if sid := first.GetOpenStream().GetSessionId(); sid != s.rank.sid {
+		return sendErr(0, 0, codes.NotFound, "unexpected session "+sid)
+	}
+	if err := stream.Send(&pb.StreamResponse{Frame: &pb.StreamResponse_StreamOpened{
+		StreamOpened: &pb.StreamOpened{SessionId: s.rank.sid, Device: s.device},
+	}}); err != nil {
+		return err
+	}
+	freeLocked := func(hs []uint64) {
+		for _, h := range hs {
+			delete(s.rank.tensors, h)
+			s.rank.freedT = append(s.rank.freedT, h)
+		}
+	}
+	runOpLocked := func(op *pb.StreamRunOp) bool {
+		freeLocked(op.GetFreeHandles())
+		for _, a := range op.GetArgs() {
+			if h := a.GetTensorHandle(); h != 0 {
+				if _, ok := s.rank.tensors[h]; !ok {
+					return false
+				}
+			}
+		}
+		for _, out := range op.GetOutputHandles() {
+			s.rank.tensors[out] = []int64{4, 6}
+		}
+		return true
+	}
+	for frameIdx := uint64(1); ; frameIdx++ {
+		req, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		s.rank.mu.Lock()
+		s.streamFrames = append(s.streamFrames, proto.CloneOf(req))
+		s.rank.mu.Unlock()
+		if onFrame != nil {
+			if er := onFrame(stream.Context(), frameIdx, req); er != nil {
+				return stream.Send(&pb.StreamResponse{Frame: &pb.StreamResponse_ErrorReply{ErrorReply: er}})
+			}
+		}
+		s.rank.mu.Lock()
+		var reply *pb.StreamResponse
+		errCode, errReqID, errMsg := codes.OK, uint64(0), ""
+		switch f := req.GetFrame().(type) {
+		case *pb.StreamRequest_InternOp:
+		case *pb.StreamRequest_PutTensor:
+			s.rank.tensors[f.PutTensor.GetHandle()] = slices.Clone(f.PutTensor.GetShape())
+		case *pb.StreamRequest_RunOp:
+			if !runOpLocked(f.RunOp) {
+				errCode, errMsg = codes.NotFound, "missing tensor handle"
+			}
+		case *pb.StreamRequest_RunOpsBatch:
+			for _, op := range f.RunOpsBatch.GetOps() {
+				if !runOpLocked(op) {
+					errCode, errMsg = codes.NotFound, "missing tensor handle"
+					break
+				}
+			}
+			freeLocked(f.RunOpsBatch.GetFreeHandles())
+		case *pb.StreamRequest_CallFunction:
+			_, ok := s.rank.funcs[f.CallFunction.GetFunctionHandle()]
+			for _, h := range f.CallFunction.GetInputHandles() {
+				if _, exists := s.rank.tensors[h]; !exists {
+					ok = false
+				}
+			}
+			if !ok {
+				errCode, errMsg = codes.NotFound, "missing function or input handle"
+			} else {
+				for _, out := range f.CallFunction.GetOutputHandles() {
+					s.rank.tensors[out] = []int64{4, 6}
+				}
+				freeLocked(f.CallFunction.GetFreeHandles())
+			}
+		case *pb.StreamRequest_FreeHandles:
+			freeLocked(f.FreeHandles.GetHandles())
+		case *pb.StreamRequest_GetTensor:
+			errReqID = f.GetTensor.GetRequestId()
+			if shape, ok := s.rank.tensors[f.GetTensor.GetHandle()]; !ok {
+				errCode, errMsg = codes.NotFound, "tensor not found"
+			} else {
+				reply = &pb.StreamResponse{Frame: &pb.StreamResponse_GetTensorReply{
+					GetTensorReply: &pb.StreamGetTensorReply{
+						RequestId: errReqID,
+						Tensor:    &pb.TensorMeta{Handle: f.GetTensor.GetHandle(), Shape: slices.Clone(shape), Dtype: "float32"},
+						Data:      []byte(s.rank.sid),
+					},
+				}}
+			}
+		case *pb.StreamRequest_Sync:
+			s.rank.syncs++
+			reply = &pb.StreamResponse{Frame: &pb.StreamResponse_SyncReply{
+				SyncReply: &pb.StreamSyncReply{RequestId: f.Sync.GetRequestId()},
+			}}
+		}
+		s.rank.mu.Unlock()
+		if errCode != codes.OK {
+			return sendErr(frameIdx, errReqID, errCode, errMsg)
+		}
+		if reply != nil {
+			if err := stream.Send(reply); err != nil {
+				return err
+			}
+		}
+	}
 }
 
 func TestCreateSessionTP(t *testing.T) {
@@ -734,64 +886,24 @@ func TestTPSessionGroup_PostTPDeviceFusionAndShardingLogs(t *testing.T) {
 	}
 }
 
-func TestTPSessionGroup_TensorStreamUnimplemented(t *testing.T) {
+func TestTPSessionGroup_TensorStream(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
+	r0 := &mockTPRankServer{rank: newMockTPRank("r0-stream", 10), device: "cuda:0"}
+	r1 := &mockTPRankServer{rank: newMockTPRank("r1-stream", 200), device: "cuda:1"}
+	addr0, addr1 := startFakeWorkerServer(t, r0), startFakeWorkerServer(t, r1)
 	srv := NewServer(nil, "", "", "")
-	r0, r1 := newMockTPRank("r0-stream", 10), newMockTPRank("r1-stream", 200)
-	const sid = "tp-stream-1"
-	group, err := NewTPSessionGroup(sid, []TPRankSession{
-		{Client: r0, SessionID: "r0-stream"},
-		{Client: r1, SessionID: "r1-stream"},
-	}, "", false)
-	if err != nil {
-		t.Fatalf("NewTPSessionGroup: %v", err)
-	}
-	if err := srv.RegisterTPSession(group); err != nil {
-		t.Fatalf("RegisterTPSession: %v", err)
-	}
-
-	// Register a second TP session with a colon to verify TensorStream checks
-	// tpSessions before parsing serving session IDs.
-	const colonSID = "tp:stream-2"
-	closedDirectly, err := NewTPSessionGroup(colonSID, []TPRankSession{
-		{Client: newMockTPRank("c0", 10), SessionID: "c0"},
-		{Client: newMockTPRank("c1", 200), SessionID: "c1"},
-	}, "", false)
-	if err != nil {
-		t.Fatalf("NewTPSessionGroup(colon): %v", err)
-	}
-	if err := srv.RegisterTPSession(closedDirectly); err != nil {
-		t.Fatalf("RegisterTPSession(colon): %v", err)
-	}
-
+	srv.UseExternalExecutors(ctx, []string{addr0, addr1})
 	client := startRouterGRPC(t, srv)
 
-	openStream := func(sessionID string) pb.TensorWorker_TensorStreamClient {
-		t.Helper()
-		stream, err := client.TensorStream(ctx)
-		if err != nil {
-			t.Fatalf("TensorStream(%q): %v", sessionID, err)
-		}
-		if err := stream.Send(&pb.StreamRequest{
-			Frame: &pb.StreamRequest_OpenStream{OpenStream: &pb.StreamOpen{SessionId: sessionID}},
-		}); err != nil {
-			t.Fatalf("Send(OpenStream %q): %v", sessionID, err)
-		}
-		return stream
+	sess, err := client.CreateSession(ctx, &pb.CreateSessionRequest{Device: "cuda:tp=2"})
+	if err != nil {
+		t.Fatalf("CreateSession(cuda:tp=2): %v", err)
 	}
+	sid := sess.GetSessionId()
 
-	// Active TP sessions return gRPC Unimplemented so clients fall back to unary RPCs.
-	for _, id := range []string{sid, colonSID} {
-		stream := openStream(id)
-		resp, err := stream.Recv()
-		if status.Code(err) != codes.Unimplemented {
-			t.Fatalf("TensorStream(%q) Recv = (%v, %v), want gRPC Unimplemented", id, resp, err)
-		}
-	}
-
-	// Unary RPCs succeed cleanly over gRPC on the same TP session after fallback.
+	// Seed server-allocated tensors (r0: 11..15, r1: 201..205) and a sharded function.
 	put := func(shape ...int64) uint64 {
 		t.Helper()
 		resp, err := client.PutTensor(ctx, &pb.PutTensorRequest{SessionId: sid, Shape: shape, Dtype: "float32"})
@@ -800,53 +912,270 @@ func TestTPSessionGroup_TensorStreamUnimplemented(t *testing.T) {
 		}
 		return resp.GetTensor().GetHandle()
 	}
-	hWU, hWD, hBD := put(8, 6), put(6, 8), put(6)
-	runResp, err := client.RunOp(ctx, &pb.RunOpRequest{SessionId: sid, Op: "aten.zeros.default"})
-	if err != nil {
-		t.Fatalf("RunOp: %v", err)
-	}
-	hX := runResp.GetResult().GetTensor().GetHandle()
+	hX, hKeep, hWU, hWD, hBD := put(4, 6), put(4, 6), put(8, 6), put(6, 8), put(6)
 	defReq := testTPMLPGraph(t, []uint64{hWU, hWD, hBD})
 	defReq.SessionId = sid
 	defResp, err := client.DefineFunction(ctx, defReq)
 	if err != nil {
 		t.Fatalf("DefineFunction: %v", err)
 	}
-	callResp, err := client.CallFunction(ctx, &pb.CallFunctionRequest{
-		SessionId:    sid,
-		Handle:       defResp.GetHandle(),
-		InputHandles: []uint64{hX},
-	})
-	if err != nil || len(callResp.GetOutputs()) != 1 {
-		t.Fatalf("CallFunction = (%v, %v), want 1 output", callResp, err)
-	}
-	if _, err := client.GetTensor(ctx, &pb.GetTensorRequest{
-		SessionId: sid,
-		Handle:    callResp.GetOutputs()[0].GetHandle(),
-	}); err != nil {
-		t.Fatalf("GetTensor: %v", err)
-	}
-	if _, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sid}); err != nil {
-		t.Fatalf("CloseSession: %v", err)
+
+	openStream := func(t *testing.T, sessionID string) pb.TensorWorker_TensorStreamClient {
+		t.Helper()
+		st, err := client.TensorStream(ctx)
+		if err != nil {
+			t.Fatalf("TensorStream(%q): %v", sessionID, err)
+		}
+		if err := st.Send(&pb.StreamRequest{
+			Frame: &pb.StreamRequest_OpenStream{OpenStream: &pb.StreamOpen{SessionId: sessionID}},
+		}); err != nil {
+			t.Fatalf("Send(OpenStream %q): %v", sessionID, err)
+		}
+		return st
 	}
 
-	// Both Server.CloseSession and direct TPSessionGroup.CloseSession cause
-	// subsequent TensorStream opens to return a frame-0 NotFound ErrorReply.
-	if _, err := closedDirectly.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: colonSID}); err != nil {
-		t.Fatalf("closedDirectly.CloseSession: %v", err)
-	}
-	for _, id := range []string{sid, colonSID} {
-		stream := openStream(id)
-		resp, err := stream.Recv()
-		if err != nil {
-			t.Fatalf("TensorStream(%q after close) Recv err = %v, want ErrorReply", id, err)
+	t.Run("PipelinedFanOutAndHandleRemapping", func(t *testing.T) {
+		st := openStream(t, sid)
+		openedResp, err := st.Recv()
+		if err != nil || openedResp.GetStreamOpened().GetSessionId() != sid || openedResp.GetStreamOpened().GetDevice() != "cuda:0" {
+			t.Fatalf("StreamOpened = (%v, %v), want session=%q device=cuda:0", openedResp, err, sid)
 		}
-		er := resp.GetErrorReply()
-		if er == nil || codes.Code(er.GetCode()) != codes.NotFound || er.GetFrameIndex() != 0 {
-			t.Fatalf("TensorStream(%q after close) ErrorReply = %v, want NotFound at frame 0", id, resp)
+		const (
+			hClientIn = tpClientHandleMin + 1
+			hOpOut    = tpClientHandleMin + 2
+			hBatchOut = tpClientHandleMin + 3
+			hFnOut    = tpClientHandleMin + 4
+		)
+		for _, f := range []*pb.StreamRequest{
+			{Frame: &pb.StreamRequest_InternOp{InternOp: &pb.StreamInternOp{OpId: 1, OpName: "aten.add.Tensor"}}},
+			{Frame: &pb.StreamRequest_PutTensor{PutTensor: &pb.StreamPutTensor{Handle: hClientIn, Shape: []int64{4, 6}, Dtype: "float32"}}},
+			{Frame: &pb.StreamRequest_RunOp{RunOp: &pb.StreamRunOp{
+				Target:        &pb.StreamRunOp_OpId{OpId: 1},
+				Args:          []*pb.OpArg{{Kind: &pb.OpArg_TensorHandle{TensorHandle: hX}}, {Kind: &pb.OpArg_TensorHandle{TensorHandle: hClientIn}}},
+				OutputHandles: []uint64{hOpOut},
+			}}},
+			{Frame: &pb.StreamRequest_RunOpsBatch{RunOpsBatch: &pb.StreamRunOpsBatch{
+				Ops: []*pb.StreamRunOp{{
+					Target:        &pb.StreamRunOp_Op{Op: "aten.relu.default"},
+					Args:          []*pb.OpArg{{Kind: &pb.OpArg_TensorHandle{TensorHandle: hOpOut}}},
+					OutputHandles: []uint64{hBatchOut},
+				}},
+			}}},
+			{Frame: &pb.StreamRequest_CallFunction{CallFunction: &pb.StreamCallFunction{
+				FunctionHandle: defResp.GetHandle(),
+				InputHandles:   []uint64{hBatchOut},
+				OutputHandles:  []uint64{hFnOut},
+				FreeHandles:    []uint64{hOpOut},
+			}}},
+			// Include unknown server handle 202 (live on rank 1 as hKeep) to verify handle isolation.
+			{Frame: &pb.StreamRequest_FreeHandles{FreeHandles: &pb.StreamFreeHandles{Handles: []uint64{hClientIn, 202}}}},
+			{Frame: &pb.StreamRequest_GetTensor{GetTensor: &pb.StreamGetTensor{RequestId: 41, Handle: hFnOut}}},
+			{Frame: &pb.StreamRequest_Sync{Sync: &pb.StreamSync{RequestId: 42, Wait: proto.Bool(true)}}},
+		} {
+			if err := st.Send(f); err != nil {
+				t.Fatalf("Send(%T): %v", f.GetFrame(), err)
+			}
 		}
-		if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
-			t.Fatalf("TensorStream(%q after close) trailing Recv err = %v, want EOF", id, err)
+		if err := st.CloseSend(); err != nil {
+			t.Fatalf("CloseSend: %v", err)
 		}
-	}
+		getResp, err := st.Recv()
+		if err != nil || getResp.GetGetTensorReply().GetRequestId() != 41 || string(getResp.GetGetTensorReply().GetData()) != "r0-stream" {
+			t.Fatalf("GetTensorReply = (%v, %v), want req_id=41 data=r0-stream", getResp, err)
+		}
+		syncResp, err := st.Recv()
+		if err != nil || syncResp.GetSyncReply().GetRequestId() != 42 {
+			t.Fatalf("SyncReply = (%v, %v), want req_id=42", syncResp, err)
+		}
+		if _, err := st.Recv(); !errors.Is(err, io.EOF) {
+			t.Fatalf("trailing Recv err = %v, want EOF", err)
+		}
+		if got0, got1 := r0.streamFrames[2].GetRunOp().GetArgs()[0].GetTensorHandle(), r1.streamFrames[2].GetRunOp().GetArgs()[0].GetTensorHandle(); got0 != 11 || got1 != 201 {
+			t.Fatalf("RunOp remapped input handles = (%d, %d), want (11, 201)", got0, got1)
+		}
+		if fn0, fn1 := r0.streamFrames[4].GetCallFunction().GetFunctionHandle(), r1.streamFrames[4].GetCallFunction().GetFunctionHandle(); fn0 != 11 || fn1 != 201 {
+			t.Fatalf("CallFunction remapped handles = (%d, %d), want (11, 201)", fn0, fn1)
+		}
+		if r1.streamFrames[6].GetSync().GetRequestId() != 41 || r0.rank.syncs != 1 || r1.rank.syncs != 2 {
+			t.Fatalf("barrier mismatch: r1 frame6=%v syncs=(%d,%d)", r1.streamFrames[6], r0.rank.syncs, r1.rank.syncs)
+		}
+		if _, ok := r1.rank.tensors[202]; !ok {
+			t.Fatalf("unknown server handle 202 in FreeHandles deleted live rank-1 tensor for %d", hKeep)
+		}
+	})
+
+	t.Run("DeferredHandleDrops", func(t *testing.T) {
+		hConfirmed, hUnconfirmed, hEOFDrop := put(4, 6), put(4, 6), put(4, 6)
+		failCall := func(_ context.Context, idx uint64, req *pb.StreamRequest) *pb.StreamErrorReply {
+			if req.GetCallFunction() != nil {
+				return &pb.StreamErrorReply{FrameIndex: idx, Code: int32(codes.FailedPrecondition), Message: "call failed"}
+			}
+			return nil
+		}
+		r0.setStreamHooks(nil, failCall, nil)
+		r1.setStreamHooks(nil, failCall, nil)
+		t.Cleanup(func() {
+			r0.setStreamHooks(nil, nil, nil)
+			r1.setStreamHooks(nil, nil, nil)
+		})
+
+		st := openStream(t, sid)
+		if _, err := st.Recv(); err != nil {
+			t.Fatalf("StreamOpened: %v", err)
+		}
+		for _, f := range []*pb.StreamRequest{
+			{Frame: &pb.StreamRequest_FreeHandles{FreeHandles: &pb.StreamFreeHandles{Handles: []uint64{hConfirmed}}}},
+			{Frame: &pb.StreamRequest_Sync{Sync: &pb.StreamSync{RequestId: 51}}},
+			{Frame: &pb.StreamRequest_CallFunction{CallFunction: &pb.StreamCallFunction{
+				FunctionHandle: defResp.GetHandle(),
+				InputHandles:   []uint64{hX},
+				OutputHandles:  []uint64{tpClientHandleMin + 99},
+				FreeHandles:    []uint64{hUnconfirmed},
+			}}},
+			{Frame: &pb.StreamRequest_Sync{Sync: &pb.StreamSync{RequestId: 52}}},
+		} {
+			if err := st.Send(f); err != nil {
+				t.Fatalf("Send(%T): %v", f.GetFrame(), err)
+			}
+		}
+		if resp, err := st.Recv(); err != nil || resp.GetSyncReply().GetRequestId() != 51 {
+			t.Fatalf("first barrier = (%v, %v), want SyncReply(51)", resp, err)
+		}
+		if resp, err := st.Recv(); err != nil || codes.Code(resp.GetErrorReply().GetCode()) != codes.FailedPrecondition || resp.GetErrorReply().GetFrameIndex() != 3 {
+			t.Fatalf("failed call reply = (%v, %v), want FailedPrecondition at frame 3", resp, err)
+		}
+		if _, err := st.Recv(); !errors.Is(err, io.EOF) {
+			t.Fatalf("trailing Recv err = %v, want EOF", err)
+		}
+		r0.setStreamHooks(nil, nil, nil)
+		r1.setStreamHooks(nil, nil, nil)
+
+		if _, err := client.GetTensor(ctx, &pb.GetTensorRequest{SessionId: sid, Handle: hConfirmed}); status.Code(err) != codes.NotFound {
+			t.Fatalf("GetTensor(hConfirmed) err = %v, want NotFound", err)
+		}
+		if _, err := client.GetTensor(ctx, &pb.GetTensorRequest{SessionId: sid, Handle: hUnconfirmed}); err != nil {
+			t.Fatalf("GetTensor(hUnconfirmed) after failed stream err = %v, want nil", err)
+		}
+		// Verify hUnconfirmed remains usable on a new TensorStream and clean EOF commits pending drops.
+		st2 := openStream(t, sid)
+		if _, err := st2.Recv(); err != nil {
+			t.Fatalf("st2 StreamOpened: %v", err)
+		}
+		if err := st2.Send(&pb.StreamRequest{Frame: &pb.StreamRequest_GetTensor{
+			GetTensor: &pb.StreamGetTensor{RequestId: 53, Handle: hUnconfirmed},
+		}}); err != nil {
+			t.Fatalf("Send(GetTensor hUnconfirmed): %v", err)
+		}
+		if err := st2.Send(&pb.StreamRequest{Frame: &pb.StreamRequest_FreeHandles{
+			FreeHandles: &pb.StreamFreeHandles{Handles: []uint64{hEOFDrop}},
+		}}); err != nil {
+			t.Fatalf("Send(FreeHandles hEOFDrop): %v", err)
+		}
+		if err := st2.CloseSend(); err != nil {
+			t.Fatalf("st2 CloseSend: %v", err)
+		}
+		if resp, err := st2.Recv(); err != nil || resp.GetGetTensorReply().GetRequestId() != 53 {
+			t.Fatalf("st2 GetTensor(hUnconfirmed) = (%v, %v), want req_id=53", resp, err)
+		}
+		if _, err := st2.Recv(); !errors.Is(err, io.EOF) {
+			t.Fatalf("st2 trailing Recv err = %v, want EOF", err)
+		}
+		if _, err := client.GetTensor(ctx, &pb.GetTensorRequest{SessionId: sid, Handle: hEOFDrop}); status.Code(err) != codes.NotFound {
+			t.Fatalf("GetTensor(hEOFDrop after clean EOF) err = %v, want NotFound", err)
+		}
+	})
+
+	t.Run("OpenRollback", func(t *testing.T) {
+		r0Opened, r0Exited := make(chan struct{}), make(chan struct{})
+		r0.setStreamHooks(func(context.Context) error { close(r0Opened); return nil }, nil, func() { close(r0Exited) })
+		r1.setStreamHooks(func(context.Context) error { <-r0Opened; return status.Error(codes.Unavailable, "rank1 down") }, nil, nil)
+		t.Cleanup(func() {
+			r0.setStreamHooks(nil, nil, nil)
+			r1.setStreamHooks(nil, nil, nil)
+		})
+		failOpen := openStream(t, sid)
+		if _, err := failOpen.Recv(); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "tp rank 1") {
+			t.Fatalf("open rollback err = %v, want Unavailable from tp rank 1", err)
+		}
+		<-r0Exited
+	})
+
+	t.Run("RankErrorCancelsHungSibling", func(t *testing.T) {
+		r0ErrExited := make(chan struct{})
+		r0.setStreamHooks(nil, func(c context.Context, _ uint64, req *pb.StreamRequest) *pb.StreamErrorReply {
+			if req.GetSync() != nil {
+				<-c.Done()
+			}
+			return nil
+		}, func() { close(r0ErrExited) })
+		r1.setStreamHooks(nil, func(_ context.Context, idx uint64, req *pb.StreamRequest) *pb.StreamErrorReply {
+			if req.GetRunOp() != nil {
+				return &pb.StreamErrorReply{FrameIndex: idx, Code: int32(codes.Internal), Message: "rank1 boom"}
+			}
+			return nil
+		}, nil)
+		t.Cleanup(func() {
+			r0.setStreamHooks(nil, nil, nil)
+			r1.setStreamHooks(nil, nil, nil)
+		})
+		errStream := openStream(t, sid)
+		if _, err := errStream.Recv(); err != nil {
+			t.Fatalf("errStream StreamOpened: %v", err)
+		}
+		_ = errStream.Send(&pb.StreamRequest{Frame: &pb.StreamRequest_RunOp{RunOp: &pb.StreamRunOp{
+			Target: &pb.StreamRunOp_Op{Op: "aten.zeros.default"},
+		}}})
+		_ = errStream.Send(&pb.StreamRequest{Frame: &pb.StreamRequest_Sync{Sync: &pb.StreamSync{RequestId: 99}}})
+		errResp, err := errStream.Recv()
+		er := errResp.GetErrorReply()
+		if err != nil || er == nil || er.GetFrameIndex() != 1 || codes.Code(er.GetCode()) != codes.Internal || !strings.Contains(er.GetMessage(), "tp rank 1: rank1 boom") {
+			t.Fatalf("rank error reply = (%v, %v), want Internal frame 1 from tp rank 1", errResp, err)
+		}
+		if _, err := errStream.Recv(); !errors.Is(err, io.EOF) {
+			t.Fatalf("rank error trailing Recv err = %v, want EOF", err)
+		}
+		<-r0ErrExited
+	})
+
+	t.Run("RouterHandleLookupError", func(t *testing.T) {
+		badSt := openStream(t, sid)
+		if _, err := badSt.Recv(); err != nil {
+			t.Fatalf("badSt StreamOpened: %v", err)
+		}
+		_ = badSt.Send(&pb.StreamRequest{Frame: &pb.StreamRequest_GetTensor{GetTensor: &pb.StreamGetTensor{RequestId: 77, Handle: 202}}})
+		badResp, err := badSt.Recv()
+		if er := badResp.GetErrorReply(); err != nil || er == nil || codes.Code(er.GetCode()) != codes.NotFound || er.GetFrameIndex() != 1 || er.GetRequestId() != 77 {
+			t.Fatalf("unknown handle GetTensor = (%v, %v), want NotFound frame 1 req_id 77", badResp, err)
+		}
+		if _, err := badSt.Recv(); !errors.Is(err, io.EOF) {
+			t.Fatalf("badSt trailing Recv err = %v, want EOF", err)
+		}
+	})
+
+	t.Run("ClosedSessions", func(t *testing.T) {
+		const colonSID = "tp:stream-closed"
+		closedDirectly, err := NewTPSessionGroup(colonSID, []TPRankSession{
+			{Client: newMockTPRank("c0", 10), SessionID: "c0"},
+			{Client: newMockTPRank("c1", 200), SessionID: "c1"},
+		}, "", false)
+		if err != nil || srv.RegisterTPSession(closedDirectly) != nil {
+			t.Fatalf("register colon TP session: %v", err)
+		}
+		if _, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sid}); err != nil {
+			t.Fatalf("CloseSession: %v", err)
+		}
+		if _, err := closedDirectly.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: colonSID}); err != nil {
+			t.Fatalf("closedDirectly.CloseSession: %v", err)
+		}
+		for _, id := range []string{sid, colonSID} {
+			closedSt := openStream(t, id)
+			resp, err := closedSt.Recv()
+			if err != nil || codes.Code(resp.GetErrorReply().GetCode()) != codes.NotFound || resp.GetErrorReply().GetFrameIndex() != 0 {
+				t.Fatalf("TensorStream(%q after close) = (%v, %v), want NotFound at frame 0", id, resp, err)
+			}
+			if _, err := closedSt.Recv(); !errors.Is(err, io.EOF) {
+				t.Fatalf("TensorStream(%q after close) trailing Recv err = %v, want EOF", id, err)
+			}
+		}
+	})
 }
