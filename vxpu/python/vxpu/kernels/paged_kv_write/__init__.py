@@ -27,30 +27,34 @@ def validate_paged_kv_write_args(
     v_pool: torch.Tensor,
     block_table: torch.Tensor,
     cache_position: torch.Tensor,
+    *,
+    layer_idx: int | None = None,
 ) -> tuple[int, int, int, int, int, int, int]:
     """Validates tensor ranks, dtypes, devices, and shapes for vxpu::paged_kv_write.
 
-    Expects k and v [B, Hkv, M, D], k_pool and v_pool [num_pages, Hkv, page_size, D],
+    Expects k and v [B, Hkv, M, D], k_pool and v_pool [num_pages, Hkv, page_size, D]
+    (or [num_layers, num_pages, Hkv, page_size, D] when layer_idx is provided),
     block_table [B, max_blocks], and cache_position [M] on the same device. Returns
     (B, Hkv, M, num_pages, page_size, max_blocks, D).
     """
+    op_name = "paged_kv_write" if layer_idx is None else "paged_kv_write_layer"
     if k.ndim != 4 or v.ndim != 4:
-        raise ValueError(f"paged_kv_write: k {tuple(k.shape)} and v {tuple(v.shape)} must be rank-4 tensors")
+        raise ValueError(f"{op_name}: k {tuple(k.shape)} and v {tuple(v.shape)} must be rank-4 tensors")
     if not k.is_floating_point():
-        raise ValueError(f"paged_kv_write: k must be floating point, got {k.dtype}")
+        raise ValueError(f"{op_name}: k must be floating point, got {k.dtype}")
     if v.dtype != k.dtype:
-        raise ValueError(f"paged_kv_write: v ({v.dtype}) must match k ({k.dtype})")
+        raise ValueError(f"{op_name}: v ({v.dtype}) must match k ({k.dtype})")
     if v.shape != k.shape:
-        raise ValueError(f"paged_kv_write: v shape {tuple(v.shape)} must match k shape {tuple(k.shape)}")
+        raise ValueError(f"{op_name}: v shape {tuple(v.shape)} must match k shape {tuple(k.shape)}")
     if v.device != k.device:
-        raise ValueError(f"paged_kv_write: v device ({v.device}) must match k device ({k.device})")
+        raise ValueError(f"{op_name}: v device ({v.device}) must match k device ({k.device})")
 
     bsz, hkv, seq_len, head_dim = k.shape
     if bsz <= 0 or hkv <= 0 or head_dim <= 0:
-        raise ValueError(f"paged_kv_write: dimensions must be positive (B={bsz}, Hkv={hkv}, D={head_dim})")
+        raise ValueError(f"{op_name}: dimensions must be positive (B={bsz}, Hkv={hkv}, D={head_dim})")
 
     num_pages, pool_hkv, page_size, max_blocks = validate_paged_kv_pool_args(
-        "paged_kv_write",
+        op_name,
         k.device,
         k.dtype,
         bsz,
@@ -60,7 +64,8 @@ def validate_paged_kv_write_args(
         v_pool,
         block_table,
         cache_position,
+        layer_idx=layer_idx,
     )
     if pool_hkv != hkv:
-        raise ValueError(f"paged_kv_write: k_pool Hkv ({pool_hkv}) must match k Hkv ({hkv})")
+        raise ValueError(f"{op_name}: k_pool Hkv ({pool_hkv}) must match k Hkv ({hkv})")
     return bsz, hkv, seq_len, num_pages, page_size, max_blocks, head_dim
