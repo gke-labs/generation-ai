@@ -34,6 +34,13 @@ class SpeculationDrafter(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     SPECULATION_DRAFTER_NGRAM: _ClassVar[SpeculationDrafter]
     SPECULATION_DRAFTER_MARKOV: _ClassVar[SpeculationDrafter]
 
+class BoundWeightTier(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    BOUND_WEIGHT_TIER_UNSPECIFIED: _ClassVar[BoundWeightTier]
+    BOUND_WEIGHT_TIER_DEVICE: _ClassVar[BoundWeightTier]
+    BOUND_WEIGHT_TIER_HOST_RAM: _ClassVar[BoundWeightTier]
+    BOUND_WEIGHT_TIER_HOST_MMAP: _ClassVar[BoundWeightTier]
+
 class FunctionCompileStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     FUNCTION_COMPILE_STATUS_UNSPECIFIED: _ClassVar[FunctionCompileStatus]
@@ -57,6 +64,10 @@ WHILE_LOOP_LOWERING_NATIVE: WhileLoopLowering
 SPECULATION_DRAFTER_UNSPECIFIED: SpeculationDrafter
 SPECULATION_DRAFTER_NGRAM: SpeculationDrafter
 SPECULATION_DRAFTER_MARKOV: SpeculationDrafter
+BOUND_WEIGHT_TIER_UNSPECIFIED: BoundWeightTier
+BOUND_WEIGHT_TIER_DEVICE: BoundWeightTier
+BOUND_WEIGHT_TIER_HOST_RAM: BoundWeightTier
+BOUND_WEIGHT_TIER_HOST_MMAP: BoundWeightTier
 FUNCTION_COMPILE_STATUS_UNSPECIFIED: FunctionCompileStatus
 FUNCTION_COMPILE_STATUS_DISABLED: FunctionCompileStatus
 FUNCTION_COMPILE_STATUS_UNCOMPILED: FunctionCompileStatus
@@ -478,7 +489,7 @@ class FunctionOp(_message.Message):
     def __init__(self, op: _Optional[str] = ..., args: _Optional[_Iterable[_Union[OpArg, _Mapping[_Any, _Any]]]] = ..., kwargs: _Optional[_Iterable[_Union[NamedOpArg, _Mapping[_Any, _Any]]]] = ..., unpack_outputs: _Optional[int] = ..., provenance_id: _Optional[int] = ..., while_loop: _Optional[_Union[WhileLoopOp, _Mapping[_Any, _Any]]] = ...) -> None: ...
 
 class DefineFunctionRequest(_message.Message):
-    __slots__ = ("session_id", "name", "num_inputs", "ops", "output_slots", "compile", "slot_meta", "provenance", "compile_mode", "bound_input_handles")
+    __slots__ = ("session_id", "name", "num_inputs", "ops", "output_slots", "compile", "slot_meta", "provenance", "compile_mode", "bound_input_handles", "bound_input_tiers")
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     NUM_INPUTS_FIELD_NUMBER: _ClassVar[int]
@@ -489,6 +500,7 @@ class DefineFunctionRequest(_message.Message):
     PROVENANCE_FIELD_NUMBER: _ClassVar[int]
     COMPILE_MODE_FIELD_NUMBER: _ClassVar[int]
     BOUND_INPUT_HANDLES_FIELD_NUMBER: _ClassVar[int]
+    BOUND_INPUT_TIERS_FIELD_NUMBER: _ClassVar[int]
     session_id: str
     name: str
     num_inputs: int
@@ -499,7 +511,8 @@ class DefineFunctionRequest(_message.Message):
     provenance: FunctionProvenance
     compile_mode: str
     bound_input_handles: _containers.RepeatedScalarFieldContainer[int]
-    def __init__(self, session_id: _Optional[str] = ..., name: _Optional[str] = ..., num_inputs: _Optional[int] = ..., ops: _Optional[_Iterable[_Union[FunctionOp, _Mapping[_Any, _Any]]]] = ..., output_slots: _Optional[_Iterable[int]] = ..., compile: _Optional[bool] = ..., slot_meta: _Optional[_Iterable[_Union[SlotMeta, _Mapping[_Any, _Any]]]] = ..., provenance: _Optional[_Union[FunctionProvenance, _Mapping[_Any, _Any]]] = ..., compile_mode: _Optional[str] = ..., bound_input_handles: _Optional[_Iterable[int]] = ...) -> None: ...
+    bound_input_tiers: _containers.RepeatedScalarFieldContainer[BoundWeightTier]
+    def __init__(self, session_id: _Optional[str] = ..., name: _Optional[str] = ..., num_inputs: _Optional[int] = ..., ops: _Optional[_Iterable[_Union[FunctionOp, _Mapping[_Any, _Any]]]] = ..., output_slots: _Optional[_Iterable[int]] = ..., compile: _Optional[bool] = ..., slot_meta: _Optional[_Iterable[_Union[SlotMeta, _Mapping[_Any, _Any]]]] = ..., provenance: _Optional[_Union[FunctionProvenance, _Mapping[_Any, _Any]]] = ..., compile_mode: _Optional[str] = ..., bound_input_handles: _Optional[_Iterable[int]] = ..., bound_input_tiers: _Optional[_Iterable[_Union[BoundWeightTier, str]]] = ...) -> None: ...
 
 class DefineFunctionResponse(_message.Message):
     __slots__ = ("handle", "name", "num_inputs", "num_outputs")
