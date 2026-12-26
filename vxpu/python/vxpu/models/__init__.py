@@ -78,6 +78,7 @@ from .layers import (
     RoutedExperts,
     SwiGLUMLP,
     apply_rotary_pos_emb,
+    dequantize_fp4,
     dequantize_fp8,
     fp8_linear,
 )
@@ -224,6 +225,7 @@ __all__ = [
     "TensorSource",
     "apply_rotary_pos_emb",
     "cast_weight",
+    "dequantize_fp4",
     "dequantize_fp8",
     "fp8_linear",
     "load_deepseek_v2_from_hf",

@@ -554,6 +554,8 @@ class DeepSeekV41Test(unittest.TestCase):
                     [fixture_tensors[f"{prefix}.experts.{e}.{proj}.scale"] for e in range(q_cfg.n_routed_experts)], dim=0
                 )
         loaded_stacked = deepseek_v41.load_deepseek_v41_from_hf(stacked_tensors, config=q_cfg, dtype=torch.bfloat16)
+        for packed_model in (loaded_q, loaded_stacked):
+            self._assert_packed_fp4_banks(packed_model, q_cfg, torch.int8, torch.float8_e8m0fnu, block_size=32)
 
         # Verify hf_loader.load_pretrained merges sibling model_args.json for local fixture directories.
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -756,6 +758,167 @@ class DeepSeekV41Test(unittest.TestCase):
         with torch.no_grad():
             engram_out = engram_layer(h_in, h_ids)
             self.assertTrue(torch.isfinite(engram_out).all())
+
+    def _assert_packed_fp4_banks(
+        self,
+        model: deepseek_v41.DeepSeekV41ForCausalLM,
+        cfg: deepseek_v41.DeepSeekV41Config,
+        weight_dtype: torch.dtype,
+        scale_dtype: torch.dtype,
+        block_size: int,
+    ) -> None:
+        e, inter, h = cfg.n_routed_experts, cfg.moe_intermediate_size, cfg.hidden_size
+        for layer_mod in model.model.layers:
+            ex = cast(deepseek_v41.DeepSeekV41DecoderLayer, layer_mod).mlp.experts
+            self.assertEqual((ex.gate_up_proj.dtype, ex.down_proj.dtype), (weight_dtype, weight_dtype))
+            self.assertEqual(tuple(ex.gate_up_proj.shape), (e, 2 * inter, h // 2))
+            self.assertEqual(tuple(ex.down_proj.shape), (e, h, inter // 2))
+            self.assertFalse(ex.gate_up_proj.requires_grad or ex.down_proj.requires_grad)
+            assert ex.gate_up_proj_scale_inv is not None and ex.down_proj_scale_inv is not None
+            self.assertEqual((ex.gate_up_proj_scale_inv.dtype, ex.down_proj_scale_inv.dtype), (scale_dtype, scale_dtype))
+            self.assertEqual(tuple(ex.gate_up_proj_scale_inv.shape), (e, 2 * inter, h // block_size))
+            self.assertEqual(tuple(ex.down_proj_scale_inv.shape), (e, h, inter // block_size))
+
+    def test_packed_fp4_experts_parity_and_while_loop(self) -> None:
+        self.addCleanup(torch.compiler.reset)
+        cfg = _tiny_config(dtype=torch.bfloat16)
+        base = _init_tiny_model(cfg, seed=41)
+        block_size = 16
+
+        last_packed: deepseek_v41.DeepSeekV41ForCausalLM | None = None
+        for weight_dtype, scale_dtype in ((torch.int8, torch.float8_e8m0fnu), (torch.uint8, torch.float32)):
+            with self.subTest(weight_dtype=weight_dtype, scale_dtype=scale_dtype):
+                packed_tensors: dict[str, torch.Tensor] = {}
+                unpacked_tensors: dict[str, torch.Tensor] = {}
+                for key, tensor in _export_hf_style_tensors(base).items():
+                    if ".mlp.experts." in key and key.endswith(".weight"):
+                        p, s = _pack_fp4_weight(tensor, block_size=block_size)
+                        p, s = p.view(weight_dtype).contiguous(), s.to(scale_dtype).contiguous()
+                        packed_tensors[key] = p
+                        packed_tensors[key.replace(".weight", ".scale")] = s
+                        unpacked_tensors[key] = layers.dequantize_fp4(p, s, torch.bfloat16)
+                    else:
+                        packed_tensors[key] = unpacked_tensors[key] = tensor
+
+                packed_model = deepseek_v41.load_deepseek_v41_from_hf(packed_tensors, config=cfg, dtype=torch.bfloat16)
+                last_packed = packed_model
+                ref_model = deepseek_v41.load_deepseek_v41_from_hf(unpacked_tensors, config=cfg, dtype=torch.bfloat16)
+                self._assert_packed_fp4_banks(packed_model, cfg, weight_dtype, scale_dtype, block_size)
+
+                # Prefill (grouped when seq_len * top_k > num_experts), short prefill (decode bmm), and 1-token decode.
+                ids = torch.tensor([[5, 11, 17, 23, 29, 31, 37, 41]], dtype=torch.long)
+                with torch.no_grad():
+                    torch.testing.assert_close(packed_model(ids), ref_model(ids), rtol=0.0, atol=0.0)
+                    torch.testing.assert_close(packed_model(ids[:, :2]), ref_model(ids[:, :2]), rtol=0.0, atol=0.0)
+
+                    p_cache = packed_model.allocate_cache(batch_size=1, max_cache_len=16)
+                    r_cache = ref_model.allocate_cache(batch_size=1, max_cache_len=16)
+                    pre_pos = torch.arange(3, dtype=torch.long)
+                    torch.testing.assert_close(
+                        packed_model(ids[:, :3], cache=p_cache, cache_position=pre_pos),
+                        ref_model(ids[:, :3], cache=r_cache, cache_position=pre_pos),
+                        rtol=0.0, atol=0.0,
+                    )
+                    for t in range(3, ids.shape[1]):
+                        step_pos = torch.tensor([t], dtype=torch.long)
+                        torch.testing.assert_close(
+                            packed_model(ids[:, t : t + 1], cache=p_cache, cache_position=step_pos),
+                            ref_model(ids[:, t : t + 1], cache=r_cache, cache_position=step_pos),
+                            rtol=0.0, atol=0.0,
+                        )
+
+                if weight_dtype == torch.int8:
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        hf_loader.save_pretrained(packed_model, tmpdir)
+                        reloaded_model = cast(
+                            deepseek_v41.DeepSeekV41ForCausalLM,
+                            hf_loader.load_pretrained(tmpdir, dtype=torch.bfloat16).model,
+                        )
+                        self._assert_packed_fp4_banks(reloaded_model, cfg, torch.int8, torch.float8_e8m0fnu, block_size)
+                        with torch.no_grad():
+                            torch.testing.assert_close(reloaded_model(ids), ref_model(ids), rtol=0.0, atol=0.0)
+
+                # WhileLoopGenerator parity against unpacked BF16 reference.
+                # PyTorch Inductor skips decomposing auto_functionalized_v2(while_loop) when a captured parameter is
+                # float8_e8m0fnu, so exercise Inductor WhileLoopGenerator with float32 scales and fullgraph
+                # aot_eager WhileLoopDecoder + Inductor forward with float8_e8m0fnu scales.
+                prompt = torch.tensor([[5, 11, 17, 23, 29, 31]], dtype=torch.long)
+                expected_tokens = generate.WhileLoopGenerator(
+                    ref_model, batch_size=1, max_cache_len=16, max_new_tokens=4, compile=False
+                ).generate(prompt)
+                gen_packed = generate.WhileLoopGenerator(
+                    packed_model, batch_size=1, max_cache_len=16, max_new_tokens=4,
+                    compile=(scale_dtype != torch.float8_e8m0fnu),
+                )
+                torch.testing.assert_close(gen_packed.generate(prompt), expected_tokens)
+                if scale_dtype == torch.float8_e8m0fnu:
+                    dec_cache = packed_model.allocate_cache(batch_size=1, max_cache_len=16)
+                    aot_dec = torch.compile(
+                        generate.WhileLoopDecoder(packed_model, dec_cache, max_new_tokens=4),
+                        fullgraph=True, backend="aot_eager",
+                    )
+                    with torch.no_grad():
+                        torch.testing.assert_close(aot_dec(prompt, torch.tensor(False), torch.tensor(1.0)), expected_tokens)
+                        compiled_fwd = torch.compile(packed_model, fullgraph=True)
+                        self.assertLess((compiled_fwd(ids[:, :2]) - ref_model(ids[:, :2])).abs().max().item(), 2e-2)
+
+        # Direct RoutedExperts float32 per-expert path parity and missing-scale rejection.
+        assert last_packed is not None
+        ex_fp4 = cast(deepseek_v41.DeepSeekV41DecoderLayer, last_packed.model.layers[0]).mlp.experts
+        x_f32 = torch.randn(5, cfg.hidden_size, dtype=torch.float32)
+        top_idx = torch.tensor([[0, 1], [2, 3], [0, 2], [1, 3], [0, 3]], dtype=torch.long)
+        top_w = torch.full((5, 2), 0.75, dtype=torch.float32)
+        with torch.no_grad():
+            ex_ref_f32 = layers.RoutedExperts(
+                cfg.n_routed_experts, cfg.hidden_size, cfg.moe_intermediate_size,
+                swiglu_limit=cfg.swiglu_limit, weight_before_down=True,
+            )
+            assert ex_fp4.gate_up_proj_scale_inv is not None and ex_fp4.down_proj_scale_inv is not None
+            ex_ref_f32.gate_up_proj = nn.Parameter(
+                layers.dequantize_fp4(ex_fp4.gate_up_proj, ex_fp4.gate_up_proj_scale_inv, torch.float32),
+                requires_grad=False,
+            )
+            ex_ref_f32.down_proj = nn.Parameter(
+                layers.dequantize_fp4(ex_fp4.down_proj, ex_fp4.down_proj_scale_inv, torch.float32),
+                requires_grad=False,
+            )
+            torch.testing.assert_close(ex_fp4(x_f32, top_idx, top_w), ex_ref_f32(x_f32, top_idx, top_w), rtol=0.0, atol=0.0)
+
+        bad_ex = layers.RoutedExperts(2, 32, 16)
+        bad_ex.gate_up_proj = nn.Parameter(torch.zeros((2, 32, 16), dtype=torch.int8), requires_grad=False)
+        with self.assertRaisesRegex(ValueError, "Packed FP4 expert weights require scale tensors"):
+            bad_ex(torch.randn(1, 32, dtype=torch.bfloat16), torch.tensor([[0]]), torch.tensor([[1.0]]))
+
+        # set_module_tensor rejects half-width int8/uint8 tensors on non-scale-bearing parameters,
+        # and accepts packed FP4 expert weights regardless of whether the scale tensor is loaded first.
+        with self.assertRaisesRegex(ValueError, "Shape mismatch"):
+            hf_loader.set_module_tensor(
+                last_packed,
+                "model.embed_tokens.weight",
+                torch.zeros((cfg.vocab_size, cfg.hidden_size // 2), dtype=torch.int8),
+                optional_scale_attrs=hf_loader.EXPERT_SCALE_ATTRS,
+            )
+        with self.assertRaisesRegex(ValueError, "Shape mismatch"):
+            hf_loader.set_module_tensor(
+                last_packed,
+                "model.layers.0.mlp.gate.weight",
+                torch.zeros((cfg.n_routed_experts, cfg.hidden_size // 2), dtype=torch.uint8),
+                optional_scale_attrs=hf_loader.EXPERT_SCALE_ATTRS,
+            )
+        scale_first_ex = layers.RoutedExperts(2, 32, 16)
+        hf_loader.set_module_tensor(
+            scale_first_ex,
+            "gate_up_proj_scale_inv",
+            torch.ones((2, 32, 1), dtype=torch.float32),
+            optional_scale_attrs=hf_loader.EXPERT_SCALE_ATTRS,
+        )
+        hf_loader.set_module_tensor(
+            scale_first_ex,
+            "gate_up_proj",
+            torch.zeros((2, 32, 16), dtype=torch.int8),
+            optional_scale_attrs=hf_loader.EXPERT_SCALE_ATTRS,
+        )
+        self.assertEqual(tuple(scale_first_ex.gate_up_proj.shape), (2, 32, 16))
 
 
 if __name__ == "__main__":
