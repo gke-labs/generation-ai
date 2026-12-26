@@ -2011,6 +2011,52 @@ class TestWorkerTieredSwapping(unittest.TestCase):
             finally:
                 mem_spill.close()
 
+    def test_host_mmap_shared_weight_upgrade_from_host_ram(self) -> None:
+        weight = torch.arange(32 * 16, dtype=torch.bfloat16).reshape(32, 16)
+        raw_bytes = bytes(weight.contiguous().view(torch.uint8).numpy().tobytes())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            aligned_path = Path(tmpdir) / "aligned.bin"
+            aligned_path.write_bytes(raw_bytes)
+            src = worker_memory.WeightSource(
+                "sha-upgrade", str(aligned_path), "engram", 0, len(raw_bytes), tuple(weight.shape), weight.dtype
+            )
+            mem = worker_memory.TensorMemoryManager(worker_memory.SwapConfig(spill_dir=tmpdir))
+            try:
+                with _fake_xla_runtime():
+                    mem.store_shared_weight("s1", 1, src, torch.device("xla", 0))
+                    mem.store_shared_weight("s2", 2, src, torch.device("xla", 0))
+                    # First offload explicitly pins the shared weight in anonymous host RAM.
+                    mem.offload_to_host("s1", 1, use_mmap=False)
+                    self.assertEqual(mem.stats().host_bytes, len(raw_bytes))
+                    invalidated: list[str] = []
+                    c1 = mem.register_bound_cache(
+                        "s1", (1,), watched_handles=frozenset({1}), host_handles=frozenset({1}), on_invalidate=lambda: invalidated.append("s1")
+                    )
+                    c2 = mem.register_bound_cache(
+                        "s2", (2,), watched_handles=frozenset({2}), host_handles=frozenset({2}), on_invalidate=lambda: invalidated.append("s2")
+                    )
+                    mem.resolve_bound_cache(c1)
+                    mem.resolve_bound_cache(c2)
+                    self.assertIsNotNone(c1.entries)
+                    self.assertIsNotNone(c2.entries)
+
+                    # Subsequent explicit HOST_MMAP upgrades shared.host_tensor to read-only mmap,
+                    # reclaims _host_bytes, and invalidates bound caches for every sharing session.
+                    mem.offload_to_host("s2", 2, use_mmap=True)
+                    self.assertEqual(mem.stats().host_bytes, 0)
+                    self.assertIsNone(c1.entries)
+                    self.assertIsNone(c2.entries)
+                    self.assertEqual(set(invalidated), {"s1", "s2"})
+                    shared = mem._entries[("s1", 1)].shared  # pyright: ignore[reportPrivateUsage]
+                    assert shared is not None
+                    self.assertTrue(shared.host_mmap)
+                    self.assertTrue(torch.equal(mem.resolve_host_entry("s1", 1).tensor, weight))
+                    self.assertTrue(torch.equal(mem.resolve_host_entry("s2", 2).tensor, weight))
+                    mem.free_session("s1")
+                    mem.free_session("s2")
+            finally:
+                mem.close()
+
 
 def _define_prefetch_chain(
     stub: worker_pb2_grpc.TensorWorkerStub, sid: str, name: str

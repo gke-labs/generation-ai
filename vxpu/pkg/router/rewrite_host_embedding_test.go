@@ -520,4 +520,48 @@ func TestRewriteHostThreeTierPlacement(t *testing.T) {
 			t.Fatalf("malformed BoundInputTiers unexpectedly rewrote: sum=%v tiers=%v", sumBad, gotBad.GetBoundInputTiers())
 		}
 	})
+
+	t.Run("caller_pinned_host_tiers_account_for_hbm_and_host_ram_budgets", func(t *testing.T) {
+		// HBM=10GiB (limit 8.5GiB): 4GiB core + 4GiB UNSPECIFIED BF16 MoE = 8GiB on DEVICE,
+		// plus a 6GiB caller-pinned HOST_MMAP table. Because the 6GiB table is already off DEVICE,
+		// resident HBM is 8GiB <= 8.5GiB and the BF16 MoE bank must NOT spill.
+		hbmPinned := &pb.DefineFunctionRequest{
+			NumInputs:         3,
+			BoundInputHandles: []uint64{951, 952, 953},
+			BoundInputTiers:   []pb.BoundWeightTier{tierUnset, tierUnset, tierHostMMap},
+			Ops: []*pb.FunctionOp{
+				{Op: bf16IndexedMatvecWorkerOp, Args: []*pb.OpArg{slotArg(1), slotArg(4), slotArg(2)}},
+				{Op: hostEmbeddingWorkerOp, Args: []*pb.OpArg{slotArg(5), slotArg(0)}},
+			},
+			OutputSlots: []uint32{6, 7},
+			SlotMeta: []*pb.SlotMeta{
+				testSlotMeta("int64", 1, 2),
+				testSlotMeta("bfloat16", 1, 4096),
+				testSlotMeta("int64", 1, 4),
+				testSlotMeta("bfloat16", 65536, 32768),   // 951: 4 GiB dense core
+				testSlotMeta("bfloat16", 64, 8192, 4096), // 952: 4 GiB BF16 MoE
+				testSlotMeta("bfloat16", 262144, 12288),  // 953: 6 GiB caller HOST_MMAP
+				testSlotMeta("bfloat16", 1, 4, 8192),
+				testSlotMeta("bfloat16", 1, 2, 12288),
+			},
+		}
+		if got, sum := rewriteDefineFunctionForDevice(hbmPinned, "cuda:0", 10*giB, 16*giB); len(sum) != 0 || got != hbmPinned {
+			t.Fatalf("caller HOST_MMAP counted against HBM: sum=%v tiers=%v", sum, got.GetBoundInputTiers())
+		}
+
+		// HBM=8GiB (limit 6.8GiB) + RAM=8GiB (limit 6GiB): 4GiB core + 4GiB BF16 MoE (8GiB > 6.8GiB)
+		// forces BF16 MoE to offload, while a 5GiB caller-pinned HOST_RAM table already consumes 5GiB
+		// of host RAM (5 + 4 = 9GiB > 6GiB), so BF16 MoE must spill to HOST_MMAP instead of HOST_RAM.
+		ramPinned := proto.CloneOf(hbmPinned)
+		ramPinned.BoundInputTiers = []pb.BoundWeightTier{tierUnset, tierUnset, tierHostRAM}
+		ramPinned.SlotMeta[5] = testSlotMeta("bfloat16", 262144, 10240) // 5 GiB caller HOST_RAM
+		got, sum := rewriteDefineFunctionForDevice(ramPinned, "cuda:0", 8*giB, 8*giB)
+		wantTiers := []pb.BoundWeightTier{tierUnset, tierHostMMap, tierHostRAM}
+		if ruleCount(sum, hostMoERuleName) != 1 ||
+			got.GetOps()[0].GetOp() != hostBF16IndexedMatvecWorkerOp ||
+			!slices.Equal(got.GetBoundInputTiers(), wantTiers) {
+			t.Fatalf("caller HOST_RAM budget: sum=%v op0=%q tiers=%v want=%v",
+				sum, got.GetOps()[0].GetOp(), got.GetBoundInputTiers(), wantTiers)
+		}
+	})
 }

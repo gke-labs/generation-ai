@@ -742,7 +742,7 @@ class TensorMemoryManager:
         self, key: HandleKey, mmap_min: int | None, force_mmap: bool | None = None
     ) -> None:
         blob_source: WeightSource | None = None
-        shared_id, mmap_direct, device_is_cpu = -1, False, False
+        shared_id, mmap_direct, device_is_cpu, upgrading_to_mmap = -1, False, False, False
         mmap_spill_path: Path | None = None
         with self._locked_flush():
             entry = self._entries.get(key)
@@ -756,11 +756,14 @@ class TensorMemoryManager:
             )
             if device_is_cpu and not use_mmap:
                 return
-            if shared.host_tensor is None:
+            upgrading_to_mmap = shared.host_tensor is not None and use_mmap and not shared.host_mmap
+            if shared.host_tensor is None or upgrading_to_mmap:
                 if use_mmap and _can_mmap_weight_source(shared.source):
                     blob_source, shared_id, mmap_direct = shared.source, shared.shared_id, True
                 elif use_mmap and (spill_path := self._alloc_host_mmap_path_locked()) is not None:
                     blob_source, shared_id, mmap_spill_path = shared.source, shared.shared_id, spill_path
+                elif upgrading_to_mmap:
+                    pass
                 elif device_is_cpu or not self._can_fit_host_locked(shared.nbytes):
                     return
                 elif shared.tensor is not None:
@@ -787,7 +790,7 @@ class TensorMemoryManager:
                 used_spill_path = mmap_spill_path
         is_mmap = cpu_tensor is not None
         if cpu_tensor is None:
-            if device_is_cpu:
+            if device_is_cpu or upgrading_to_mmap:
                 return
             if mmap_direct or mmap_spill_path is not None:
                 # Re-check host RAM budget before reading a large blob into anonymous RAM.
@@ -803,11 +806,17 @@ class TensorMemoryManager:
                 _unlink_quietly(used_spill_path)
                 return
             shared = entry.shared
-            if shared.host_tensor is not None:
+            if shared.host_tensor is not None and not (is_mmap and not shared.host_mmap):
                 cpu_tensor = None
                 _unlink_quietly(used_spill_path)
             elif is_mmap:
+                was_host_ram = shared.host_tensor is not None and not shared.host_mmap
                 shared.host_tensor, shared.host_mmap, shared.host_spill_path = cpu_tensor, True, used_spill_path
+                if was_host_ram:
+                    self._host_bytes -= shared.nbytes
+                    for sk in shared.handles:
+                        self._bump_session_epoch_locked(sk[0])
+                        self._invalidate_bound_caches_locked(sk[0], (sk[1],))
                 if used_spill_path is not None:
                     self._disk_bytes += shared.nbytes
             elif self._can_fit_host_locked(shared.nbytes):

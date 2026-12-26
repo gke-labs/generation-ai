@@ -159,16 +159,29 @@ func rewriteHostOffloads(req *pb.DefineFunctionRequest, device string, hbmBudget
 	}
 	bound := rootBoundInputs(req)
 	info, totalBoundBytes := collectHostOffloadInfo(req, bound)
+	callerTier := make(map[uint64]pb.BoundWeightTier)
 	for i, t := range req.GetBoundInputTiers() {
 		if t != pb.BoundWeightTier_BOUND_WEIGHT_TIER_UNSPECIFIED {
-			if entry := info[req.GetBoundInputHandles()[i]]; entry != nil {
+			h := req.GetBoundInputHandles()[i]
+			callerTier[h] = t
+			if entry := info[h]; entry != nil {
 				entry.disqualified = true
 			}
 		}
 	}
+	var callerHostBytes, callerHostRAMBytes int64
+	for h, t := range callerTier {
+		if entry := info[h]; entry != nil && isHostTier(t) {
+			callerHostBytes = satAddInt64(callerHostBytes, entry.bytes)
+			if t == pb.BoundWeightTier_BOUND_WEIGHT_TIER_HOST_RAM {
+				callerHostRAMBytes = satAddInt64(callerHostRAMBytes, entry.bytes)
+			}
+		}
+	}
+	deviceBoundBytes := max(totalBoundBytes-callerHostBytes, 0)
 	sparseHBMTrigger := int64(float64(hbmBudgetBytes) * defaultMassiveSparseHBMFraction)
 	hbmLimit := int64(float64(hbmBudgetBytes) * defaultHostOffloadHBMFraction)
-	if totalBoundBytes <= sparseHBMTrigger && totalBoundBytes <= hbmLimit {
+	if deviceBoundBytes <= sparseHBMTrigger && deviceBoundBytes <= hbmLimit {
 		return req, nil
 	}
 	hasCandidate := false
@@ -177,7 +190,7 @@ func rewriteHostOffloads(req *pb.DefineFunctionRequest, device string, hbmBudget
 			continue
 		}
 		if (entry.is2D && entry.bytes >= defaultMassiveSparseMinBytes) ||
-			(totalBoundBytes > hbmLimit && (entry.is2D || entry.isBF16Bank || entry.isFP4Weight)) {
+			(deviceBoundBytes > hbmLimit && (entry.is2D || entry.isBF16Bank || entry.isFP4Weight)) {
 			hasCandidate = true
 			break
 		}
@@ -194,7 +207,7 @@ func rewriteHostOffloads(req *pb.DefineFunctionRequest, device string, hbmBudget
 	if len(candidates) == 0 {
 		return req, nil
 	}
-	residentBytes := totalBoundBytes
+	residentBytes := deviceBoundBytes
 	var offloaded []placementCandidate
 	for _, c := range candidates {
 		if residentBytes <= sparseHBMTrigger {
@@ -208,7 +221,7 @@ func rewriteHostOffloads(req *pb.DefineFunctionRequest, device string, hbmBudget
 	if len(offloaded) == 0 {
 		return req, nil
 	}
-	assignHostTiers(offloaded, info, hostRAMBudgetBytes)
+	assignHostTiers(offloaded, info, hostRAMBudgetBytes, callerHostRAMBytes)
 
 	out := proto.CloneOf(req)
 	embedCount, moeCount := rewriteHostOffloadOps(out.GetOps(), bound, info)
@@ -282,13 +295,13 @@ func collectPlacementCandidates(info map[uint64]*hostOffloadInfo) []placementCan
 	return candidates
 }
 
-func assignHostTiers(offloaded []placementCandidate, info map[uint64]*hostOffloadInfo, hostRAMBudgetBytes int64) {
+func assignHostTiers(offloaded []placementCandidate, info map[uint64]*hostOffloadInfo, hostRAMBudgetBytes, initialHostRAMUsed int64) {
 	var hostRAMLimit, massiveSparseRAMLimit int64
 	if hostRAMBudgetBytes > 0 {
 		hostRAMLimit = int64(float64(hostRAMBudgetBytes) * defaultHostRAMFraction)
 		massiveSparseRAMLimit = int64(float64(hostRAMBudgetBytes) * defaultMassiveSparseHostRAMFraction)
 	}
-	var hostRAMUsed int64
+	hostRAMUsed := initialHostRAMUsed
 	// Walk offloaded candidates from hottest (lowest score) to coldest so active
 	// MoE banks claim host RAM before sparse tables spill to read-only mmap.
 	for i := len(offloaded) - 1; i >= 0; i-- {
