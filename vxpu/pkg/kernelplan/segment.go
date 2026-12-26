@@ -114,6 +114,8 @@ func decideSegmentRunForDevice(seg *planpb.Segment, hasCustomOps bool, device st
 		return planpb.SegmentRun_SEGMENT_RUN_CAPTURED
 	case "tpu":
 		return planpb.SegmentRun_SEGMENT_RUN_XLA
+	case "mps":
+		return planpb.SegmentRun_SEGMENT_RUN_PLAIN_TORCH
 	default:
 		return planpb.SegmentRun_SEGMENT_RUN_PACKAGE
 	}

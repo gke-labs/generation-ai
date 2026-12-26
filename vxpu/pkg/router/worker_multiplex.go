@@ -141,7 +141,7 @@ func workerPodPoolIdentity(pod *corev1.Pod) (string, int, bool) {
 }
 
 // parseRequestedDevice validates a TensorWorker device string and returns its
-// normalized family ("", "cpu", "cuda", or "xla").
+// normalized family ("", "cpu", "cuda", "mps", or "xla").
 func parseRequestedDevice(raw string) (string, error) {
 	spec := strings.ToLower(strings.TrimSpace(raw))
 	if spec == "" {
@@ -154,12 +154,12 @@ func parseRequestedDevice(raw string) (string, error) {
 		}
 	}
 	switch kind {
-	case "cpu", "cuda":
+	case "cpu", "cuda", "mps":
 		return kind, nil
 	case "xla", "tpu":
 		return "xla", nil
 	default:
-		return "", status.Errorf(codes.InvalidArgument, "unsupported device %q; expected cpu, cuda, xla, or tpu", raw)
+		return "", status.Errorf(codes.InvalidArgument, "unsupported device %q; expected cpu, cuda, mps, xla, or tpu", raw)
 	}
 }
 
@@ -183,7 +183,7 @@ func workerReferenceMemoryBytes(placement Placement, isUnmanaged bool, probe wor
 	if isUnmanaged {
 		return 0
 	}
-	if devFamily, err := parseRequestedDevice(probe.device); err == nil && (devFamily == "cuda" || devFamily == "xla") {
+	if devFamily, err := parseRequestedDevice(probe.device); err == nil && (devFamily == "cuda" || devFamily == "xla" || devFamily == "mps") {
 		return 0
 	}
 	return max(placement.MemoryLimit.Value(), 0)
@@ -473,8 +473,13 @@ func (s *Server) reserveWorkerPlacement(ctx context.Context, placement Placement
 	}
 	if placement.IsAccelerator() && reqFamily != "" && reqFamily != "cpu" {
 		wantFamily := "cuda"
-		if placement.IsTPU() {
-			wantFamily = "xla"
+		if spec, ok := placement.AcceleratorSpec(); ok {
+			switch spec.Device {
+			case "tpu":
+				wantFamily = "xla"
+			case "mps":
+				wantFamily = "mps"
+			}
 		}
 		if reqFamily != wantFamily {
 			return workerPlacement{}, status.Errorf(codes.FailedPrecondition, "requested device %q is incompatible with router accelerator %q", reqDevice, placement.Accelerator)

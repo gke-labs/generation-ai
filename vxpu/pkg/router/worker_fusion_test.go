@@ -1087,3 +1087,15 @@ func TestRegisterRewriteRule(t *testing.T) {
 		}
 	})
 }
+
+func TestActiveRewriteRulesForMPS(t *testing.T) {
+	for _, dev := range []string{"mps", "mps:0"} {
+		if active := activeRewriteRulesForDevice(dev, defaultRewriteRules); len(active) != 0 {
+			var names []string
+			for _, r := range active {
+				names = append(names, r.name)
+			}
+			t.Errorf("activeRewriteRulesForDevice(%q) = %v, want none (CUDA/TPU rules must not fire on MPS)", dev, names)
+		}
+	}
+}

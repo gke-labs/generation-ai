@@ -444,7 +444,7 @@ func buildPredictedChartBar(e *pb.HardwareEstimate, hasMeasured bool, planHref s
 		Machine:   e.Machine,
 		Label:     label,
 		PlanHref:  planHref,
-		IsGPU:     dev == "cuda",
+		IsGPU:     dev == "cuda" || dev == "mps",
 		IsTPU:     dev == "tpu",
 		IsCurrent: e.IsCurrent,
 		BarY:      barY,

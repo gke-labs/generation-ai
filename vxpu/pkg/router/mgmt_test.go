@@ -1895,3 +1895,22 @@ func TestMgmtIndexFunctionHealthAndBadPlanLink(t *testing.T) {
 		t.Errorf("GET / HTML unexpectedly rendered Report BADPLAN link for healthy function fast_decode")
 	}
 }
+
+func TestProbeDeviceMPSAndSXM4(t *testing.T) {
+	for _, tc := range []struct {
+		gpu  string
+		want string
+	}{
+		{"NVIDIA A100-SXM4-40GB", "cuda"},
+		{"NVIDIA A100-SXM4-80GB", "cuda"},
+		{"NVIDIA Tesla M40", "cuda"},
+		{"Apple M4 Pro GPU", "mps"},
+		{"Apple M4 Max", "mps"},
+		{"Apple MPS", "mps"},
+		{"Cloud TPU v5e", "tpu"},
+	} {
+		if got := probeDevice(&pb.Probe{Gpu: tc.gpu, GpuCount: 1}); got != tc.want {
+			t.Errorf("probeDevice(%q) = %q, want %q", tc.gpu, got, tc.want)
+		}
+	}
+}

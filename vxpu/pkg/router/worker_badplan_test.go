@@ -196,6 +196,9 @@ func TestResolveSessionMachineRooflineAndHBM(t *testing.T) {
 		{"NVIDIA-H200-141GB", "cuda:0", "", "cuda", 0, 0, 141 << 30},
 		{"TPU-V5-LITE-DEVICE:4x4", "tpu:0", "", "tpu", 0, 0, 0},
 		{"tpu-v5-lite-podslice", "cpu", "", "cpu", 0, 0, 0},
+		{"mac-m4-pro", "mps:0", "mac-m4-pro", "Apple M4 Pro GPU", 273, 17, 51539607552},
+		{"apple-m4-pro", "mps", "mac-m4-pro", "Apple M4 Pro GPU", 273, 17, 51539607552},
+		{"nvidia-l4", "mps:0", "", "mps", 0, 0, 0},
 	}
 	for _, tc := range cases {
 		srv := &Server{accelerator: tc.accelerator}
@@ -215,5 +218,26 @@ func TestResolveSessionMachineRooflineAndHBM(t *testing.T) {
 		if gotHBM := srv.resolveAcceleratorMemoryBytes(rs); gotHBM != tc.wantHBM {
 			t.Errorf("%s (%s): resolveAcceleratorMemoryBytes = %d, want %d", tc.accelerator, tc.device, gotHBM, tc.wantHBM)
 		}
+	}
+
+	// DeviceProperties from an Apple Silicon MPS worker resolves mac-m4-pro roofline
+	// and preserves the reported unified memory budget even without s.accelerator.
+	mpsSrv := &Server{}
+	mpsRS := resolvedWorkerSession{
+		device: "mps:0",
+		deviceProperties: &pb.DeviceProperties{
+			Name:             "Apple M4 Pro GPU",
+			TotalMemoryBytes: 36 << 30,
+			IsIntegrated:     true,
+		},
+	}
+	if m := mpsSrv.resolveSessionMachine(mpsRS); m == nil || m.Name != "mac-m4-pro" {
+		t.Fatalf("MPS DeviceProperties resolveSessionMachine = %v, want mac-m4-pro", m)
+	}
+	if accel, hw := mpsSrv.resolveRooflineHardware(mpsRS); accel != "Apple M4 Pro GPU" || hw.HBMGBps != 273 || hw.BF16TFLOPS != 17 {
+		t.Fatalf("MPS DeviceProperties resolveRooflineHardware = (%q, %+v), want (Apple M4 Pro GPU, HBM=273 BF16=17)", accel, hw)
+	}
+	if got := mpsSrv.resolveAcceleratorMemoryBytes(mpsRS); got != 36<<30 {
+		t.Fatalf("MPS DeviceProperties resolveAcceleratorMemoryBytes = %d, want %d", got, int64(36<<30))
 	}
 }

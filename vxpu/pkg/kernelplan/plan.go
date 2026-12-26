@@ -773,8 +773,8 @@ func matchCondition(cond *planpb.KernelCondition, site *planpb.CallSite) bool {
 }
 
 // NormalizeDeviceType maps a PyTorch or catalog device string (such as
-// "cuda:0", "tpu:0", "xla:0", or "cpu") to its canonical kernel catalog device
-// target ("cuda", "tpu", or "cpu").
+// "cuda:0", "tpu:0", "xla:0", "mps:0", or "cpu") to its canonical kernel
+// catalog device target ("cuda", "tpu", "mps", or "cpu").
 func NormalizeDeviceType(device string) string {
 	deviceType := strings.ToLower(strings.TrimSpace(strings.Split(device, ":")[0]))
 	switch deviceType {

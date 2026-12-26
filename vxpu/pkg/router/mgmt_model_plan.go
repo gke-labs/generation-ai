@@ -626,7 +626,7 @@ func buildHardwareSwitcher(detail *pb.ModelDetail, selectedMachine string, hrefF
 			Title:        title,
 			TokensPerSec: e.GetTokensPerSec(),
 			Fits:         e.GetFits(),
-			IsGPU:        dev == "cuda",
+			IsGPU:        dev == "cuda" || dev == "mps",
 			IsTPU:        dev == "tpu",
 			IsCurrent:    e.GetIsCurrent(),
 			IsMeasured:   measuredMachines[e.GetMachine()],

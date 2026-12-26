@@ -272,7 +272,7 @@ def _entry_tier(entry: _HandleEntry) -> Tier:
 
 def is_swappable_device(device: torch.device) -> bool:
     """Reports whether tensors on device support tiered swapping."""
-    return device.type in ("cuda", "cpu", "xla", "tpu")
+    return device.type in ("cuda", "cpu", "mps", "xla", "tpu")
 
 
 def supports_storage_key(device: torch.device) -> bool:
@@ -475,6 +475,7 @@ class _FlushMask(enum.IntFlag):
     NONE = 0
     CUDA = 1
     XLA = 2
+    MPS = 4
 
 
 def _flush_for_device(device: torch.device) -> _FlushMask:
@@ -482,12 +483,18 @@ def _flush_for_device(device: torch.device) -> _FlushMask:
         return _FlushMask.CUDA
     if device.type == "xla":
         return _FlushMask.XLA
+    if device.type == "mps":
+        return _FlushMask.MPS
     return _FlushMask.NONE
 
 
 def _flush_device_cache(mask: _FlushMask) -> None:
     if mask & _FlushMask.CUDA and torch.cuda.is_available():
         torch.cuda.empty_cache()
+    if mask & _FlushMask.MPS:
+        mps_backend = getattr(torch.backends, "mps", None)
+        if mps_backend is not None and bool(getattr(mps_backend, "is_available", lambda: False)()):
+            torch.mps.empty_cache()
     if mask & _FlushMask.XLA:
         xla_runtime.sync(wait=False)
 

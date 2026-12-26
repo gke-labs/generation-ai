@@ -128,6 +128,8 @@ func workerDeviceCategory(device string) string {
 		return "cuda"
 	case strings.HasPrefix(dev, "xla"), strings.HasPrefix(dev, "tpu"):
 		return "tpu"
+	case strings.HasPrefix(dev, "mps"):
+		return "mps"
 	case strings.HasPrefix(dev, "cpu"):
 		return "cpu"
 	default:
@@ -545,8 +547,12 @@ func probeDevice(p *pb.Probe) string {
 		return dev
 	}
 	if p.GetGpuCount() > 0 || strings.TrimSpace(p.GetGpu()) != "" {
-		if strings.Contains(strings.ToLower(p.GetGpu()), "tpu") {
+		gpu := strings.ToLower(p.GetGpu())
+		if strings.Contains(gpu, "tpu") {
 			return "tpu"
+		}
+		if strings.Contains(gpu, "apple") || strings.Contains(gpu, "mps") || strings.Contains(gpu, "m4 pro") {
+			return "mps"
 		}
 		return "cuda"
 	}

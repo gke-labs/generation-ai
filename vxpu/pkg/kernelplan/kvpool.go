@@ -126,6 +126,8 @@ func resolveCardMemoryBytes(device, machineKind string, override int64) (int64, 
 		card = strings.TrimPrefix(card, "gpu:")
 	case "tpu":
 		card = strings.TrimPrefix(card, "tpu:")
+	case "mps":
+		card = strings.TrimPrefix(card, "mps:")
 	default:
 		return 0, nil
 	}
@@ -237,7 +239,7 @@ func planKVPagePool(
 	numPages := targetPages
 
 	switch device {
-	case "cuda", "tpu":
+	case "cuda", "tpu", "mps":
 		memBytes, err := resolveCardMemoryBytes(device, machineKind, gpuMemoryBytes)
 		if err != nil {
 			return nil, err

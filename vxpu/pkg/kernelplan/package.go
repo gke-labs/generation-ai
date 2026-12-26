@@ -67,10 +67,14 @@ func MachineKind(m *machines.Machine) (string, error) {
 	}
 	if m.GPU != nil && m.GPUCount > 0 {
 		if gpu := strings.TrimSpace(m.GPU.Name); gpu != "" {
-			if m.IsTPU() {
+			switch m.AcceleratorDevice() {
+			case "tpu":
 				return "tpu:" + strings.ToLower(gpu), nil
+			case "mps":
+				return "mps:" + strings.ToLower(gpu), nil
+			default:
+				return "gpu:" + strings.ToLower(gpu), nil
 			}
-			return "gpu:" + strings.ToLower(gpu), nil
 		}
 	}
 	return fmt.Sprintf("cpu:%s:%s",
@@ -85,10 +89,14 @@ func MachineKindFromProbe(p *v1alpha1.Probe) (string, error) {
 		return "", errors.New("probe is required")
 	}
 	if gpu := strings.TrimSpace(p.Gpu); gpu != "" {
-		if strings.EqualFold(strings.TrimSpace(p.Device), "tpu") {
+		switch NormalizeDeviceType(p.Device) {
+		case "tpu":
 			return "tpu:" + strings.ToLower(gpu), nil
+		case "mps":
+			return "mps:" + strings.ToLower(gpu), nil
+		default:
+			return "gpu:" + strings.ToLower(gpu), nil
 		}
-		return "gpu:" + strings.ToLower(gpu), nil
 	}
 	return fmt.Sprintf("cpu:%s:%s",
 		strings.ToLower(strings.TrimSpace(p.Cpu)),
@@ -105,7 +113,7 @@ func MachineKindFromName(name string) (string, error) {
 	return MachineKind(m)
 }
 
-// DeviceForMachineKind derives the target execution device ("cuda", "tpu", or "cpu")
+// DeviceForMachineKind derives the target execution device ("cuda", "tpu", "mps", or "cpu")
 // from a machine kind produced by MachineKind or MachineKindFromProbe.
 func DeviceForMachineKind(machineKind string) (string, error) {
 	switch {
@@ -113,6 +121,8 @@ func DeviceForMachineKind(machineKind string) (string, error) {
 		return "cuda", nil
 	case strings.HasPrefix(machineKind, "tpu:"), strings.HasPrefix(machineKind, "xla:"):
 		return "tpu", nil
+	case strings.HasPrefix(machineKind, "mps:"):
+		return "mps", nil
 	case strings.HasPrefix(machineKind, "cpu:"):
 		return "cpu", nil
 	default:
