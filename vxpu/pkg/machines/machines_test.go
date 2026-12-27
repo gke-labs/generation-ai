@@ -114,7 +114,7 @@ func TestCatalog(t *testing.T) {
 			t.Errorf("%s: Check(name, ProbeOf(m)) failed: %v", name, err)
 		}
 	}
-	for _, alias := range []string{"mac", "m3-ultra", "apple-m3-ultra", "m4-max", "apple-m4-max", "A2", "a3-highgpu"} {
+	for _, alias := range []string{"mac", "apple-m4-pro", "m3-ultra", "apple-m3-ultra", "m4-max", "apple-m4-max", "A2", "a3-highgpu"} {
 		if _, err := Lookup(alias); err != nil {
 			t.Errorf("alias %q: %v", alias, err)
 		}
@@ -136,14 +136,20 @@ func TestMatch(t *testing.T) {
 		{&pb.Probe{Cpu: "AMD EPYC 9B45 48-Core Processor", CpuThreads: 48}, "g4-standard-48"},
 		{&pb.Probe{Cpu: "AMD EPYC 9B45 48-Core Processor", CpuThreads: 96}, "g4-standard-96"},
 		{&pb.Probe{Cpu: "Apple M3 Ultra", CpuThreads: 32}, "mac-m3-ultra"},
+		{&pb.Probe{Cpu: "Apple M3 Ultra", CpuThreads: 32, RamBytes: 512 << 30}, "mac-m3-ultra"},
+		{&pb.Probe{Cpu: "Apple M3 Ultra", CpuThreads: 28, RamBytes: 96 << 30}, ""},
 		{&pb.Probe{Cpu: "mac-m3-ultra"}, "mac-m3-ultra"},
 		{&pb.Probe{Cpu: "m3-ultra"}, "mac-m3-ultra"},
 		{&pb.Probe{Cpu: "apple-m3-ultra"}, "mac-m3-ultra"},
 		{&pb.Probe{Cpu: "Apple M4 Max", CpuThreads: 16}, "mac-m4-max"},
+		{&pb.Probe{Cpu: "Apple M4 Max", CpuThreads: 16, RamBytes: 128 << 30}, "mac-m4-max"},
+		{&pb.Probe{Cpu: "Apple M4 Max", CpuThreads: 14, RamBytes: 36 << 30}, ""},
 		{&pb.Probe{Cpu: "mac-m4-max"}, "mac-m4-max"},
 		{&pb.Probe{Cpu: "m4-max"}, "mac-m4-max"},
 		{&pb.Probe{Cpu: "apple-m4-max"}, "mac-m4-max"},
 		{&pb.Probe{Cpu: "Apple M4 Pro", CpuThreads: 14}, "mac-m4-pro"},
+		{&pb.Probe{Cpu: "Apple M4 Pro", CpuThreads: 14, RamBytes: 48 << 30}, "mac-m4-pro"},
+		{&pb.Probe{Cpu: "Apple M4 Pro", CpuThreads: 12, RamBytes: 24 << 30}, ""},
 		{&pb.Probe{Cpu: "Apple M4", CpuThreads: 10}, ""},                        // unlisted base M4 must not borrow M4 Pro
 		{&pb.Probe{Cpu: "AMD EPYC 7B13 64-Core Processor", CpuThreads: 32}, ""}, // Milan: not in the catalog
 		{&pb.Probe{Cpu: "Apple M1", CpuThreads: 8}, ""},
@@ -918,12 +924,17 @@ func TestParseAcceleratorMPS(t *testing.T) {
 		{"mac-m3-ultra", true, "mps", 512},
 		{"m3-ultra", true, "mps", 512},
 		{"apple-m3-ultra", true, "mps", 512},
+		{"m3-ultra-96gb", true, "mps", 0},
+		{"apple-m3-ultra-96gb", true, "mps", 0},
 		{"mac-m4-max", true, "mps", 128},
 		{"m4-max", true, "mps", 128},
 		{"apple-m4-max", true, "mps", 128},
+		{"m4-max-36gb", true, "mps", 0},
+		{"apple-m4-max-36gb", true, "mps", 0},
 		{"mac-m4-pro", true, "mps", 48},
 		{"m4-pro", true, "mps", 48},
 		{"apple-m4-pro", true, "mps", 48},
+		{"apple-m4-pro-24gb", true, "mps", 0},
 		{"apple-m3-max", true, "mps", 0},
 		{"apple-m4", true, "mps", 0},
 		{"apple-m4-ultra", true, "mps", 0},

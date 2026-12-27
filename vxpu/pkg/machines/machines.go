@@ -535,7 +535,16 @@ func matchCPU(p *pb.Probe, at func(string) *Machine) *Machine {
 	cpu := strings.ToLower(p.Cpu)
 	switch {
 	case matchMPSMachine(cpu) != "":
-		return at(matchMPSMachine(cpu))
+		m := at(matchMPSMachine(cpu))
+		if m == nil {
+			return nil
+		}
+		if p.RamBytes > 0 && m.RAMBytes > 0 {
+			if diff := float64(p.RamBytes-m.RAMBytes) / float64(m.RAMBytes); diff < -0.05 || diff > 0.05 {
+				return nil
+			}
+		}
+		return m
 	case strings.Contains(cpu, "9b14") || strings.Contains(cpu, "genoa"):
 		if p.RamBytes >= 1000<<30 {
 			return at("c3d-highmem-180")
@@ -801,10 +810,6 @@ func ParseAccelerator(raw string) (AcceleratorSpec, bool) {
 		var memGB float64
 		if m, ok := lookupCatalog(label); ok && m.GPU != nil {
 			memGB = float64(m.GPU.MemoryBytes) / float64(int64(1)<<30)
-		} else if name := matchMPSMachine(label); name != "" {
-			if m := catalog.Machines[name]; m != nil && m.GPU != nil {
-				memGB = float64(m.GPU.MemoryBytes) / float64(int64(1)<<30)
-			}
 		}
 		return AcceleratorSpec{
 			Label:    label,
