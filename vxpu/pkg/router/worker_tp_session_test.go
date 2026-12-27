@@ -48,6 +48,8 @@ type mockTPRank struct {
 	freedT       []uint64
 	freedF       []uint64
 	syncs        int
+	statsCalls   int
+	statsResp    *pb.GetSessionStatsResponse
 	closed       bool
 	failErr      map[string]error
 	onPut        func(context.Context) error
@@ -189,6 +191,25 @@ func (m *mockTPRank) FreeFunctions(_ context.Context, req *pb.FreeFunctionsReque
 			m.freedF = append(m.freedF, h)
 		}
 		return &pb.FreeFunctionsResponse{}, nil
+	})
+}
+
+func (m *mockTPRank) GetSessionStats(_ context.Context, req *pb.GetSessionStatsRequest, _ ...grpc.CallOption) (*pb.GetSessionStatsResponse, error) {
+	return mockRPC(m, "GetSessionStats", req.GetSessionId(), func() (*pb.GetSessionStatsResponse, error) {
+		m.statsCalls++
+		if m.statsResp != nil {
+			return m.statsResp, nil
+		}
+		fns := make([]*pb.FunctionStatsInfo, 0, len(m.funcs))
+		for h, def := range m.funcs {
+			fns = append(fns, &pb.FunctionStatsInfo{Handle: h, Name: def.GetName(), CallCount: 1})
+		}
+		return &pb.GetSessionStatsResponse{
+			SessionId:     m.sid,
+			LiveTensors:   uint64(len(m.tensors)),
+			LiveFunctions: uint64(len(m.funcs)),
+			Functions:     fns,
+		}, nil
 	})
 }
 
@@ -411,6 +432,91 @@ func TestTPSessionGroup_FallbackHandleIsolationAndRollback(t *testing.T) {
 	}
 }
 
+func TestTPSessionGroup_GetSessionStats(t *testing.T) {
+	ctx, sid := t.Context(), "tp:stats" // colon verifies Server.GetSessionStats checks tpSessions before serving IDs
+	r0, r1 := newMockTPRank("r0-stats", 10), newMockTPRank("r1-stats", 200)
+	group, err := NewTPSessionGroup(sid, []TPRankSession{
+		{Client: r0, SessionID: r0.sid},
+		{Client: r1, SessionID: r1.sid},
+	}, "cuda:0", false)
+	if err != nil {
+		t.Fatalf("NewTPSessionGroup: %v", err)
+	}
+	srv := NewServer(nil, "", "", "")
+	if err := srv.RegisterTPSession(group); err != nil {
+		t.Fatalf("RegisterTPSession: %v", err)
+	}
+
+	nonShardable := parseATenGraph(t, `%x: f32[4, 6]
+		%y: f32[4, 6] = aten.add.Tensor(%x, %x)
+		return %y`)
+	nonShardable.SessionId = sid
+	defA, err := srv.DefineFunction(ctx, nonShardable)
+	if err != nil {
+		t.Fatalf("DefineFunction(A): %v", err)
+	}
+	defB, err := srv.DefineFunction(ctx, nonShardable)
+	if err != nil {
+		t.Fatalf("DefineFunction(B): %v", err)
+	}
+
+	r0.statsResp = &pb.GetSessionStatsResponse{
+		SessionId:     r0.sid,
+		LiveTensors:   7,
+		LiveFunctions: 2,
+		Tiers: []*pb.TierOccupancyInfo{
+			{Tier: "device", HandleCount: 7, Bytes: 4096},
+		},
+		Functions: []*pb.FunctionStatsInfo{
+			{Handle: defA.GetHandle(), Name: "decode", CallCount: 5, CompileStatus: pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_COMPILED},
+			{Handle: defB.GetHandle(), Name: "prefill", CallCount: 1, CompileStatus: pb.FunctionCompileStatus_FUNCTION_COMPILE_STATUS_COMPILED},
+		},
+	}
+
+	resp, err := srv.GetSessionStats(ctx, &pb.GetSessionStatsRequest{SessionId: sid})
+	if err != nil {
+		t.Fatalf("GetSessionStats: %v", err)
+	}
+	if r0.statsCalls != 1 || r1.statsCalls != 0 {
+		t.Fatalf("statsCalls = (%d, %d), want (1, 0)", r0.statsCalls, r1.statsCalls)
+	}
+	if resp.GetSessionId() != sid || resp.GetDevice() != "cuda:0" || resp.GetLiveTensors() != 7 || resp.GetLiveFunctions() != 2 {
+		t.Fatalf("unexpected GetSessionStatsResponse header: %+v", resp)
+	}
+	if len(resp.GetTiers()) != 1 || resp.GetTiers()[0].GetBytes() != 4096 {
+		t.Fatalf("unexpected tiers: %+v", resp.GetTiers())
+	}
+	if len(resp.GetFunctions()) != 2 || resp.GetFunctions()[0].GetHandle() != defA.GetHandle() || resp.GetFunctions()[0].GetName() != "decode" ||
+		resp.GetFunctions()[1].GetHandle() != defB.GetHandle() || resp.GetFunctions()[1].GetName() != "prefill" {
+		t.Fatalf("unexpected functions: %+v", resp.GetFunctions())
+	}
+	// Verify rank 0's response proto was not mutated in place.
+	if r0.statsResp.GetSessionId() != r0.sid || r0.statsResp.GetDevice() != "" {
+		t.Fatalf("GetSessionStats mutated rank 0 response in place: %+v", r0.statsResp)
+	}
+
+	// Rank 0 errors propagate with their gRPC status code and rank context.
+	r0.failErr["GetSessionStats"] = status.Error(codes.Unavailable, "rank0 down")
+	if _, err := srv.GetSessionStats(ctx, &pb.GetSessionStatsRequest{SessionId: sid}); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "tp rank 0") {
+		t.Fatalf("rank 0 error = %v, want Unavailable from tp rank 0", err)
+	}
+
+	// Closing the group directly returns NotFound without querying rank 0.
+	callsBeforeClose := r0.statsCalls
+	if _, err := group.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sid}); err != nil {
+		t.Fatalf("group.CloseSession: %v", err)
+	}
+	if _, err := srv.GetSessionStats(ctx, &pb.GetSessionStatsRequest{SessionId: sid}); status.Code(err) != codes.NotFound {
+		t.Fatalf("Server.GetSessionStats on closed group err = %v, want NotFound", err)
+	}
+	if _, err := group.GetSessionStats(ctx, &pb.GetSessionStatsRequest{SessionId: sid}); status.Code(err) != codes.NotFound {
+		t.Fatalf("group.GetSessionStats after close err = %v, want NotFound", err)
+	}
+	if r0.statsCalls != callsBeforeClose {
+		t.Fatalf("closed GetSessionStats queried rank 0: calls=%d, want %d", r0.statsCalls, callsBeforeClose)
+	}
+}
+
 type mockTPRankServer struct {
 	pb.UnimplementedTensorWorkerServer
 	rank                           *mockTPRank
@@ -491,6 +597,14 @@ func (s *mockTPRankServer) CallFunction(c context.Context, r *pb.CallFunctionReq
 }
 func (s *mockTPRankServer) FreeTensors(c context.Context, r *pb.FreeTensorsRequest) (*pb.FreeTensorsResponse, error) {
 	return s.rank.FreeTensors(c, r)
+}
+func (s *mockTPRankServer) GetSessionStats(c context.Context, r *pb.GetSessionStatsRequest) (*pb.GetSessionStatsResponse, error) {
+	resp, err := s.rank.GetSessionStats(c, r)
+	if err == nil && resp != nil && resp.GetDevice() == "" {
+		resp = proto.CloneOf(resp)
+		resp.Device = s.device
+	}
+	return resp, err
 }
 func (s *mockTPRankServer) CloseSession(c context.Context, r *pb.CloseSessionRequest) (*pb.CloseSessionResponse, error) {
 	s.rank.mu.Lock()
@@ -753,11 +867,21 @@ func TestCreateSessionTP(t *testing.T) {
 	if _, err := client.CallFunction(ctx, &pb.CallFunctionRequest{SessionId: sid, Handle: defResp.GetHandle(), InputHandles: []uint64{hX}}); err != nil {
 		t.Fatalf("CallFunction: %v", err)
 	}
+	statsResp, err := client.GetSessionStats(ctx, &pb.GetSessionStatsRequest{SessionId: sid})
+	if err != nil {
+		t.Fatalf("GetSessionStats: %v", err)
+	}
+	if statsResp.GetSessionId() != sid || statsResp.GetDevice() != "cuda:0" || len(statsResp.GetFunctions()) != 1 || statsResp.GetFunctions()[0].GetHandle() != defResp.GetHandle() {
+		t.Fatalf("unexpected GetSessionStatsResponse: %+v", statsResp)
+	}
 	if _, err := client.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sid}); err != nil {
 		t.Fatalf("CloseSession: %v", err)
 	}
 	if !r0.rank.closed || !r1.rank.closed || len(srv.tpSessions.Snapshot()) != 0 {
 		t.Fatalf("CloseSession did not clean up: r0.closed=%v r1.closed=%v tpSessions=%d", r0.rank.closed, r1.rank.closed, len(srv.tpSessions.Snapshot()))
+	}
+	if _, err := client.GetSessionStats(ctx, &pb.GetSessionStatsRequest{SessionId: sid}); status.Code(err) != codes.NotFound {
+		t.Fatalf("GetSessionStats after CloseSession err=%v, want NotFound", err)
 	}
 
 	// Partial CloseSession failure still closes healthy siblings and removes the group.

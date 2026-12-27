@@ -1350,6 +1350,9 @@ func (s *Server) FreeFunctions(ctx context.Context, req *pb.FreeFunctionsRequest
 // occupancy queries to the session's backend TensorWorker.
 func (s *Server) GetSessionStats(ctx context.Context, req *pb.GetSessionStatsRequest) (*pb.GetSessionStatsResponse, error) {
 	sessionID := req.GetSessionId()
+	if tp, ok := s.tpSessions.Get(sessionID); ok {
+		return tp.GetSessionStats(ctx, req)
+	}
 	rs, err := s.resolveWorkerSession(ctx, sessionID)
 	if err != nil {
 		return nil, err
