@@ -888,6 +888,72 @@ def _run_in_subprocess() -> int:
                 self.assertEqual(self.servicer.total_fn_calls() - before_calls, 1)
                 self.assertTrue(torch.allclose(got_cpu, ref_out, atol=1e-2, rtol=1e-2))
 
+        def test_torch_compile_dequantize_fp4_lowers_constant_tensor(self) -> None:
+            from vxpu import remote_compile
+            from vxpu.models import layers
+
+            with torch_vxpu.connect(self.addr, device="cpu"):
+                _seed(23)
+                w_u8_cpu = torch.randint(0, 256, (4, 16), dtype=torch.uint8)
+                s_bf16_cpu = torch.randn((4, 1), dtype=torch.bfloat16)
+                s_e8m0_cpu = torch.randint(120, 130, (4, 1), dtype=torch.uint8).view(torch.float8_e8m0fnu)
+
+                cases: list[tuple[str, torch.Tensor, torch.Tensor, str]] = [
+                    ("u8_bf16_scale", w_u8_cpu, s_bf16_cpu, "float32"),
+                    ("i8_e8m0_scale", w_u8_cpu.view(torch.int8), s_e8m0_cpu, "bfloat16"),
+                ]
+                for label, w_cpu, s_cpu, want_lut_dtype in cases:
+                    want = layers.dequantize_fp4(w_cpu, s_cpu, torch.bfloat16)
+                    w_v = w_cpu.to("vxpu")
+                    s_v = s_cpu.to("vxpu")
+                    for be_name, be in (
+                        ("eager_worker", remote_compile.backend),
+                        ("compiled_worker", remote_compile.compiled_backend),
+                    ):
+                        torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+                        before_reqs = len(self.servicer.define_requests)
+
+                        def _dequant(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+                            return layers.dequantize_fp4(weight, scale, torch.bfloat16)
+
+                        compiled_fn = torch.compile(_dequant, backend=be, fullgraph=True)
+                        with (
+                            torch.no_grad(),
+                            self.assertNoLogs("vxpu.remote_compile", level="WARNING"),
+                            self.assertNoLogs("vxpu.worker_server", level="WARNING"),
+                        ):
+                            got = compiled_fn(w_v, s_v).cpu()
+                        self.assertTrue(torch.equal(got, want), f"{label}/{be_name} mismatch")
+                        new_reqs = self.servicer.define_requests[before_reqs:]
+                        self.assertEqual(len(new_reqs), 1, f"{label}/{be_name} expected 1 DefineFunction")
+                        req = new_reqs[0]
+                        tensor_ops = [
+                            (idx, op) for idx, op in enumerate(req.ops) if op.op == "aten.tensor.default"
+                        ]
+                        self.assertEqual(len(tensor_ops), 1, f"{label}/{be_name} ops={[op.op for op in req.ops]}")
+                        op_idx, lut_op = tensor_ops[0]
+                        lut_kw = {k.name: k.value for k in lut_op.kwargs}
+                        self.assertEqual(lut_kw["dtype"].dtype_val, want_lut_dtype)
+                        self.assertEqual(lut_kw["device"].device_val, "")
+                        lut_slot = req.num_inputs + len(req.bound_input_handles) + op_idx
+                        self.assertEqual(list(req.slot_meta[lut_slot].shape), [16])
+                        self.assertEqual(req.slot_meta[lut_slot].dtype, want_lut_dtype)
+
+                # Non-remote torch.tensor targeting CPU aborts lowering cleanly instead of emitting DefineFunction.
+                torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+                before_reqs = len(self.servicer.define_requests)
+
+                def _cpu_const(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                    return x + 1.0, torch.tensor([1.0, 2.0], device="cpu")
+
+                compiled_cpu = torch.compile(_cpu_const, backend=remote_compile.backend, fullgraph=True)
+                with torch.no_grad():
+                    out_v, out_c = compiled_cpu(torch.ones(2, device="vxpu"))
+                self.assertEqual(len(self.servicer.define_requests), before_reqs)
+                self.assertEqual(out_c.device.type, "cpu")
+                torch.testing.assert_close(out_v.cpu(), torch.full((2,), 2.0))
+                torch.testing.assert_close(out_c, torch.tensor([1.0, 2.0]))
+
         def test_queued_500_op_batch(self) -> None:
             with torch_vxpu.connect(self.addr, device="cpu"):
                 torch_vxpu.set_batch_limit(2000)
