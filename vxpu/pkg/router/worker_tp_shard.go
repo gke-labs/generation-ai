@@ -853,104 +853,19 @@ func stepTPBackward(g *ssaGraph, n *ssaNode, sd tpShardDim, worldSize int) ([]tp
 			return []tpSlotDim{{src, tpShardDim{dim: nextDim, splitHalves: sd.splitHalves}}}, nil, nil
 		}
 	case op == "aten.permute.default":
-		if b, ok := bindOp(n.op, op, 0, "self", "dims"); ok {
-			src, okS := argSlot(b[0])
-			dims, okD := argIntSeq(b[1])
-			if okS && okD && g.meta(src) != nil && len(dims) == len(outS) && len(g.meta(src).GetShape()) == len(outS) {
-				seen, inDim := make([]bool, len(outS)), -1
-				for outD, raw := range dims {
-					d := normDim(raw, len(outS))
-					if d < 0 || d >= len(outS) || seen[d] {
-						return nil, nil, nil
-					}
-					seen[d] = true
-					if outD == sd.dim {
-						inDim = d
-					}
-				}
-				if inDim >= 0 && g.meta(src).GetShape()[inDim] == outS[sd.dim] {
-					return []tpSlotDim{{src, tpShardDim{dim: inDim, splitHalves: sd.splitHalves}}}, nil, nil
-				}
-			}
-		}
+		return stepTPPermute(g, n, outS, sd)
 	case op == "aten.expand.default":
-		if b, ok := bindOp(n.op, op, 0, "self", "size", "implicit"); ok && isIntSeqArg(b[1]) {
-			if src, okS := argSlot(b[0]); okS && g.meta(src) != nil {
-				inS := g.meta(src).GetShape()
-				if inDim := sd.dim - (len(outS) - len(inS)); len(inS) <= len(outS) && inDim >= 0 && inS[inDim] == outS[sd.dim] {
-					return []tpSlotDim{{src, tpShardDim{dim: inDim, splitHalves: sd.splitHalves}}}, nil, nil
-				}
-			}
-		}
+		return stepTPExpand(g, n, outS, sd)
 	case op == "aten.slice.Tensor":
-		if b, ok := bindOp(n.op, op, 0, "self", "dim", "start", "end", "step"); ok {
-			if src, okS := argSlot(b[0]); okS && g.meta(src) != nil && len(g.meta(src).GetShape()) == len(outS) {
-				inS := g.meta(src).GetShape()
-				if d, okD := optNormDim(b[1], len(inS)); okD && inS[sd.dim] == outS[sd.dim] {
-					end, okEnd := argInt(b[3])
-					full := (isNoneArg(b[2]) || argIntEq(b[2], 0)) && (isNoneArg(b[3]) || (okEnd && end >= inS[d])) && (isNoneArg(b[4]) || argIntEq(b[4], 1))
-					if d != sd.dim || full {
-						return []tpSlotDim{{src, sd}}, nil, nil
-					}
-				}
-			}
-		}
+		return stepTPSlice(g, n, outS, sd)
 	case op == "aten.select.int" || op == "aten.unbind.int":
-		b, ok := bindOp(n.op, "aten.select.int", 0, "self", "dim", "index")
-		if op == "aten.unbind.int" {
-			b, ok = bindOp(n.op, op, n.op.GetUnpackOutputs(), "self", "dim")
-		}
-		if ok {
-			if src, okS := argSlot(b[0]); okS && g.meta(src) != nil && len(g.meta(src).GetShape()) == len(outS)+1 {
-				inS := g.meta(src).GetShape()
-				if d, okD := optNormDim(b[1], len(inS)); okD && (op != "aten.unbind.int" || inS[d] == int64(len(n.outputs))) {
-					inDim := sd.dim
-					if d <= inDim {
-						inDim++
-					}
-					if inS[inDim] == outS[sd.dim] {
-						return []tpSlotDim{{src, tpShardDim{dim: inDim, splitHalves: sd.splitHalves}}}, nil, nil
-					}
-				}
-			}
-		}
+		return stepTPSelectOrUnbind(g, n, outS, sd)
 	case op == "aten.cat.default" || op == "aten.stack.default":
-		if b, ok := bindOp(n.op, op, 0, "tensors", "dim"); ok {
-			seq, okSeq := b[0].GetKind().(*pb.OpArg_SequenceVal)
-			d, okD := optNormDim(b[1], len(outS))
-			if okSeq && len(seq.SequenceVal.GetItems()) > 0 && okD && d != sd.dim {
-				wantRank, inDim := len(outS), sd.dim
-				if op == "aten.stack.default" {
-					wantRank--
-					if d < sd.dim {
-						inDim--
-					}
-				}
-				next := make([]tpSlotDim, 0, len(seq.SequenceVal.GetItems()))
-				for _, it := range seq.SequenceVal.GetItems() {
-					s, okS := argSlot(it)
-					if !okS || g.meta(s) == nil || len(g.meta(s).GetShape()) != wantRank || g.meta(s).GetShape()[inDim] != outS[sd.dim] {
-						return nil, nil, nil
-					}
-					next = append(next, tpSlotDim{s, tpShardDim{dim: inDim, splitHalves: sd.splitHalves}})
-				}
-				return next, nil, nil
-			}
-		}
+		return stepTPCatOrStack(g, n, outS, sd)
 	case (op == "aten.amax.default" || op == "aten.sum.dim_IntList") && !sd.splitHalves:
 		return stepTPReduce(g, n, outS, sd)
 	case (op == "aten.softmax.int" || op == "aten._softmax.default") && !sd.splitHalves:
-		b, ok := bindOp(n.op, "aten.softmax.int", 0, "self", "dim", "dtype")
-		if op == "aten._softmax.default" {
-			b, ok = bindOp(n.op, op, 0, "self", "dim", "half_to_float")
-		}
-		if ok {
-			src, okS := argSlot(b[0])
-			d, okD := argNormDim(b[1], len(outS))
-			if okS && okD && d != sd.dim && sameValidShape(g.meta(src), g.meta(n.outputs[0]), false) {
-				return []tpSlotDim{{src, sd}}, nil, nil
-			}
-		}
+		return stepTPSoftmax(g, n, outS, sd)
 	case op == "aten.einsum.default" && !sd.splitHalves:
 		return stepTPEinsum(g, n, outS, sd)
 	case (op == "aten.bmm.default" || op == "aten.matmul.default") && !sd.splitHalves:
@@ -984,6 +899,145 @@ func optNormDim(a *pb.OpArg, rank int) (int, bool) {
 		return 0, true
 	}
 	return argNormDim(a, rank)
+}
+
+func stepTPPermute(g *ssaGraph, n *ssaNode, outS []int64, sd tpShardDim) ([]tpSlotDim, []uint32, error) {
+	b, ok := bindOp(n.op, "aten.permute.default", 0, "self", "dims")
+	if !ok {
+		return nil, nil, nil
+	}
+	src, okS := argSlot(b[0])
+	dims, okD := argIntSeq(b[1])
+	if !okS || !okD || g.meta(src) == nil || len(dims) != len(outS) || len(g.meta(src).GetShape()) != len(outS) {
+		return nil, nil, nil
+	}
+	seen, inDim := make([]bool, len(outS)), -1
+	for outD, raw := range dims {
+		d := normDim(raw, len(outS))
+		if d < 0 || d >= len(outS) || seen[d] {
+			return nil, nil, nil
+		}
+		seen[d] = true
+		if outD == sd.dim {
+			inDim = d
+		}
+	}
+	if inDim < 0 || g.meta(src).GetShape()[inDim] != outS[sd.dim] {
+		return nil, nil, nil
+	}
+	return []tpSlotDim{{src, tpShardDim{dim: inDim, splitHalves: sd.splitHalves}}}, nil, nil
+}
+
+func stepTPExpand(g *ssaGraph, n *ssaNode, outS []int64, sd tpShardDim) ([]tpSlotDim, []uint32, error) {
+	b, ok := bindOp(n.op, "aten.expand.default", 0, "self", "size", "implicit")
+	if !ok || !isIntSeqArg(b[1]) {
+		return nil, nil, nil
+	}
+	src, okS := argSlot(b[0])
+	if !okS || g.meta(src) == nil {
+		return nil, nil, nil
+	}
+	inS := g.meta(src).GetShape()
+	if inDim := sd.dim - (len(outS) - len(inS)); len(inS) <= len(outS) && inDim >= 0 && inS[inDim] == outS[sd.dim] {
+		return []tpSlotDim{{src, tpShardDim{dim: inDim, splitHalves: sd.splitHalves}}}, nil, nil
+	}
+	return nil, nil, nil
+}
+
+func stepTPSlice(g *ssaGraph, n *ssaNode, outS []int64, sd tpShardDim) ([]tpSlotDim, []uint32, error) {
+	b, ok := bindOp(n.op, "aten.slice.Tensor", 0, "self", "dim", "start", "end", "step")
+	if !ok {
+		return nil, nil, nil
+	}
+	src, okS := argSlot(b[0])
+	if !okS || g.meta(src) == nil || len(g.meta(src).GetShape()) != len(outS) {
+		return nil, nil, nil
+	}
+	inS := g.meta(src).GetShape()
+	d, okD := optNormDim(b[1], len(inS))
+	if !okD || inS[sd.dim] != outS[sd.dim] {
+		return nil, nil, nil
+	}
+	end, okEnd := argInt(b[3])
+	full := (isNoneArg(b[2]) || argIntEq(b[2], 0)) && (isNoneArg(b[3]) || (okEnd && end >= inS[d])) && (isNoneArg(b[4]) || argIntEq(b[4], 1))
+	if d != sd.dim || full {
+		return []tpSlotDim{{src, sd}}, nil, nil
+	}
+	return nil, nil, nil
+}
+
+func stepTPSelectOrUnbind(g *ssaGraph, n *ssaNode, outS []int64, sd tpShardDim) ([]tpSlotDim, []uint32, error) {
+	op := n.op.GetOp()
+	b, ok := bindOp(n.op, "aten.select.int", 0, "self", "dim", "index")
+	if op == "aten.unbind.int" {
+		b, ok = bindOp(n.op, op, n.op.GetUnpackOutputs(), "self", "dim")
+	}
+	if !ok {
+		return nil, nil, nil
+	}
+	src, okS := argSlot(b[0])
+	if !okS || g.meta(src) == nil || len(g.meta(src).GetShape()) != len(outS)+1 {
+		return nil, nil, nil
+	}
+	inS := g.meta(src).GetShape()
+	d, okD := optNormDim(b[1], len(inS))
+	if !okD || (op == "aten.unbind.int" && inS[d] != int64(len(n.outputs))) {
+		return nil, nil, nil
+	}
+	inDim := sd.dim
+	if d <= inDim {
+		inDim++
+	}
+	if inS[inDim] != outS[sd.dim] {
+		return nil, nil, nil
+	}
+	return []tpSlotDim{{src, tpShardDim{dim: inDim, splitHalves: sd.splitHalves}}}, nil, nil
+}
+
+func stepTPCatOrStack(g *ssaGraph, n *ssaNode, outS []int64, sd tpShardDim) ([]tpSlotDim, []uint32, error) {
+	op := n.op.GetOp()
+	b, ok := bindOp(n.op, op, 0, "tensors", "dim")
+	if !ok {
+		return nil, nil, nil
+	}
+	seq, okSeq := b[0].GetKind().(*pb.OpArg_SequenceVal)
+	d, okD := optNormDim(b[1], len(outS))
+	if !okSeq || len(seq.SequenceVal.GetItems()) == 0 || !okD || d == sd.dim {
+		return nil, nil, nil
+	}
+	wantRank, inDim := len(outS), sd.dim
+	if op == "aten.stack.default" {
+		wantRank--
+		if d < sd.dim {
+			inDim--
+		}
+	}
+	next := make([]tpSlotDim, 0, len(seq.SequenceVal.GetItems()))
+	for _, it := range seq.SequenceVal.GetItems() {
+		s, okS := argSlot(it)
+		if !okS || g.meta(s) == nil || len(g.meta(s).GetShape()) != wantRank || g.meta(s).GetShape()[inDim] != outS[sd.dim] {
+			return nil, nil, nil
+		}
+		next = append(next, tpSlotDim{s, tpShardDim{dim: inDim, splitHalves: sd.splitHalves}})
+	}
+	return next, nil, nil
+}
+
+func stepTPSoftmax(g *ssaGraph, n *ssaNode, outS []int64, sd tpShardDim) ([]tpSlotDim, []uint32, error) {
+	op := n.op.GetOp()
+	b, ok := bindOp(n.op, "aten.softmax.int", 0, "self", "dim", "dtype")
+	if op == "aten._softmax.default" {
+		b, ok = bindOp(n.op, op, 0, "self", "dim", "half_to_float")
+	}
+	if !ok {
+		return nil, nil, nil
+	}
+	src, okS := argSlot(b[0])
+	d, okD := argNormDim(b[1], len(outS))
+	if !okS || !okD || d == sd.dim || !sameValidShape(g.meta(src), g.meta(n.outputs[0]), false) {
+		return nil, nil, nil
+	}
+	return []tpSlotDim{{src, sd}}, nil, nil
 }
 
 func stepTPChunk(g *ssaGraph, n *ssaNode, sd tpShardDim, worldSize int) ([]tpSlotDim, []uint32, error) {

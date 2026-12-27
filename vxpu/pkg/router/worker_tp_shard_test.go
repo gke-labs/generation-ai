@@ -244,22 +244,6 @@ func evalClamp(op *pb.FunctionOp, src testTensor) testTensor {
 	return testTensor{shape: slices.Clone(src.shape), data: buf}
 }
 
-func evalSumDim(src testTensor, dim int) testTensor {
-	outer, _ := shapeNumel(src.shape[:dim])
-	inner, _ := shapeNumel(src.shape[dim+1:])
-	dimSz := src.shape[dim]
-	shape := slices.Concat(src.shape[:dim], src.shape[dim+1:])
-	out := make([]float64, outer*inner)
-	for o := range outer {
-		for d := range dimSz {
-			for i := range inner {
-				out[o*inner+i] += src.data[(o*dimSz+d)*inner+i]
-			}
-		}
-	}
-	return testTensor{shape: shape, data: out}
-}
-
 func evalSDPA(q, k, v testTensor) testTensor {
 	bsz, hq, sq, d, hk, sk := q.shape[0], q.shape[1], q.shape[2], q.shape[3], k.shape[1], k.shape[2]
 	scale, out := 1.0/math.Sqrt(float64(d)), make([]float64, len(q.data))
@@ -356,6 +340,10 @@ func evalTPMultiRank(t *testing.T, reqs []*pb.DefineFunctionRequest, rankInputs 
 				slots[r] = append(slots[r], a, b)
 				continue
 			}
+			if outs, ok := evalCSA2Op(t, op, slots[r]); ok {
+				slots[r] = append(slots[r], outs...)
+				continue
+			}
 			var out testTensor
 			switch {
 			case op.GetOp() == bf16IndexedMatvecWorkerOp:
@@ -377,24 +365,6 @@ func evalTPMultiRank(t *testing.T, reqs []*pb.DefineFunctionRequest, rankInputs 
 			case op.GetOp() == "aten.to.dtype" || op.GetOp() == "aten._to_copy.default":
 				src := slots[r][args[0].GetValueSlot()]
 				out = testTensor{shape: slices.Clone(src.shape), data: slices.Clone(src.data)}
-			case op.GetOp() == "aten.mul.Tensor":
-				a, b := slots[r][args[0].GetValueSlot()], slots[r][args[1].GetValueSlot()]
-				buf := make([]float64, len(a.data))
-				last := len(a.shape) - 1
-				trailingBroadcast := len(a.shape) > 0 && len(a.shape) == len(b.shape) &&
-					slices.Equal(a.shape[:last], b.shape[:last]) && b.shape[last] == 1 && a.shape[last] > 1
-				for i := range buf {
-					bi := i % len(b.data)
-					if trailingBroadcast {
-						bi = i / int(a.shape[last])
-					}
-					buf[i] = a.data[i] * b.data[bi]
-				}
-				out = testTensor{shape: slices.Clone(a.shape), data: buf}
-			case op.GetOp() == "aten.sum.dim_IntList":
-				src := slots[r][args[0].GetValueSlot()]
-				dim, _ := argNormDim(args[1].GetSequenceVal().GetItems()[0], len(src.shape))
-				out = evalSumDim(src, dim)
 			case op.GetOp() == "aten.lt.Scalar":
 				v := 0.0
 				if slots[r][args[0].GetValueSlot()].data[0] < evalFloatArg(args[1]) {
@@ -408,17 +378,6 @@ func evalTPMultiRank(t *testing.T, reqs []*pb.DefineFunctionRequest, rankInputs 
 					buf[i] = x + delta
 				}
 				out = testTensor{shape: slices.Clone(src.shape), data: buf}
-			case op.GetOp() == "aten.transpose.int" && len(slots[r][args[0].GetValueSlot()].shape) == 4:
-				src := slots[r][args[0].GetValueSlot()]
-				b, d1, d2, d3, buf := src.shape[0], src.shape[1], src.shape[2], src.shape[3], make([]float64, len(src.data))
-				for i := range b {
-					for j := range d1 {
-						for k := range d2 {
-							copy(buf[((i*d2+k)*d1+j)*d3:((i*d2+k)*d1+j+1)*d3], src.data[((i*d1+j)*d2+k)*d3:((i*d1+j)*d2+k+1)*d3])
-						}
-					}
-				}
-				out = testTensor{shape: []int64{b, d2, d1, d3}, data: buf}
 			case op.GetOp() == "aten.scaled_dot_product_attention.default":
 				out = evalSDPA(slots[r][args[0].GetValueSlot()], slots[r][args[1].GetValueSlot()], slots[r][args[2].GetValueSlot()])
 			default:
