@@ -781,6 +781,113 @@ def _run_in_subprocess() -> int:
                 self.assertEqual(out_cpu.device.type, "cpu")
                 self.assertTrue(torch.allclose(out_cpu, a_cpu + 1.0, atol=1e-5))
 
+        def test_float8_e8m0fnu_round_trip_and_compile_fp4_moe(self) -> None:
+            from vxpu.models import layers
+
+            with torch_vxpu.connect(self.addr, device="cpu") as vsess:
+                self.assertTrue(vsess.supports_dtype(torch.float8_e8m0fnu))
+
+                # 1. PutTensor / GetTensor round-trip (sync, non_blocking, and eager indexing).
+                raw_u8 = torch.tensor(
+                    [[[125, 127], [126, 128]], [[124, 129], [127, 125]]],
+                    dtype=torch.uint8,
+                )
+                scales_cpu = raw_u8.view(torch.float8_e8m0fnu)
+                scales_vx = scales_cpu.to("vxpu")
+                self.assertEqual(scales_vx.dtype, torch.float8_e8m0fnu)
+                self.assertTrue(torch.equal(scales_vx.cpu().view(torch.uint8), raw_u8))
+
+                nb_dst = torch.empty_like(scales_cpu)
+                nb_dst.copy_(scales_vx, non_blocking=True)
+                torch_vxpu.synchronize()
+                self.assertTrue(torch.equal(nb_dst.view(torch.uint8), raw_u8))
+
+                idx_cpu = torch.tensor([1, 0], dtype=torch.int64)
+                idx_vx = idx_cpu.to("vxpu")
+                self.assertTrue(
+                    torch.equal(scales_vx[idx_vx].cpu().view(torch.uint8), raw_u8[idx_cpu])
+                )
+
+                # 2. torch.compile lowers returning float8_e8m0fnu through DefineFunction.
+                torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+                before_define = self.servicer.define_calls
+                before_calls = self.servicer.total_fn_calls()
+
+                def select_scales(s: torch.Tensor, i: torch.Tensor) -> torch.Tensor:
+                    return s[i]
+
+                compiled_select = torch.compile(select_scales, backend=remote.backend)
+                with self.assertNoLogs("vxpu.remote_compile", level="WARNING"):
+                    sel_vx = compiled_select(scales_vx, idx_vx)
+                self.assertEqual(sel_vx.dtype, torch.float8_e8m0fnu)
+                self.assertTrue(torch.equal(sel_vx.cpu().view(torch.uint8), raw_u8[idx_cpu]))
+                self.assertEqual(self.servicer.define_calls - before_define, 1)
+                self.assertEqual(self.servicer.total_fn_calls() - before_calls, 1)
+
+                # 3. Eager dequantize_fp4 and compiled packed FP4 MoE indexing with UE8M0 scales.
+                torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+                _seed(29)
+                num_experts, n_out, k_in, block_size = 4, 8, 64, 32
+                w_cpu = torch.randint(
+                    0, 256, (num_experts, n_out, k_in // 2), dtype=torch.uint8
+                )
+                s_cpu = torch.randint(
+                    124, 130, (num_experts, n_out, k_in // block_size), dtype=torch.uint8
+                ).view(torch.float8_e8m0fnu)
+                x_cpu = torch.randn(2, 1, k_in, dtype=torch.bfloat16)
+                moe_idx_cpu = torch.tensor([2, 0], dtype=torch.int64)
+                lut_cpu = torch.tensor(
+                    (
+                        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+                    ),
+                    dtype=torch.bfloat16,
+                )
+
+                ref_deq = layers.dequantize_fp4(
+                    w_cpu[moe_idx_cpu], s_cpu[moe_idx_cpu], torch.bfloat16
+                )
+                ref_out = torch.bmm(x_cpu, ref_deq.transpose(1, 2))
+
+                w_vx = w_cpu.to("vxpu")
+                s_vx = s_cpu.to("vxpu")
+                x_vx = x_cpu.to("vxpu")
+                moe_idx_vx = moe_idx_cpu.to("vxpu")
+                lut_vx = lut_cpu.to("vxpu")
+
+                eager_deq_vx = layers.dequantize_fp4(
+                    w_vx[moe_idx_vx], s_vx[moe_idx_vx], torch.bfloat16
+                )
+                self.assertTrue(torch.equal(eager_deq_vx.cpu(), ref_deq))
+
+                def fp4_moe_proj(
+                    x: torch.Tensor,
+                    w_bank: torch.Tensor,
+                    s_bank: torch.Tensor,
+                    expert_idx: torch.Tensor,
+                    lut: torch.Tensor,
+                ) -> torch.Tensor:
+                    w_sel = w_bank[expert_idx]
+                    s_sel = s_bank[expert_idx]
+                    low = lut[(w_sel & 0x0F).long()]
+                    high = lut[((w_sel >> 4) & 0x0F).long()]
+                    vals = torch.stack((low, high), dim=-1).flatten(-2)
+                    w_deq = (
+                        vals.reshape(*vals.shape[:-1], s_sel.shape[-1], block_size)
+                        * s_sel.to(torch.bfloat16).unsqueeze(-1)
+                    ).flatten(-2)
+                    return torch.bmm(x, w_deq.transpose(1, 2))
+
+                before_define = self.servicer.define_calls
+                before_calls = self.servicer.total_fn_calls()
+                compiled_moe = torch.compile(fp4_moe_proj, backend=remote.backend)
+                with self.assertNoLogs("vxpu.remote_compile", level="WARNING"):
+                    got_vx = compiled_moe(x_vx, w_vx, s_vx, moe_idx_vx, lut_vx)
+                got_cpu = got_vx.cpu()
+                self.assertEqual(self.servicer.define_calls - before_define, 1)
+                self.assertEqual(self.servicer.total_fn_calls() - before_calls, 1)
+                self.assertTrue(torch.allclose(got_cpu, ref_out, atol=1e-2, rtol=1e-2))
+
         def test_queued_500_op_batch(self) -> None:
             with torch_vxpu.connect(self.addr, device="cpu"):
                 torch_vxpu.set_batch_limit(2000)
