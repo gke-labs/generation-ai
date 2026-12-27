@@ -65,6 +65,135 @@ func sliceTensorDim(src testTensor, dim, rank, worldSize int) testTensor {
 	return testTensor{shape: shape, data: out}
 }
 
+func sliceTensorSpec(src testTensor, spec WeightShardSpec, rank, worldSize int) testTensor {
+	if !spec.Sharded {
+		return src
+	}
+	if !spec.SplitHalves {
+		return sliceTensorDim(src, spec.Dim, rank, worldSize)
+	}
+	dim := spec.Dim
+	outer, _ := shapeNumel(src.shape[:dim])
+	inner, _ := shapeNumel(src.shape[dim+1:])
+	dimSz, half := src.shape[dim], src.shape[dim]/2
+	halfChunk := half / int64(worldSize)
+	shape := slices.Clone(src.shape)
+	shape[dim] = 2 * halfChunk
+	out := make([]float64, outer*2*halfChunk*inner)
+	for o := range outer {
+		dstOff := o * 2 * halfChunk * inner
+		gOff := (o*dimSz + int64(rank)*halfChunk) * inner
+		uOff := (o*dimSz + half + int64(rank)*halfChunk) * inner
+		copy(out[dstOff:dstOff+halfChunk*inner], src.data[gOff:gOff+halfChunk*inner])
+		copy(out[dstOff+halfChunk*inner:dstOff+2*halfChunk*inner], src.data[uOff:uOff+halfChunk*inner])
+	}
+	return testTensor{shape: shape, data: out}
+}
+
+func evalIndexedMatvec(x, w, idx testTensor, scale *testTensor) testTensor {
+	m, topK, n := idx.shape[0], idx.shape[1], w.shape[1]
+	k := w.shape[2]
+	var blockSize, numBlocks int64
+	if scale != nil {
+		k = w.shape[2] * 2
+		numBlocks = scale.shape[2]
+		blockSize = k / numBlocks
+	}
+	out := make([]float64, m*topK*n)
+	xIs3D := len(x.shape) == 3
+	for mi := range m {
+		for ki := range topK {
+			e := int64(idx.data[mi*topK+ki])
+			xBase := mi * k
+			if xIs3D {
+				xBase = (mi*topK + ki) * k
+			}
+			for ni := range n {
+				acc := 0.0
+				if scale == nil {
+					wBase := (e*n + ni) * k
+					for ci := range k {
+						acc += x.data[xBase+ci] * w.data[wBase+ci]
+					}
+				} else {
+					wBase := (e*n + ni) * (k / 2)
+					sBase := (e*n + ni) * numBlocks
+					for bi := range k / 2 {
+						b := uint8(int64(w.data[wBase+bi]) & 0xff)
+						c0, c1 := bi*2, bi*2+1
+						acc += x.data[xBase+c0] * fp4E2M1LUT[b&0x0f] * scale.data[sBase+c0/blockSize]
+						acc += x.data[xBase+c1] * fp4E2M1LUT[(b>>4)&0x0f] * scale.data[sBase+c1/blockSize]
+					}
+				}
+				out[(mi*topK+ki)*n+ni] = acc
+			}
+		}
+	}
+	return testTensor{shape: []int64{m, topK, n}, data: out}
+}
+
+func evalChunk2(src testTensor, dim int) (testTensor, testTensor) {
+	outer, _ := shapeNumel(src.shape[:dim])
+	inner, _ := shapeNumel(src.shape[dim+1:])
+	dimSz, half := src.shape[dim], src.shape[dim]/2
+	shape := slices.Clone(src.shape)
+	shape[dim] = half
+	a, b := make([]float64, outer*half*inner), make([]float64, outer*half*inner)
+	for o := range outer {
+		off := o * dimSz * inner
+		copy(a[o*half*inner:(o+1)*half*inner], src.data[off:off+half*inner])
+		copy(b[o*half*inner:(o+1)*half*inner], src.data[off+half*inner:off+dimSz*inner])
+	}
+	return testTensor{shape: shape, data: a}, testTensor{shape: slices.Clone(shape), data: b}
+}
+
+func evalClamp(op *pb.FunctionOp, src testTensor) testTensor {
+	minV, maxV := math.Inf(-1), math.Inf(1)
+	args := op.GetArgs()
+	switch op.GetOp() {
+	case "aten.clamp.default":
+		if len(args) >= 2 && !isNoneArg(args[1]) {
+			minV = evalFloatArg(args[1])
+		}
+		if len(args) >= 3 && !isNoneArg(args[2]) {
+			maxV = evalFloatArg(args[2])
+		}
+		for _, kw := range op.GetKwargs() {
+			if kw.GetName() == "min" && !isNoneArg(kw.GetValue()) {
+				minV = evalFloatArg(kw.GetValue())
+			}
+			if kw.GetName() == "max" && !isNoneArg(kw.GetValue()) {
+				maxV = evalFloatArg(kw.GetValue())
+			}
+		}
+	case "aten.clamp_min.default":
+		minV = evalFloatArg(args[1])
+	case "aten.clamp_max.default":
+		maxV = evalFloatArg(args[1])
+	}
+	buf := make([]float64, len(src.data))
+	for i, v := range src.data {
+		buf[i] = min(max(v, minV), maxV)
+	}
+	return testTensor{shape: slices.Clone(src.shape), data: buf}
+}
+
+func evalSumDim(src testTensor, dim int) testTensor {
+	outer, _ := shapeNumel(src.shape[:dim])
+	inner, _ := shapeNumel(src.shape[dim+1:])
+	dimSz := src.shape[dim]
+	shape := slices.Concat(src.shape[:dim], src.shape[dim+1:])
+	out := make([]float64, outer*inner)
+	for o := range outer {
+		for d := range dimSz {
+			for i := range inner {
+				out[o*inner+i] += src.data[(o*dimSz+d)*inner+i]
+			}
+		}
+	}
+	return testTensor{shape: shape, data: out}
+}
+
 func evalSDPA(q, k, v testTensor) testTensor {
 	bsz, hq, sq, d, hk, sk := q.shape[0], q.shape[1], q.shape[2], q.shape[3], k.shape[1], k.shape[2]
 	scale, out := 1.0/math.Sqrt(float64(d)), make([]float64, len(q.data))
@@ -151,8 +280,46 @@ func evalTPMultiRank(t *testing.T, reqs []*pb.DefineFunctionRequest, rankInputs 
 		}
 		for r, req := range reqs {
 			op, args := req.GetOps()[opIdx], req.GetOps()[opIdx].GetArgs()
+			if op.GetOp() == "aten.chunk.default" {
+				src := slots[r][args[0].GetValueSlot()]
+				dim := 0
+				if len(args) >= 3 && !isNoneArg(args[2]) {
+					dim, _ = argNormDim(args[2], len(src.shape))
+				}
+				a, b := evalChunk2(src, dim)
+				slots[r] = append(slots[r], a, b)
+				continue
+			}
 			var out testTensor
 			switch {
+			case op.GetOp() == bf16IndexedMatvecWorkerOp:
+				out = evalIndexedMatvec(slots[r][args[0].GetValueSlot()], slots[r][args[1].GetValueSlot()], slots[r][args[2].GetValueSlot()], nil)
+			case op.GetOp() == fp4IndexedMatvecWorkerOp:
+				sc := slots[r][args[2].GetValueSlot()]
+				out = evalIndexedMatvec(slots[r][args[0].GetValueSlot()], slots[r][args[1].GetValueSlot()], slots[r][args[3].GetValueSlot()], &sc)
+			case op.GetOp() == "aten.clamp.default" || op.GetOp() == "aten.clamp_min.default" || op.GetOp() == "aten.clamp_max.default":
+				out = evalClamp(op, slots[r][args[0].GetValueSlot()])
+			case op.GetOp() == "aten.to.dtype" || op.GetOp() == "aten._to_copy.default":
+				src := slots[r][args[0].GetValueSlot()]
+				out = testTensor{shape: slices.Clone(src.shape), data: slices.Clone(src.data)}
+			case op.GetOp() == "aten.mul.Tensor":
+				a, b := slots[r][args[0].GetValueSlot()], slots[r][args[1].GetValueSlot()]
+				buf := make([]float64, len(a.data))
+				last := len(a.shape) - 1
+				trailingBroadcast := len(a.shape) > 0 && len(a.shape) == len(b.shape) &&
+					slices.Equal(a.shape[:last], b.shape[:last]) && b.shape[last] == 1 && a.shape[last] > 1
+				for i := range buf {
+					bi := i % len(b.data)
+					if trailingBroadcast {
+						bi = i / int(a.shape[last])
+					}
+					buf[i] = a.data[i] * b.data[bi]
+				}
+				out = testTensor{shape: slices.Clone(a.shape), data: buf}
+			case op.GetOp() == "aten.sum.dim_IntList":
+				src := slots[r][args[0].GetValueSlot()]
+				dim, _ := argNormDim(args[1].GetSequenceVal().GetItems()[0], len(src.shape))
+				out = evalSumDim(src, dim)
 			case op.GetOp() == "aten.lt.Scalar":
 				v := 0.0
 				if slots[r][args[0].GetValueSlot()].data[0] < evalFloatArg(args[1]) {
@@ -210,7 +377,7 @@ func assertTPPlanEquiv(t *testing.T, req *pb.DefineFunctionRequest, worldSize in
 		rankInputs[r] = slices.Clone(fullInputs)
 		for bi, spec := range plan.WeightShards {
 			if spec.Sharded {
-				rankInputs[r][dyn+bi] = sliceTensorDim(fullInputs[dyn+bi], spec.Dim, r, worldSize)
+				rankInputs[r][dyn+bi] = sliceTensorSpec(fullInputs[dyn+bi], spec, r, worldSize)
 			}
 			if !slices.Equal(rankInputs[r][dyn+bi].shape, spec.RankShapes[r]) {
 				t.Fatalf("weight[%d] rank %d shape=%v, manifest=%v", bi, r, rankInputs[r][dyn+bi].shape, spec.RankShapes[r])
@@ -345,7 +512,8 @@ func TestShardDefineFunctionTP_FailClosed(t *testing.T) {
 }
 
 func wrapTPWhileLoop(block *pb.DefineFunctionRequest, iters int64, includePrefill bool) *pb.DefineFunctionRequest {
-	nBound, nIn := len(block.GetBoundInputHandles()), int(block.GetNumInputs())+len(block.GetBoundInputHandles())
+	nDyn, nBound := int(block.GetNumInputs()), len(block.GetBoundInputHandles())
+	nIn := nDyn + nBound
 	stepMeta := &pb.SlotMeta{Dtype: "int64"}
 	inMetas := append([]*pb.SlotMeta{stepMeta}, block.GetSlotMeta()[:nIn]...)
 	shift := func(inDelta, opDelta uint32) ([]*pb.FunctionOp, []*pb.SlotMeta) {
@@ -366,7 +534,7 @@ func wrapTPWhileLoop(block *pb.DefineFunctionRequest, iters int64, includePrefil
 		}
 		return ops, metas
 	}
-	numLoopIn, inv := uint32(1+nIn), make([]uint32, nBound)
+	numLoopIn, inv := uint32(1+nIn), make([]uint32, nIn-1)
 	for i := range inv {
 		inv[i] = uint32(2 + i)
 	}
@@ -388,7 +556,7 @@ func wrapTPWhileLoop(block *pb.DefineFunctionRequest, iters int64, includePrefil
 	outerOps = append(outerOps, &pb.FunctionOp{WhileLoop: &pb.WhileLoopOp{Cond: cond, Body: body, CarriedSlots: []uint32{0, carriedX}, InvariantSlots: inv}})
 	outerMetas = append(outerMetas, proto.CloneOf(stepMeta), proto.CloneOf(block.GetSlotMeta()[0]))
 	return &pb.DefineFunctionRequest{
-		NumInputs: 2, BoundInputHandles: slices.Clone(block.GetBoundInputHandles()),
+		NumInputs: uint32(1 + nDyn), BoundInputHandles: slices.Clone(block.GetBoundInputHandles()),
 		Ops: outerOps, OutputSlots: []uint32{wlStart + 1}, SlotMeta: outerMetas,
 	}
 }
@@ -532,6 +700,322 @@ func TestShardDefineFunctionTP_WhileLoopConflicts(t *testing.T) {
 			t.Fatalf("%s: invalid test SSA graph", tc.name)
 		}
 		if _, err := ShardDefineFunctionTP(tc.req, 2); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("%s: got err=%v, want substring %q", tc.name, err, tc.wantErr)
+		}
+	}
+}
+
+func makeMoEGraphInputs(req *pb.DefineFunctionRequest, numExperts int) []testTensor {
+	inputs := make([]testTensor, int(req.GetNumInputs())+len(req.GetBoundInputHandles()))
+	for i := range inputs {
+		m := req.GetSlotMeta()[i]
+		n, _ := shapeNumel(m.GetShape())
+		switch m.GetDtype() {
+		case "int32", "int64":
+			data := make([]float64, n)
+			for j := range data {
+				data[j] = float64((j*3 + i) % numExperts)
+			}
+			inputs[i] = testTensor{shape: slices.Clone(m.GetShape()), data: data}
+		case "int8", "uint8":
+			data := make([]float64, n)
+			for j := range data {
+				data[j] = float64((j*37 + i*19 + 5) & 0xff)
+			}
+			inputs[i] = testTensor{shape: slices.Clone(m.GetShape()), data: data}
+		default:
+			inputs[i] = makeTestTensor(float64(i+1)*0.37, m.GetShape()...)
+		}
+	}
+	return inputs
+}
+
+const testTPMoEBF16DSL = `%x: bf16[2, 6]
+	%idx: i64[2, 3]
+	%w_tok: bf16[6, 1]
+	%res: bf16[2, 6]
+	bound %w_gu: bf16[4, 16, 6]
+	bound %w_dn: bf16[4, 6, 8]
+	%gu_mv: bf16[2, 3, 16] = vxpu.bf16_indexed_matvec.default(%x, %w_gu, %idx)
+	%gu: bf16[6, 16] = aten.reshape.default(%gu_mv, [6, 16])
+	(%gate: bf16[6, 8], %up: bf16[6, 8]) = aten.chunk.default(%gu, 2, -1)
+	%act: bf16[6, 8] = aten.silu.default(%gate)
+	%mid: bf16[6, 8] = aten.mul.Tensor(%act, %up)
+	%mid3: bf16[2, 3, 8] = aten.reshape.default(%mid, [2, 3, 8])
+	%dn_mv: bf16[2, 3, 6] = vxpu.bf16_indexed_matvec.default(%mid3, %w_dn, %idx)
+	%dn: bf16[6, 6] = aten.reshape.default(%dn_mv, [6, 6])
+	%weighted: bf16[6, 6] = aten.mul.Tensor(%dn, %w_tok)
+	%w3: bf16[2, 3, 6] = aten.view.default(%weighted, [2, 3, 6])
+	%summed: bf16[2, 6] = aten.sum.dim_IntList(%w3, [1])
+	%out: bf16[2, 6] = aten.add.Tensor(%summed, %res)
+	return %out`
+
+const testTPMoEFP4DSL = `%x: bf16[2, 64]
+	%idx: i64[2, 3]
+	%w_tok: f32[6, 1]
+	bound %w_gu: i8[4, 256, 32]
+	bound %s_gu: e8m0[4, 256, 2]
+	bound %w_dn: i8[4, 64, 64]
+	bound %s_dn: e8m0[4, 64, 4]
+	%gu_mv: bf16[2, 3, 256] = vxpu.fp4_indexed_matvec.default(%x, %w_gu, %s_gu, %idx)
+	%gu: bf16[6, 256] = aten.reshape.default(%gu_mv, [6, 256])
+	(%gate: bf16[6, 128], %up: bf16[6, 128]) = aten.chunk.default(%gu, 2, -1)
+	%gf0: f32[6, 128] = aten.to.dtype(%gate, f32)
+	%gf: f32[6, 128] = aten.clamp.default(%gf0, max=2.0)
+	%uf0: f32[6, 128] = aten.to.dtype(%up, f32)
+	%uf: f32[6, 128] = aten.clamp.default(%uf0, -2.0, 2.0)
+	%act: f32[6, 128] = aten.silu.default(%gf)
+	%sw: f32[6, 128] = aten.mul.Tensor(%act, %uf)
+	%sw_bf: bf16[6, 128] = aten.to.dtype(%sw, bf16)
+	%sw_f32: f32[6, 128] = aten.to.dtype(%sw_bf, f32)
+	%mw: f32[6, 128] = aten.mul.Tensor(%sw_f32, %w_tok)
+	%mid: bf16[6, 128] = aten.to.dtype(%mw, bf16)
+	%mid3: bf16[2, 3, 128] = aten.reshape.default(%mid, [2, 3, 128])
+	%dn_mv: bf16[2, 3, 64] = vxpu.fp4_indexed_matvec.default(%mid3, %w_dn, %s_dn, %idx)
+	%out: bf16[2, 64] = aten.sum.dim_IntList(%dn_mv, [1])
+	return %out`
+
+func TestShardDefineFunctionTP_MoEBF16(t *testing.T) {
+	t.Run("qwen3_style_decode_with_residual", func(t *testing.T) {
+		req := parseATenGraph(t, testTPMoEBF16DSL)
+		inputs := makeMoEGraphInputs(req, 4)
+		for _, ws := range []int{2, 4} {
+			p := assertTPPlanEquiv(t, req, ws, inputs)
+			if p.ShardedBlocks != 1 {
+				t.Fatalf("ws=%d ShardedBlocks=%d, want 1", ws, p.ShardedBlocks)
+			}
+			if !p.WeightShards[0].Sharded || p.WeightShards[0].Dim != 1 || !p.WeightShards[0].SplitHalves ||
+				!p.WeightShards[1].Sharded || p.WeightShards[1].Dim != 2 || p.WeightShards[1].SplitHalves {
+				t.Fatalf("ws=%d unexpected BF16 MoE weight shards: %+v", ws, p.WeightShards)
+			}
+			ops := opNamesOf(p.RankRequests[0])
+			dnIdx := slices.Index(ops[1:], bf16IndexedMatvecWorkerOp) + 1
+			arIdx := slices.Index(ops, TPAllReduceSumOp)
+			addIdx := slices.Index(ops, "aten.add.Tensor")
+			if dnIdx <= 0 || arIdx != dnIdx+1 || arIdx >= addIdx {
+				t.Fatalf("ws=%d want %s immediately after down_proj before residual add; ops=%v", ws, TPAllReduceSumOp, ops)
+			}
+		}
+	})
+
+	t.Run("direct_3d_chunk_clamp_weight_before_down_and_topk1", func(t *testing.T) {
+		direct3D := parseATenGraph(t, `%x: bf16[2, 6]
+			%idx: i32[2, 2]
+			%w_tok: bf16[2, 2, 1]
+			bound %w_gu: bf16[4, 16, 6]
+			bound %w_dn: bf16[4, 6, 8]
+			%gu: bf16[2, 2, 16] = vxpu.bf16_indexed_matvec.default(%x, %w_gu, %idx)
+			(%gate: bf16[2, 2, 8], %up: bf16[2, 2, 8]) = aten.chunk.default(%gu, 2, -1)
+			%gf: f32[2, 2, 8] = aten._to_copy.default(%gate, dtype=f32)
+			%gfc: f32[2, 2, 8] = aten.clamp_max.default(%gf, 1.5)
+			%uf: f32[2, 2, 8] = aten._to_copy.default(%up, dtype=f32)
+			%ufc: f32[2, 2, 8] = aten.clamp.default(%uf, -1.5, 1.5)
+			%act: f32[2, 2, 8] = aten.silu.default(%gfc)
+			%m0: f32[2, 2, 8] = aten.mul.Tensor(%act, %ufc)
+			%m1: bf16[2, 2, 8] = aten._to_copy.default(%m0, dtype=bf16)
+			%mw: bf16[2, 2, 8] = aten.mul.Tensor(%m1, %w_tok)
+			%dn: bf16[2, 2, 6] = vxpu.bf16_indexed_matvec.default(%mw, %w_dn, %idx)
+			return %dn`)
+		for _, ws := range []int{2, 4} {
+			p := assertTPPlanEquiv(t, direct3D, ws, makeMoEGraphInputs(direct3D, 4))
+			if p.ShardedBlocks != 1 || !p.WeightShards[0].SplitHalves || p.WeightShards[1].Dim != 2 {
+				t.Fatalf("ws=%d unexpected direct 3D plan: %+v", ws, p.WeightShards)
+			}
+		}
+
+		topK1 := parseATenGraph(t, `%x: bf16[2, 6]
+			%idx: i64[2, 1]
+			bound %w_gu: bf16[4, 16, 6]
+			bound %w_dn: bf16[4, 6, 8]
+			%gu_mv: bf16[2, 1, 16] = vxpu.bf16_indexed_matvec.default(%x, %w_gu, %idx)
+			%gu: bf16[2, 16] = aten.squeeze.dim(%gu_mv, 1)
+			(%gate: bf16[2, 8], %up: bf16[2, 8]) = aten.chunk.default(%gu, 2, -1)
+			%act: bf16[2, 8] = aten.silu.default(%gate)
+			%mid: bf16[2, 8] = aten.mul.Tensor(%act, %up)
+			%dn: bf16[2, 1, 6] = vxpu.bf16_indexed_matvec.default(%mid, %w_dn, %idx)
+			return %dn`)
+		p := assertTPPlanEquiv(t, topK1, 2, makeMoEGraphInputs(topK1, 4))
+		if p.ShardedBlocks != 1 || !p.WeightShards[0].SplitHalves || p.WeightShards[1].Dim != 2 {
+			t.Fatalf("topK=1 unexpected plan: %+v", p.WeightShards)
+		}
+	})
+
+	t.Run("mixed_dense_mlp_and_moe", func(t *testing.T) {
+		mixed := parseATenGraph(t, `%x: bf16[2, 6]
+			%idx: i64[2, 2]
+			bound %wg: bf16[8, 6]
+			bound %wu: bf16[8, 6]
+			bound %wd: bf16[6, 8]
+			bound %w_gu: bf16[4, 16, 6]
+			bound %w_dn: bf16[4, 6, 8]
+			%wgt: bf16[6, 8] = aten.t.default(%wg)
+			%dg: bf16[2, 8] = aten.mm.default(%x, %wgt)
+			%wut: bf16[6, 8] = aten.t.default(%wu)
+			%du: bf16[2, 8] = aten.mm.default(%x, %wut)
+			%da: bf16[2, 8] = aten.silu.default(%dg)
+			%dm: bf16[2, 8] = aten.mul.Tensor(%da, %du)
+			%wdt: bf16[8, 6] = aten.t.default(%wd)
+			%shared: bf16[2, 6] = aten.mm.default(%dm, %wdt)
+			%gu_mv: bf16[2, 2, 16] = vxpu.bf16_indexed_matvec.default(%x, %w_gu, %idx)
+			%gu: bf16[4, 16] = aten.reshape.default(%gu_mv, [4, 16])
+			(%eg: bf16[4, 8], %eu: bf16[4, 8]) = aten.chunk.default(%gu, 2, -1)
+			%ea: bf16[4, 8] = aten.silu.default(%eg)
+			%em: bf16[4, 8] = aten.mul.Tensor(%ea, %eu)
+			%em3: bf16[2, 2, 8] = aten.reshape.default(%em, [2, 2, 8])
+			%dn_mv: bf16[2, 2, 6] = vxpu.bf16_indexed_matvec.default(%em3, %w_dn, %idx)
+			%routed: bf16[2, 6] = aten.sum.dim_IntList(%dn_mv, [1])
+			%out: bf16[2, 6] = aten.add.Tensor(%shared, %routed)
+			return %out`)
+		p := assertTPPlanEquiv(t, mixed, 2, makeMoEGraphInputs(mixed, 4))
+		if p.ShardedBlocks != 2 || p.WeightShards[0].SplitHalves || !p.WeightShards[3].SplitHalves || p.WeightShards[4].Dim != 2 {
+			t.Fatalf("mixed dense+MoE plan unexpected: blocks=%d shards=%+v", p.ShardedBlocks, p.WeightShards)
+		}
+	})
+}
+
+func TestShardDefineFunctionTP_MoEFP4(t *testing.T) {
+	req := parseATenGraph(t, testTPMoEFP4DSL)
+	inputs := makeMoEGraphInputs(req, 4)
+	for _, ws := range []int{2, 4} {
+		p := assertTPPlanEquiv(t, req, ws, inputs)
+		if p.ShardedBlocks != 1 {
+			t.Fatalf("ws=%d ShardedBlocks=%d, want 1", ws, p.ShardedBlocks)
+		}
+		wantSpecs := []struct {
+			dim   int
+			split bool
+			shape []int64
+		}{
+			{1, true, []int64{4, int64(256 / ws), 32}},
+			{1, true, []int64{4, int64(256 / ws), 2}},
+			{2, false, []int64{4, 64, int64(64 / ws)}},
+			{2, false, []int64{4, 64, int64(4 / ws)}},
+		}
+		for i, want := range wantSpecs {
+			got := p.WeightShards[i]
+			if !got.Sharded || got.Dim != want.dim || got.SplitHalves != want.split || !slices.Equal(got.RankShapes[0], want.shape) {
+				t.Fatalf("ws=%d weight[%d] = %+v, want dim=%d split=%v shape=%v", ws, i, got, want.dim, want.split, want.shape)
+			}
+		}
+		ops := opNamesOf(p.RankRequests[0])
+		dnIdx := slices.Index(ops[1:], fp4IndexedMatvecWorkerOp) + 1
+		arIdx := slices.Index(ops, TPAllReduceSumOp)
+		if dnIdx <= 0 || arIdx != dnIdx+1 {
+			t.Fatalf("ws=%d want %s immediately after fp4 down_proj; ops=%v", ws, TPAllReduceSumOp, ops)
+		}
+	}
+}
+
+func TestShardDefineFunctionTP_WhileLoopMoE(t *testing.T) {
+	hasAR := func(ops []*pb.FunctionOp) bool {
+		return slices.ContainsFunc(ops, func(op *pb.FunctionOp) bool { return op.GetOp() == TPAllReduceSumOp })
+	}
+
+	bf16Block := parseATenGraph(t, `%x: bf16[2, 6]
+		%idx: i64[2, 2]
+		bound %w_gu: bf16[4, 16, 6]
+		bound %w_dn: bf16[4, 6, 8]
+		%gu_mv: bf16[2, 2, 16] = vxpu.bf16_indexed_matvec.default(%x, %w_gu, %idx)
+		%gu: bf16[4, 16] = aten.reshape.default(%gu_mv, [4, 16])
+		(%gate: bf16[4, 8], %up: bf16[4, 8]) = aten.chunk.default(%gu, 2, -1)
+		%act: bf16[4, 8] = aten.silu.default(%gate)
+		%mid: bf16[4, 8] = aten.mul.Tensor(%act, %up)
+		%mid3: bf16[2, 2, 8] = aten.reshape.default(%mid, [2, 2, 8])
+		%dn_mv: bf16[2, 2, 6] = vxpu.bf16_indexed_matvec.default(%mid3, %w_dn, %idx)
+		%out: bf16[2, 6] = aten.sum.dim_IntList(%dn_mv, [1])
+		return %out`)
+	loopBF16 := wrapTPWhileLoop(bf16Block, 3, false)
+	bf16In := makeMoEGraphInputs(loopBF16, 4)
+	bf16In[0] = testTensor{data: []float64{0}}
+	for _, ws := range []int{2, 4} {
+		p := assertTPPlanEquiv(t, loopBF16, ws, bf16In)
+		wl := p.RankRequests[0].GetOps()[0].GetWhileLoop()
+		if p.ShardedBlocks != 1 || !hasAR(wl.GetBody().GetOps()) ||
+			!slices.Equal(wl.GetCond().GetSlotMeta()[3].GetShape(), []int64{4, int64(16 / ws), 6}) ||
+			!slices.Equal(wl.GetBody().GetSlotMeta()[4].GetShape(), []int64{4, 6, int64(8 / ws)}) ||
+			!p.WeightShards[0].SplitHalves || p.WeightShards[1].Dim != 2 {
+			t.Fatalf("ws=%d unexpected BF16 MoE while_loop plan: blocks=%d shards=%+v", ws, p.ShardedBlocks, p.WeightShards)
+		}
+	}
+
+	prefillAndLoop := wrapTPWhileLoop(bf16Block, 2, true)
+	preIn := makeMoEGraphInputs(prefillAndLoop, 4)
+	preIn[0] = testTensor{data: []float64{0}}
+	pBoth := assertTPPlanEquiv(t, prefillAndLoop, 2, preIn)
+	ops := pBoth.RankRequests[0].GetOps()
+	if pBoth.ShardedBlocks != 2 || !hasAR(ops) || !hasAR(ops[len(ops)-1].GetWhileLoop().GetBody().GetOps()) {
+		t.Fatalf("prefill+loop BF16 MoE unexpected plan: blocks=%d", pBoth.ShardedBlocks)
+	}
+
+	fp4Block := parseATenGraph(t, testTPMoEFP4DSL)
+	loopFP4 := wrapTPWhileLoop(fp4Block, 2, false)
+	fp4In := makeMoEGraphInputs(loopFP4, 4)
+	fp4In[0] = testTensor{data: []float64{0}}
+	for _, ws := range []int{2, 4} {
+		p := assertTPPlanEquiv(t, loopFP4, ws, fp4In)
+		wl := p.RankRequests[0].GetOps()[0].GetWhileLoop()
+		if p.ShardedBlocks != 1 || !hasAR(wl.GetBody().GetOps()) ||
+			!p.WeightShards[0].SplitHalves || !p.WeightShards[1].SplitHalves ||
+			p.WeightShards[2].Dim != 2 || p.WeightShards[3].Dim != 2 {
+			t.Fatalf("ws=%d unexpected FP4 MoE while_loop plan: blocks=%d shards=%+v", ws, p.ShardedBlocks, p.WeightShards)
+		}
+	}
+}
+
+func TestShardDefineFunctionTP_MoEFailClosed(t *testing.T) {
+	bf16MoE := func(inter int, extra, mid, inDown, ret string) *pb.DefineFunctionRequest {
+		return parseATenGraph(t, fmt.Sprintf(`%%x: bf16[2, 6]
+			%%idx: i64[2, 2]
+			bound %%w_gu: bf16[4, %d, 6]
+			%s
+			bound %%w_dn: bf16[4, 6, %d]
+			%%gu_mv: bf16[2, 2, %d] = vxpu.bf16_indexed_matvec.default(%%x, %%w_gu, %%idx)
+			%%gu: bf16[4, %d] = aten.reshape.default(%%gu_mv, [4, %d])
+			(%%gate: bf16[4, %d], %%up: bf16[4, %d]) = aten.chunk.default(%%gu, 2, -1)
+			%%act: bf16[4, %d] = aten.silu.default(%%gate)
+			%%mul: bf16[4, %d] = aten.mul.Tensor(%%act, %%up)
+			%s
+			%%mid3: bf16[2, 2, %d] = aten.reshape.default(%s, [2, 2, %d])
+			%%out: bf16[2, 2, 6] = vxpu.bf16_indexed_matvec.default(%%mid3, %%w_dn, %%idx)
+			return %s`,
+			2*inter, extra, inter, 2*inter, 2*inter, 2*inter, inter, inter, inter, inter, mid, inter, inDown, inter, ret))
+	}
+	fp4MoE := func(inter, numBlocks int) *pb.DefineFunctionRequest {
+		return parseATenGraph(t, fmt.Sprintf(`%%x: bf16[2, 64]
+			%%idx: i64[2, 2]
+			bound %%w_gu: i8[4, %d, 32]
+			bound %%s_gu: e8m0[4, %d, 2]
+			bound %%w_dn: i8[4, 64, %d]
+			bound %%s_dn: e8m0[4, 64, %d]
+			%%gu_mv: bf16[2, 2, %d] = vxpu.fp4_indexed_matvec.default(%%x, %%w_gu, %%s_gu, %%idx)
+			%%gu: bf16[4, %d] = aten.reshape.default(%%gu_mv, [4, %d])
+			(%%gate: bf16[4, %d], %%up: bf16[4, %d]) = aten.chunk.default(%%gu, 2, -1)
+			%%act: bf16[4, %d] = aten.silu.default(%%gate)
+			%%mid: bf16[4, %d] = aten.mul.Tensor(%%act, %%up)
+			%%mid3: bf16[2, 2, %d] = aten.reshape.default(%%mid, [2, 2, %d])
+			%%out: bf16[2, 2, 64] = vxpu.fp4_indexed_matvec.default(%%mid3, %%w_dn, %%s_dn, %%idx)
+			return %%out`,
+			2*inter, 2*inter, inter/2, numBlocks, 2*inter, 2*inter, 2*inter, inter, inter, inter, inter, inter, inter))
+	}
+
+	for _, tc := range []struct {
+		name    string
+		ws      int
+		wantErr string
+		req     *pb.DefineFunctionRequest
+	}{
+		{"bf16_non_divisible_inter_ws2", 2, "not divisible", bf16MoE(7, "", "", "%mul", "%out")},
+		{"bf16_double_divisible_but_half_not_ws4", 4, "not divisible", bf16MoE(6, "", "", "%mul", "%out")},
+		{"fp4_packed_bytes_not_divisible", 2, "fp4 packed dim", fp4MoE(6, 2)},
+		{"fp4_scale_blocks_not_divisible", 4, "fp4 scale blocks", fp4MoE(64, 2)},
+		{"escaping_chunk_output", 2, "no shardable", bf16MoE(8, "", "", "%mul", "%out, %gate")},
+		{"unsafe_rmsnorm_between_projections", 2, "no shardable", bf16MoE(8, "bound %nw: bf16[8]", "%n: bf16[4, 8] = aten.rms_norm.default(%mul, [8], weight=%nw, eps=1e-6)", "%n", "%out")},
+		{"noop_squeeze_on_sharded_dim", 2, "no shardable", bf16MoE(2, "", "%sq: bf16[4, 2] = aten.squeeze.dim(%mul, 1)", "%sq", "%out")},
+	} {
+		if _, ok := newSSAGraph(tc.req); !ok {
+			t.Fatalf("%s: invalid test SSA graph", tc.name)
+		}
+		if _, err := ShardDefineFunctionTP(tc.req, tc.ws); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 			t.Errorf("%s: got err=%v, want substring %q", tc.name, err, tc.wantErr)
 		}
 	}

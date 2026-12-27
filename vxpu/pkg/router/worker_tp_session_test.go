@@ -119,12 +119,39 @@ func (m *mockTPRank) RunOps(_ context.Context, req *pb.RunOpsRequest, _ ...grpc.
 	return mockRPC(m, "RunOps", req.GetSessionId(), func() (*pb.RunOpsResponse, error) {
 		results := make([]*pb.OpResult, len(req.GetOps()))
 		for i, op := range req.GetOps() {
-			src, ok := m.tensors[op.GetArgs()[0].GetTensorHandle()]
-			if op.GetOp() != "aten.narrow.default" || !ok {
+			var shape []int64
+			switch op.GetOp() {
+			case "aten.narrow.default":
+				src, ok := m.tensors[op.GetArgs()[0].GetTensorHandle()]
+				if !ok {
+					return nil, status.Errorf(codes.NotFound, "narrow handle %d not found", op.GetArgs()[0].GetTensorHandle())
+				}
+				shape = slices.Clone(src)
+				shape[op.GetArgs()[1].GetIntVal()] = op.GetArgs()[3].GetIntVal()
+			case "aten.cat.default":
+				if err, ok := m.failErr["RunOps:cat"]; ok {
+					delete(m.failErr, "RunOps:cat")
+					return nil, err
+				}
+				items := op.GetArgs()[0].GetSequenceVal().GetItems()
+				dim := int(op.GetArgs()[1].GetIntVal())
+				if len(items) == 0 {
+					return nil, status.Error(codes.InvalidArgument, "cat requires inputs")
+				}
+				for j, it := range items {
+					s, ok := m.tensors[it.GetTensorHandle()]
+					if !ok {
+						return nil, status.Errorf(codes.NotFound, "cat handle %d not found", it.GetTensorHandle())
+					}
+					if j == 0 {
+						shape = slices.Clone(s)
+					} else {
+						shape[dim] += s[dim]
+					}
+				}
+			default:
 				return nil, status.Errorf(codes.InvalidArgument, "unexpected op %q", op.GetOp())
 			}
-			shape := slices.Clone(src)
-			shape[op.GetArgs()[1].GetIntVal()] = op.GetArgs()[3].GetIntVal()
 			m.sliceOps = append(m.sliceOps, proto.CloneOf(op))
 			if i == m.zeroSliceIdx {
 				m.zeroSliceIdx = -1
@@ -132,6 +159,10 @@ func (m *mockTPRank) RunOps(_ context.Context, req *pb.RunOpsRequest, _ ...grpc.
 				continue
 			}
 			results[i] = &pb.OpResult{Kind: &pb.OpResult_Tensor{Tensor: m.allocT(shape)}}
+		}
+		for _, h := range req.GetFreeHandles() {
+			delete(m.tensors, h)
+			m.freedT = append(m.freedT, h)
 		}
 		return &pb.RunOpsResponse{Results: results}, nil
 	})
@@ -1299,6 +1330,174 @@ func TestTPSessionGroup_TensorStream(t *testing.T) {
 			}
 			if _, err := closedSt.Recv(); !errors.Is(err, io.EOF) {
 				t.Fatalf("TensorStream(%q after close) trailing Recv err = %v, want EOF", id, err)
+			}
+		}
+	})
+}
+
+func TestTPSessionGroup_MoEIndexedMatvecSlicingAndFusion(t *testing.T) {
+	ctx := t.Context()
+	newGroup := func(sid, dev string) (*TPSessionGroup, [2]*mockTPRank) {
+		r0, r1 := newMockTPRank(sid+"-0", 10), newMockTPRank(sid+"-1", 200)
+		g, err := NewTPSessionGroup(sid, []TPRankSession{{Client: r0, SessionID: r0.sid}, {Client: r1, SessionID: r1.sid}}, dev, true)
+		if err != nil {
+			t.Fatalf("NewTPSessionGroup(%s): %v", sid, err)
+		}
+		return g, [2]*mockTPRank{r0, r1}
+	}
+	put := func(g *TPSessionGroup, shape ...int64) uint64 {
+		resp, err := g.PutTensor(ctx, &pb.PutTensorRequest{Shape: shape, Dtype: "bfloat16"})
+		if err != nil {
+			t.Fatalf("PutTensor(%v): %v", shape, err)
+		}
+		return resp.GetTensor().GetHandle()
+	}
+
+	t.Run("fp4_paired_half_slicing_and_leak_free_cleanup", func(t *testing.T) {
+		g, ranks := newGroup("tp-moe-fp4", "cuda:0")
+		bound := []uint64{put(g, 4, 256, 32), put(g, 4, 256, 2), put(g, 4, 64, 64), put(g, 4, 64, 4)}
+		req := parseATenGraph(t, testTPMoEFP4DSL)
+		req.BoundInputHandles = bound
+
+		defResp, err := g.DefineFunction(ctx, req)
+		if err != nil {
+			t.Fatalf("DefineFunction(fp4 moe): %v", err)
+		}
+		wantNarrowStarts := [2][]int64{
+			{0, 128, 0, 128, 0, 0},
+			{64, 192, 64, 192, 32, 2},
+		}
+		wantShapes := [][]int64{{4, 128, 32}, {4, 128, 2}, {4, 64, 32}, {4, 64, 2}}
+		for r, m := range ranks {
+			// 4 original uploaded weights + 4 final sharded weights = 8 live tensors (all 4 temp narrow halves freed).
+			if len(m.tensors) != 8 {
+				t.Fatalf("rank %d live tensors = %d, want 8 (no leaked temp halves)", r, len(m.tensors))
+			}
+			if len(m.sliceOps) != 8 {
+				t.Fatalf("rank %d sliceOps = %d, want 6 narrow + 2 cat", r, len(m.sliceOps))
+			}
+			for j, wantStart := range wantNarrowStarts[r] {
+				op := m.sliceOps[j]
+				if op.GetOp() != "aten.narrow.default" || op.GetArgs()[2].GetIntVal() != wantStart {
+					t.Fatalf("rank %d narrow[%d] = %s start=%d, want start=%d", r, j, op.GetOp(), op.GetArgs()[2].GetIntVal(), wantStart)
+				}
+			}
+			for j := 6; j < 8; j++ {
+				if op := m.sliceOps[j]; op.GetOp() != "aten.cat.default" || op.GetArgs()[1].GetIntVal() != 1 {
+					t.Fatalf("rank %d cat[%d] = %v, want aten.cat.default dim=1", r, j, op)
+				}
+			}
+			defined := m.funcs[g.functions[defResp.GetHandle()].rankHandles[r]]
+			for i, want := range wantShapes {
+				if got := m.tensors[defined.GetBoundInputHandles()[i]]; !slices.Equal(got, want) {
+					t.Fatalf("rank %d bound[%d] shape = %v, want %v", r, i, got, want)
+				}
+			}
+		}
+
+		if _, err := g.FreeFunctions(ctx, &pb.FreeFunctionsRequest{Handles: []uint64{defResp.GetHandle()}}); err != nil {
+			t.Fatalf("FreeFunctions: %v", err)
+		}
+		for r, m := range ranks {
+			if len(m.tensors) != 4 {
+				t.Fatalf("rank %d live tensors after FreeFunctions = %d, want 4 originals", r, len(m.tensors))
+			}
+		}
+	})
+
+	t.Run("cat_failure_rolls_back_all_narrow_and_temp_handles", func(t *testing.T) {
+		g, ranks := newGroup("tp-moe-cat-fail", "cuda:0")
+		bound := []uint64{put(g, 4, 256, 32), put(g, 4, 256, 2), put(g, 4, 64, 64), put(g, 4, 64, 4)}
+		ranks[1].failErr["RunOps:cat"] = status.Error(codes.Internal, "cat oom")
+		req := parseATenGraph(t, testTPMoEFP4DSL)
+		req.BoundInputHandles = bound
+
+		if _, err := g.DefineFunction(ctx, req); err == nil || !strings.Contains(err.Error(), "cat oom") {
+			t.Fatalf("DefineFunction(cat fail) err = %v, want cat oom", err)
+		}
+		for r, m := range ranks {
+			if len(m.tensors) != 4 {
+				t.Fatalf("rank %d leaked handles after cat failure: live=%d want 4 originals", r, len(m.tensors))
+			}
+		}
+	})
+
+	t.Run("raw_bf16_moe_plus_dense_mlp_preserves_fusion_ordering", func(t *testing.T) {
+		g, ranks := newGroup("tp-moe-raw-cuda", "cuda:0")
+		req := parseATenGraph(t, `%x: bf16[2, 6]
+			%idx: i64[2, 2]
+			%res: bf16[2, 6]
+			bound %wg: bf16[8, 6]
+			bound %wu: bf16[8, 6]
+			bound %wd: bf16[6, 8]
+			bound %w_gu: bf16[4, 16, 6]
+			bound %w_dn: bf16[4, 6, 8]
+			bound %rw: bf16[6]
+			%wgt: bf16[6, 8] = aten.t.default(%wg)
+			%dg: bf16[2, 8] = aten.mm.default(%x, %wgt)
+			%wut: bf16[6, 8] = aten.t.default(%wu)
+			%du: bf16[2, 8] = aten.mm.default(%x, %wut)
+			%da: bf16[2, 8] = aten.silu.default(%dg)
+			%dm: bf16[2, 8] = aten.mul.Tensor(%da, %du)
+			%wdt: bf16[8, 6] = aten.t.default(%wd)
+			%shared: bf16[2, 6] = aten.mm.default(%dm, %wdt)
+			%fx: bf16[4, 6] = aten.repeat_interleave.self_int(%x, 2, 0)
+			%idx1d: i64[4] = aten.reshape.default(%idx, [-1])
+			%wgu_sel: bf16[4, 16, 6] = aten.index.Tensor(%w_gu, [%idx1d])
+			%wgu_t: bf16[4, 6, 16] = aten.transpose.int(%wgu_sel, 1, 2)
+			%fx_u: bf16[4, 1, 6] = aten.unsqueeze.default(%fx, 1)
+			%gu_bmm: bf16[4, 1, 16] = aten.bmm.default(%fx_u, %wgu_t)
+			%gu: bf16[4, 16] = aten.squeeze.dim(%gu_bmm, 1)
+			(%eg: bf16[4, 8], %eu: bf16[4, 8]) = aten.chunk.default(%gu, 2, -1)
+			%ea: bf16[4, 8] = aten.silu.default(%eg)
+			%em: bf16[4, 8] = aten.mul.Tensor(%ea, %eu)
+			%wdn_sel: bf16[4, 6, 8] = aten.index.Tensor(%w_dn, [%idx1d])
+			%wdn_t: bf16[4, 8, 6] = aten.transpose.int(%wdn_sel, 1, 2)
+			%em_u: bf16[4, 1, 8] = aten.unsqueeze.default(%em, 1)
+			%dn_bmm: bf16[4, 1, 6] = aten.bmm.default(%em_u, %wdn_t)
+			%dn: bf16[4, 6] = aten.squeeze.dim(%dn_bmm, 1)
+			%dn3: bf16[2, 2, 6] = aten.view.default(%dn, [2, 2, 6])
+			%routed: bf16[2, 6] = aten.sum.dim_IntList(%dn3, [1])
+			%comb: bf16[2, 6] = aten.add.Tensor(%shared, %routed)
+			%sum: bf16[2, 6] = aten.add.Tensor(%comb, %res)
+			%norm: bf16[2, 6] = aten.rms_norm.default(%sum, [6], %rw, 1e-6)
+			return %norm, %sum`)
+		req.BoundInputHandles = []uint64{
+			put(g, 8, 6), put(g, 8, 6), put(g, 6, 8),
+			put(g, 4, 16, 6), put(g, 4, 6, 8), put(g, 6),
+		}
+
+		defResp, err := g.DefineFunction(ctx, req)
+		if err != nil {
+			t.Fatalf("DefineFunction(raw bf16 moe + dense mlp): %v", err)
+		}
+		wantShapes := [][]int64{{4, 6}, {4, 6}, {6, 4}, {4, 8, 6}, {4, 6, 4}, {6}}
+		for r, m := range ranks {
+			defined := m.funcs[g.functions[defResp.GetHandle()].rankHandles[r]]
+			ops := opNamesOf(defined)
+			arCount, mvCount := 0, 0
+			for _, op := range ops {
+				if op == TPAllReduceSumOp {
+					arCount++
+				}
+				if op == bf16IndexedMatvecWorkerOp {
+					mvCount++
+				}
+			}
+			lastAR := len(ops) - 1 - slices.Index(slices.Clone(func() []string { s := slices.Clone(ops); slices.Reverse(s); return s }()), TPAllReduceSumOp)
+			normIdx := slices.Index(ops, fusedAddRMSNormWorkerOp)
+			if arCount != 2 || mvCount != 2 || !slices.Contains(ops, "aten.split_with_sizes.default") ||
+				normIdx < 0 || normIdx <= lastAR || slices.Contains(ops, "aten.rms_norm.default") {
+				t.Fatalf("rank %d unexpected ops (ar=%d mv=%d norm=%d lastAR=%d): %v", r, arCount, mvCount, normIdx, lastAR, ops)
+			}
+			for i, want := range wantShapes {
+				if got := m.tensors[defined.GetBoundInputHandles()[i]]; !slices.Equal(got, want) {
+					t.Fatalf("rank %d bound[%d] shape = %v, want %v", r, i, got, want)
+				}
+			}
+			// 6 uploaded originals + 5 final sharded weights (wg, wu, wd, w_gu, w_dn) = 11 live tensors.
+			if len(m.tensors) != 11 {
+				t.Fatalf("rank %d live tensors = %d, want 11 (no leaked temp handles)", r, len(m.tensors))
 			}
 		}
 	})
