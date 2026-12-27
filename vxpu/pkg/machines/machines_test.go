@@ -114,7 +114,7 @@ func TestCatalog(t *testing.T) {
 			t.Errorf("%s: Check(name, ProbeOf(m)) failed: %v", name, err)
 		}
 	}
-	for _, alias := range []string{"mac", "A2", "a3-highgpu"} {
+	for _, alias := range []string{"mac", "apple-m4-pro", "m3-ultra", "apple-m3-ultra", "m4-max", "apple-m4-max", "A2", "a3-highgpu"} {
 		if _, err := Lookup(alias); err != nil {
 			t.Errorf("alias %q: %v", alias, err)
 		}
@@ -135,10 +135,38 @@ func TestMatch(t *testing.T) {
 		{&pb.Probe{Cpu: "AMD EPYC 9B14 64-Core Processor", CpuThreads: 180, RamBytes: 1400 << 30}, "c3d-highmem-180"},
 		{&pb.Probe{Cpu: "AMD EPYC 9B45 48-Core Processor", CpuThreads: 48}, "g4-standard-48"},
 		{&pb.Probe{Cpu: "AMD EPYC 9B45 48-Core Processor", CpuThreads: 96}, "g4-standard-96"},
+		{&pb.Probe{Cpu: "Apple M3 Ultra", CpuThreads: 32}, "mac-m3-ultra"},
+		{&pb.Probe{Cpu: "Apple M3 Ultra", CpuThreads: 32, RamBytes: 512 << 30}, "mac-m3-ultra"},
+		{&pb.Probe{Cpu: "Apple M3 Ultra", CpuThreads: 28, RamBytes: 96 << 30}, ""},
+		{&pb.Probe{Cpu: "mac-m3-ultra"}, "mac-m3-ultra"},
+		{&pb.Probe{Cpu: "m3-ultra"}, "mac-m3-ultra"},
+		{&pb.Probe{Cpu: "apple-m3-ultra"}, "mac-m3-ultra"},
+		{&pb.Probe{Cpu: "Apple M4 Max", CpuThreads: 16}, "mac-m4-max"},
+		{&pb.Probe{Cpu: "Apple M4 Max", CpuThreads: 16, RamBytes: 128 << 30}, "mac-m4-max"},
+		{&pb.Probe{Cpu: "Apple M4 Max", CpuThreads: 14, RamBytes: 36 << 30}, ""},
+		{&pb.Probe{Cpu: "mac-m4-max"}, "mac-m4-max"},
+		{&pb.Probe{Cpu: "m4-max"}, "mac-m4-max"},
+		{&pb.Probe{Cpu: "apple-m4-max"}, "mac-m4-max"},
 		{&pb.Probe{Cpu: "Apple M4 Pro", CpuThreads: 14}, "mac-m4-pro"},
+		{&pb.Probe{Cpu: "Apple M4 Pro", CpuThreads: 14, RamBytes: 48 << 30}, "mac-m4-pro"},
+		{&pb.Probe{Cpu: "Apple M4 Pro", CpuThreads: 12, RamBytes: 24 << 30}, ""},
+		{&pb.Probe{Cpu: "Apple M4", CpuThreads: 10}, ""},                        // unlisted base M4 must not borrow M4 Pro
 		{&pb.Probe{Cpu: "AMD EPYC 7B13 64-Core Processor", CpuThreads: 32}, ""}, // Milan: not in the catalog
 		{&pb.Probe{Cpu: "Apple M1", CpuThreads: 8}, ""},
 		{&pb.Probe{Cpu: "Intel(R) Xeon(R) Platinum 8281 CPU @ 2.70GHz", CpuThreads: 32}, ""},
+		{&pb.Probe{Gpu: "Apple M3 Ultra GPU", GpuCount: 1, Device: "mps", GpuMemoryBytes: 512 << 30}, "mac-m3-ultra"},
+		{&pb.Probe{Gpu: "mac-m3-ultra", Device: "mps:0"}, "mac-m3-ultra"},
+		{&pb.Probe{Gpu: "m3-ultra", Device: "mps"}, "mac-m3-ultra"},
+		{&pb.Probe{Gpu: "apple-m3-ultra", Device: "mps"}, "mac-m3-ultra"},
+		{&pb.Probe{Gpu: "Apple M3 Ultra GPU", GpuCount: 1, Device: "mps", GpuMemoryBytes: 96 << 30}, ""},
+		{&pb.Probe{Gpu: "Apple M3 Ultra GPU", GpuCount: 1, Device: "cuda"}, ""},
+		{&pb.Probe{Gpu: "Apple M4 Max GPU", GpuCount: 1, Device: "mps", GpuMemoryBytes: 128 << 30}, "mac-m4-max"},
+		{&pb.Probe{Gpu: "mac-m4-max", Device: "mps:0"}, "mac-m4-max"},
+		{&pb.Probe{Gpu: "m4-max", Device: "mps"}, "mac-m4-max"},
+		{&pb.Probe{Gpu: "apple-m4-max", Device: "mps"}, "mac-m4-max"},
+		{&pb.Probe{Gpu: "Apple M4 Max GPU", GpuCount: 1, Device: "mps", GpuMemoryBytes: 36 << 30}, ""},
+		{&pb.Probe{Gpu: "Apple M4 Max GPU", GpuCount: 1, Device: "cuda"}, ""},
+		{&pb.Probe{Gpu: "Apple M4 GPU", GpuCount: 1, Device: "mps"}, ""},
 		{&pb.Probe{Gpu: "NVIDIA RTX PRO 6000", GpuCount: 2}, "g4-standard-96"},
 		{&pb.Probe{Gpu: "NVIDIA RTX PRO 6000", GpuCount: 1}, "g4-standard-48"},
 		{&pb.Probe{Gpu: "NVIDIA H100 80GB HBM3", GpuCount: 8}, "a3-highgpu-8g"},
@@ -172,6 +200,8 @@ func TestGPUMemoryBandwidthGBs(t *testing.T) {
 		want    float64
 	}{
 		{"g2-standard-24", 300},
+		{"mac-m3-ultra", 800},
+		{"mac-m4-max", 546},
 		{"c3d-standard-60", 0},
 	} {
 		m, err := Lookup(c.machine)
@@ -197,6 +227,12 @@ func TestLookupCardReadRate(t *testing.T) {
 		{"NVIDIA A100-SXM4-40GB", 1555, false, false},
 		{"a100-40gb", 1555, false, false},
 		{"a100-sxm4-40gb", 1555, false, false},
+		{"Apple M3 Ultra GPU", 800, false, false},
+		{"m3 ultra", 800, false, false},
+		{"m3-ultra", 800, false, false},
+		{"Apple M4 Max GPU", 546, false, false},
+		{"m4 max", 546, false, false},
+		{"m4-max", 546, false, false},
 		{"Apple M4 Pro GPU", 273, false, false},
 		{"m4 pro", 273, false, false},
 		{"nonexistent-gpu", 0, false, true},
@@ -567,6 +603,8 @@ func TestMachineFamily(t *testing.T) {
 		"g2-standard-48":   "g2",
 		"g4-standard-48":   "g4",
 		"g4-standard-96":   "g4",
+		"mac-m3-ultra":     "mac",
+		"mac-m4-max":       "mac",
 		"mac-m4-pro":       "mac",
 		"n1-standard-8-t4": "n1",
 	}
@@ -596,6 +634,10 @@ func TestMachineFamily(t *testing.T) {
 	}{
 		{"dev-mac", "mac"},
 		{"DEV-MAC", "mac"},
+		{"m3-ultra", "mac"},
+		{"apple-m3-ultra", "mac"},
+		{"m4-max", "mac"},
+		{"apple-m4-max", "mac"},
 		{"m4-pro", "mac"},
 		{"a3-highgpu", "a3"},
 		{"G2-Standard-24", "g2"},
@@ -845,6 +887,10 @@ func TestLookupCardMemoryBytes(t *testing.T) {
 		{name: "NVIDIA RTX PRO 6000 Blackwell Server Edition", wantBytes: mustMachineVRAM("g4-standard-48")},
 		{name: "NVIDIA H100 80GB HBM3", wantBytes: mustMachineVRAM("a3-highgpu-8g")},
 		{name: "nvidia a100-sxm4-40gb", wantBytes: mustMachineVRAM("a2-highgpu-1g")},
+		{name: "Apple M3 Ultra GPU", wantBytes: mustMachineVRAM("mac-m3-ultra")},
+		{name: "m3-ultra", wantBytes: mustMachineVRAM("mac-m3-ultra")},
+		{name: "Apple M4 Max GPU", wantBytes: mustMachineVRAM("mac-m4-max")},
+		{name: "m4-max", wantBytes: mustMachineVRAM("mac-m4-max")},
 		{name: "nvidia h200 141gb", wantBytes: int64(h200GB * float64(int64(1)<<30))},
 		{name: "a100", wantErr: true},
 		{name: "unknown-gpu-9999", wantErr: true},
@@ -875,11 +921,22 @@ func TestParseAcceleratorMPS(t *testing.T) {
 		wantDevice string
 		wantMemGB  float64
 	}{
+		{"mac-m3-ultra", true, "mps", 512},
+		{"m3-ultra", true, "mps", 512},
+		{"apple-m3-ultra", true, "mps", 512},
+		{"m3-ultra-96gb", true, "mps", 0},
+		{"apple-m3-ultra-96gb", true, "mps", 0},
+		{"mac-m4-max", true, "mps", 128},
+		{"m4-max", true, "mps", 128},
+		{"apple-m4-max", true, "mps", 128},
+		{"m4-max-36gb", true, "mps", 0},
+		{"apple-m4-max-36gb", true, "mps", 0},
 		{"mac-m4-pro", true, "mps", 48},
 		{"m4-pro", true, "mps", 48},
 		{"apple-m4-pro", true, "mps", 48},
+		{"apple-m4-pro-24gb", true, "mps", 0},
+		{"apple-m3-max", true, "mps", 0},
 		{"apple-m4", true, "mps", 0},
-		{"apple-m4-max", true, "mps", 0},
 		{"apple-m4-ultra", true, "mps", 0},
 		{"mps", true, "mps", 0},
 		{"mps:2x2", false, "", 0},

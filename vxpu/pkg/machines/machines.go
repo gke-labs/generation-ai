@@ -339,6 +339,10 @@ var cardAliases = map[string]string{
 	"a100-40gb":      "nvidia a100-sxm4-40gb",
 	"a100-sxm4-40gb": "nvidia a100-sxm4-40gb",
 	"h100":           "nvidia h100 80gb hbm3",
+	"m3 ultra":       "apple m3 ultra gpu",
+	"m3-ultra":       "apple m3 ultra gpu",
+	"m4 max":         "apple m4 max gpu",
+	"m4-max":         "apple m4 max gpu",
 	"m4 pro":         "apple m4 pro gpu",
 	"m4-pro":         "apple m4 pro gpu",
 	"nvidia rtx pro 6000 blackwell server edition": "nvidia rtx pro 6000",
@@ -521,8 +525,8 @@ func matchGPU(p *pb.Probe, at func(string) *Machine) *Machine {
 		return at("g2-standard-48")
 	case strings.Contains(gpu, "t4") && gpuCount <= 1:
 		return at("n1-standard-8-t4")
-	case isM4Pro(gpu):
-		return at("mac-m4-pro")
+	case matchMPSMachine(gpu) != "" && gpuCount <= 1:
+		return at(matchMPSMachine(gpu))
 	}
 	return nil
 }
@@ -530,8 +534,17 @@ func matchGPU(p *pb.Probe, at func(string) *Machine) *Machine {
 func matchCPU(p *pb.Probe, at func(string) *Machine) *Machine {
 	cpu := strings.ToLower(p.Cpu)
 	switch {
-	case isM4Pro(cpu):
-		return at("mac-m4-pro")
+	case matchMPSMachine(cpu) != "":
+		m := at(matchMPSMachine(cpu))
+		if m == nil {
+			return nil
+		}
+		if p.RamBytes > 0 && m.RAMBytes > 0 {
+			if diff := float64(p.RamBytes-m.RAMBytes) / float64(m.RAMBytes); diff < -0.05 || diff > 0.05 {
+				return nil
+			}
+		}
+		return m
 	case strings.Contains(cpu, "9b14") || strings.Contains(cpu, "genoa"):
 		if p.RamBytes >= 1000<<30 {
 			return at("c3d-highmem-180")
@@ -601,7 +614,7 @@ func Compare(m *Machine, p *pb.Probe) []string {
 	}
 
 	// Local Disks
-	if m.Storage != nil && m.Storage.Devices > 0 && m.Name != "mac-m4-pro" {
+	if m.Storage != nil && m.Storage.Devices > 0 && m.InstanceFamily() != "mac" {
 		if int(p.StorageDevices) != m.Storage.Devices {
 			diffs = append(diffs, fmt.Sprintf("local disks: expected %d devices, got %d",
 				m.Storage.Devices, p.StorageDevices))
@@ -702,8 +715,29 @@ func describeProbeGPU(p *pb.Probe) string {
 	return fmt.Sprintf("%dx %s", p.GpuCount, p.Gpu)
 }
 
+func matchMPSMachine(s string) string {
+	switch {
+	case isM3Ultra(s):
+		return "mac-m3-ultra"
+	case isM4Max(s):
+		return "mac-m4-max"
+	case isM4Pro(s):
+		return "mac-m4-pro"
+	default:
+		return ""
+	}
+}
+
+func isM3Ultra(s string) bool {
+	return strings.Contains(s, "m3 ultra") || strings.Contains(s, "m3-ultra")
+}
+
+func isM4Max(s string) bool {
+	return strings.Contains(s, "m4 max") || strings.Contains(s, "m4-max")
+}
+
 func isM4Pro(s string) bool {
-	return strings.Contains(s, "m4 pro") || (strings.Contains(s, "apple") && strings.Contains(s, "m4"))
+	return strings.Contains(s, "m4 pro") || strings.Contains(s, "m4-pro")
 }
 
 // AcceleratorSpec describes a GKE accelerator configuration parsed from a
@@ -776,10 +810,6 @@ func ParseAccelerator(raw string) (AcceleratorSpec, bool) {
 		var memGB float64
 		if m, ok := lookupCatalog(label); ok && m.GPU != nil {
 			memGB = float64(m.GPU.MemoryBytes) / float64(int64(1)<<30)
-		} else if isExplicitM4Pro(label) {
-			if m := catalog.Machines["mac-m4-pro"]; m != nil && m.GPU != nil {
-				memGB = float64(m.GPU.MemoryBytes) / float64(int64(1)<<30)
-			}
 		}
 		return AcceleratorSpec{
 			Label:    label,
@@ -798,15 +828,11 @@ func ParseAccelerator(raw string) (AcceleratorSpec, bool) {
 	}, true
 }
 
-func isExplicitM4Pro(label string) bool {
-	return strings.Contains(label, "m4-pro") || strings.Contains(label, "m4 pro")
-}
-
 func isMPSLabel(label string) bool {
 	if m, ok := lookupCatalog(label); ok && m.AcceleratorDevice() == "mps" {
 		return true
 	}
-	return label == "mps" || isM4Pro(label) || strings.HasPrefix(label, "apple-")
+	return label == "mps" || matchMPSMachine(label) != "" || strings.HasPrefix(label, "apple-")
 }
 
 // IsTPUAccelerator reports whether a GKE accelerator label targets Cloud TPUs.

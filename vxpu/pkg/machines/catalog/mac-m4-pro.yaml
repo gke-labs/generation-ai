@@ -14,7 +14,7 @@
 
 name: mac-m4-pro
 description: "Apple Mac developer machine with M4 Pro chip (14 CPU cores, 20 GPU cores, unified memory)"
-aliases: [dev-mac, m4-pro, mac]
+aliases: [apple-m4-pro, dev-mac, m4-pro, mac]
 cpu:
   cache_sizes:
     l1d: 1572864  # 1536 KiB
