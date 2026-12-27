@@ -92,15 +92,25 @@ type tpLinear struct {
 	k                          int64
 }
 
-type tpIndexedMatvec struct {
-	node, x, weight, scale, idx uint32
-	hasScale                    bool
-	xDim                        int
-	n, k, numBlocks             int64
+type tpMoEQuant uint8
+
+const (
+	tpMoEBF16 tpMoEQuant = iota
+	tpMoEFP4
+	tpMoEFP8Block
+)
+
+type tpMoEProj struct {
+	node, x, weight, scale, aux uint32
+	quant                       tpMoEQuant
+	isGrouped                   bool
+	xDim, outDim                int
+	n, k                        int64
+	numBlocks, blockN, blockK   int64
 }
 
-type tpColMatvec struct {
-	mv          tpIndexedMatvec
+type tpColMoE struct {
+	proj        tpMoEProj
 	splitHalves bool
 }
 
@@ -118,7 +128,7 @@ type tpGraphPlan struct {
 	g          *ssaGraph
 	slotDim    map[uint32]tpShardDim
 	rowLinears map[int]tpLinear
-	rowMatvecs map[int]tpIndexedMatvec
+	rowMoEs    map[int]tpMoEProj
 	loopPlans  map[int]*tpLoopPlan
 	weightUses map[uint32]map[int]bool
 	blocks     int
@@ -131,10 +141,10 @@ type tpLoopPlan struct {
 }
 
 // ShardDefineFunctionTP partitions Megatron-style column-parallel to
-// row-parallel 2D linear and MoE indexed_matvec blocks across worldSize ranks
-// in the request and any nested WhileLoopOp body subgraphs, inserts
-// vxpu.tp_all_reduce_sum.default after each row-parallel projection, and
-// returns per-rank requests with a bound-weight sharding manifest.
+// row-parallel 2D linear, MoE indexed_matvec, and MoE grouped_mm blocks across
+// worldSize ranks in the request and any nested WhileLoopOp body subgraphs,
+// inserts vxpu.tp_all_reduce_sum.default after each row-parallel projection,
+// and returns per-rank requests with a bound-weight sharding manifest.
 func ShardDefineFunctionTP(req *pb.DefineFunctionRequest, worldSize int) (*TPShardedPlan, error) {
 	if worldSize < 2 || req == nil {
 		return nil, fmt.Errorf("tp shard: requires world_size >= 2 and a non-nil request")
@@ -183,11 +193,11 @@ func analyzeTPGraph(req *pb.DefineFunctionRequest, boundInputs map[uint32]uint64
 		}
 	}
 	plan := &tpGraphPlan{
-		g: g, slotDim: map[uint32]tpShardDim{}, rowLinears: map[int]tpLinear{}, rowMatvecs: map[int]tpIndexedMatvec{},
+		g: g, slotDim: map[uint32]tpShardDim{}, rowLinears: map[int]tpLinear{}, rowMoEs: map[int]tpMoEProj{},
 		loopPlans: map[int]*tpLoopPlan{}, weightUses: map[uint32]map[int]bool{},
 	}
 	linears := map[int]tpLinear{}
-	matvecs := map[int]tpIndexedMatvec{}
+	moeProjs := map[int]tpMoEProj{}
 	for i := range g.nodes {
 		if g.nodes[i].op.GetWhileLoop() != nil {
 			continue
@@ -208,25 +218,25 @@ func analyzeTPGraph(req *pb.DefineFunctionRequest, boundInputs map[uint32]uint64
 			linears[i] = rl
 			continue
 		}
-		rm, ok := parseTPIndexedMatvec(g, &g.nodes[i], hasLoop, outerBound)
+		rm, ok := parseTPMoEProj(g, &g.nodes[i], hasLoop, outerBound)
 		if !ok {
 			continue
 		}
-		if g.producer(rm.x) != nil {
-			blockSlots, blockCols, err := traceTPMatvecBlock(g, matvecs, rm, worldSize, plan.slotDim)
+		if g.producer(rm.x) != nil && hasMatchingMoECol(moeProjs, rm.isGrouped) {
+			blockSlots, blockCols, err := traceTPMoEBlock(g, moeProjs, rm, worldSize, plan.slotDim)
 			if err != nil {
 				plan.lastErr = err
 			}
 			if err == nil && len(blockCols) > 0 {
-				commitTPMatvecWeights(plan.slotDim, plan.weightUses, blockSlots, rm, blockCols)
-				plan.rowMatvecs[i], plan.blocks = rm, plan.blocks+1
+				commitTPMoEWeights(plan.slotDim, plan.weightUses, blockSlots, rm, blockCols)
+				plan.rowMoEs[i], plan.blocks = rm, plan.blocks+1
 				for ci := range blockCols {
-					delete(matvecs, ci)
+					delete(moeProjs, ci)
 				}
 				continue
 			}
 		}
-		matvecs[i] = rm
+		moeProjs[i] = rm
 	}
 	if !hasLoop {
 		return plan, nil
@@ -408,72 +418,95 @@ func parseTPLinear(g *ssaGraph, n *ssaNode, allowWhileLoopUses bool, outerBound 
 	return lin, lin.lhs != mem.rawWeight && isShardableBound(g, mem.rawWeight, allowWhileLoopUses, outerBound)
 }
 
-func parseTPIndexedMatvec(g *ssaGraph, n *ssaNode, allowWhileLoopUses bool, outerBound *outerBoundProvenance) (tpIndexedMatvec, bool) {
-	if !n.pure || n.op.GetUnpackOutputs() != 0 || len(n.outputs) != 1 || len(n.op.GetKwargs()) != 0 {
-		return tpIndexedMatvec{}, false
+func hasMatchingMoECol(projs map[int]tpMoEProj, isGrouped bool) bool {
+	for _, p := range projs {
+		if p.isGrouped == isGrouped {
+			return true
+		}
+	}
+	return false
+}
+
+func parseTPMoEProj(g *ssaGraph, n *ssaNode, allowWhileLoopUses bool, outerBound *outerBoundProvenance) (tpMoEProj, bool) {
+	if !n.pure || n.op.GetUnpackOutputs() != 0 || len(n.outputs) != 1 {
+		return tpMoEProj{}, false
+	}
+	switch n.op.GetOp() {
+	case bf16IndexedMatvecWorkerOp, fp4IndexedMatvecWorkerOp:
+		return parseTPIndexedMatvec(g, n, allowWhileLoopUses, outerBound)
+	case fp4GroupedMMWorkerOp, fp8BlockGroupedMMWorkerOp:
+		return parseTPGroupedMM(g, n, allowWhileLoopUses, outerBound)
+	default:
+		return tpMoEProj{}, false
+	}
+}
+
+func parseTPIndexedMatvec(g *ssaGraph, n *ssaNode, allowWhileLoopUses bool, outerBound *outerBoundProvenance) (tpMoEProj, bool) {
+	if len(n.op.GetKwargs()) != 0 {
+		return tpMoEProj{}, false
 	}
 	op, args := n.op.GetOp(), n.op.GetArgs()
 	var x, w, s, idx uint32
-	var hasScale bool
+	quant := tpMoEBF16
 	switch op {
 	case bf16IndexedMatvecWorkerOp:
 		if len(args) != 3 {
-			return tpIndexedMatvec{}, false
+			return tpMoEProj{}, false
 		}
 		var ok0, ok1, ok2 bool
 		if x, ok0 = argSlot(args[0]); !ok0 {
-			return tpIndexedMatvec{}, false
+			return tpMoEProj{}, false
 		}
 		if w, ok1 = argSlot(args[1]); !ok1 {
-			return tpIndexedMatvec{}, false
+			return tpMoEProj{}, false
 		}
 		if idx, ok2 = argSlot(args[2]); !ok2 {
-			return tpIndexedMatvec{}, false
+			return tpMoEProj{}, false
 		}
 	case fp4IndexedMatvecWorkerOp:
 		if len(args) != 4 {
-			return tpIndexedMatvec{}, false
+			return tpMoEProj{}, false
 		}
 		var ok0, ok1, ok2, ok3 bool
 		if x, ok0 = argSlot(args[0]); !ok0 {
-			return tpIndexedMatvec{}, false
+			return tpMoEProj{}, false
 		}
 		if w, ok1 = argSlot(args[1]); !ok1 {
-			return tpIndexedMatvec{}, false
+			return tpMoEProj{}, false
 		}
 		if s, ok2 = argSlot(args[2]); !ok2 {
-			return tpIndexedMatvec{}, false
+			return tpMoEProj{}, false
 		}
 		if idx, ok3 = argSlot(args[3]); !ok3 {
-			return tpIndexedMatvec{}, false
+			return tpMoEProj{}, false
 		}
-		hasScale = true
+		quant = tpMoEFP4
 	default:
-		return tpIndexedMatvec{}, false
+		return tpMoEProj{}, false
 	}
 	xm, wm, idxm, om := g.meta(x), g.meta(w), g.meta(idx), g.meta(n.outputs[0])
 	if (!validMeta(xm, 2) && !validMeta(xm, 3)) || xm.GetDtype() != "bfloat16" ||
 		!validMeta(wm, 3) || !validMeta(idxm, 2) ||
 		(idxm.GetDtype() != "int32" && idxm.GetDtype() != "int64") ||
 		!validMeta(om, 3) || om.GetDtype() != "bfloat16" {
-		return tpIndexedMatvec{}, false
+		return tpMoEProj{}, false
 	}
 	ws, xs, idxs := wm.GetShape(), xm.GetShape(), idxm.GetShape()
 	e, nDim, xDim := ws[0], ws[1], len(xs)-1
 	mTokens, topK := xs[0], idxs[1]
 	var k, numBlocks int64
-	if !hasScale {
+	if quant == tpMoEBF16 {
 		if wm.GetDtype() != "bfloat16" {
-			return tpIndexedMatvec{}, false
+			return tpMoEProj{}, false
 		}
 		k = ws[2]
 		if w == x || w == idx || !isShardableBound(g, w, allowWhileLoopUses, outerBound) {
-			return tpIndexedMatvec{}, false
+			return tpMoEProj{}, false
 		}
 	} else {
 		sm := g.meta(s)
 		if !isFP4WeightDtype(wm.GetDtype()) || !validMeta(sm, 3) || !isFP4ScaleDtype(sm.GetDtype()) {
-			return tpIndexedMatvec{}, false
+			return tpMoEProj{}, false
 		}
 		ss := sm.GetShape()
 		kHalf := ws[2]
@@ -482,16 +515,117 @@ func parseTPIndexedMatvec(g *ssaGraph, n *ssaNode, allowWhileLoopUses bool, oute
 			w == s || w == x || w == idx || s == x || s == idx ||
 			!isShardableBound(g, w, allowWhileLoopUses, outerBound) ||
 			!isShardableBound(g, s, allowWhileLoopUses, outerBound) {
-			return tpIndexedMatvec{}, false
+			return tpMoEProj{}, false
 		}
 	}
 	if e <= 0 || nDim <= 0 || k <= 0 || topK <= 0 || idxs[0] != mTokens || xs[xDim] != k ||
 		(len(xs) == 3 && xs[1] != topK) || !slices.Equal(om.GetShape(), []int64{mTokens, topK, nDim}) {
-		return tpIndexedMatvec{}, false
+		return tpMoEProj{}, false
 	}
-	return tpIndexedMatvec{
-		node: uint32(n.idx), x: x, weight: w, scale: s, idx: idx,
-		hasScale: hasScale, xDim: xDim, n: nDim, k: k, numBlocks: numBlocks,
+	return tpMoEProj{
+		node: uint32(n.idx), x: x, weight: w, scale: s, aux: idx,
+		quant: quant, xDim: xDim, outDim: 2, n: nDim, k: k, numBlocks: numBlocks,
+	}, true
+}
+
+func parseTPGroupedMM(g *ssaGraph, n *ssaNode, allowWhileLoopUses bool, outerBound *outerBoundProvenance) (tpMoEProj, bool) {
+	var x, w, s, offs uint32
+	var quant tpMoEQuant
+	var blockN, blockK int64
+	switch n.op.GetOp() {
+	case fp4GroupedMMWorkerOp:
+		args := n.op.GetArgs()
+		if len(n.op.GetKwargs()) != 0 || len(args) != 4 {
+			return tpMoEProj{}, false
+		}
+		var ok0, ok1, ok2, ok3 bool
+		if x, ok0 = argSlot(args[0]); !ok0 {
+			return tpMoEProj{}, false
+		}
+		if w, ok1 = argSlot(args[1]); !ok1 {
+			return tpMoEProj{}, false
+		}
+		if s, ok2 = argSlot(args[2]); !ok2 {
+			return tpMoEProj{}, false
+		}
+		if offs, ok3 = argSlot(args[3]); !ok3 {
+			return tpMoEProj{}, false
+		}
+		quant = tpMoEFP4
+	case fp8BlockGroupedMMWorkerOp:
+		b, ok := bindOp(n.op, fp8BlockGroupedMMWorkerOp, 0, "x", "weight", "weight_scale_inv", "offs", "block_n", "block_k", "transpose_b")
+		if !ok {
+			return tpMoEProj{}, false
+		}
+		var ok0, ok1, ok2, ok3, ok4, ok5 bool
+		if x, ok0 = argSlot(b[0]); !ok0 {
+			return tpMoEProj{}, false
+		}
+		if w, ok1 = argSlot(b[1]); !ok1 {
+			return tpMoEProj{}, false
+		}
+		if s, ok2 = argSlot(b[2]); !ok2 {
+			return tpMoEProj{}, false
+		}
+		if offs, ok3 = argSlot(b[3]); !ok3 {
+			return tpMoEProj{}, false
+		}
+		if blockN, ok4 = argInt(b[4]); !ok4 {
+			return tpMoEProj{}, false
+		}
+		if blockK, ok5 = argInt(b[5]); !ok5 {
+			return tpMoEProj{}, false
+		}
+		// Only forward transposed weights [E, N, K] match the dim-1/dim-2 TP sharding layout.
+		if b[6] != nil {
+			tb, ok6 := argBool(b[6])
+			if !ok6 || !tb {
+				return tpMoEProj{}, false
+			}
+		}
+		quant = tpMoEFP8Block
+	default:
+		return tpMoEProj{}, false
+	}
+	xm, wm, sm, offsm, om := g.meta(x), g.meta(w), g.meta(s), g.meta(offs), g.meta(n.outputs[0])
+	if !validMeta(xm, 2) || !validMeta(wm, 3) || !validMeta(sm, 3) ||
+		!validMeta(offsm, 1) || offsm.GetDtype() != "int32" ||
+		!validMeta(om, 2) || om.GetDtype() != xm.GetDtype() {
+		return tpMoEProj{}, false
+	}
+	if w == s || w == x || w == offs || s == x || s == offs ||
+		!isShardableBound(g, w, allowWhileLoopUses, outerBound) ||
+		!isShardableBound(g, s, allowWhileLoopUses, outerBound) {
+		return tpMoEProj{}, false
+	}
+	xs, ws, ss, offss := xm.GetShape(), wm.GetShape(), sm.GetShape(), offsm.GetShape()
+	e, nDim := ws[0], ws[1]
+	var k, numBlocks int64
+	if quant == tpMoEFP4 {
+		xd := xm.GetDtype()
+		kHalf := ws[2]
+		k, numBlocks = kHalf*2, ss[2]
+		if (xd != "bfloat16" && xd != "float16") ||
+			!isFP4WeightDtype(wm.GetDtype()) || !isFP4ScaleDtype(sm.GetDtype()) ||
+			e <= 0 || nDim <= 0 || kHalf <= 0 || numBlocks <= 0 || k%numBlocks != 0 ||
+			ss[0] != e || ss[1] != nDim {
+			return tpMoEProj{}, false
+		}
+	} else {
+		k = ws[2]
+		if !fusedAddRMSNormDtypes[xm.GetDtype()] || wm.GetDtype() != fp8WeightDtype || sm.GetDtype() != fp8ScaleDtype ||
+			e <= 0 || nDim <= 0 || k <= 0 || blockN <= 0 || blockK <= 0 ||
+			ss[0] != e || ss[1] != (nDim-1)/blockN+1 || ss[2] != (k-1)/blockK+1 {
+			return tpMoEProj{}, false
+		}
+	}
+	if offss[0] != e || xs[1] != k || !slices.Equal(om.GetShape(), []int64{xs[0], nDim}) {
+		return tpMoEProj{}, false
+	}
+	return tpMoEProj{
+		node: uint32(n.idx), x: x, weight: w, scale: s, aux: offs,
+		quant: quant, isGrouped: true, xDim: 1, outDim: 1, n: nDim, k: k,
+		numBlocks: numBlocks, blockN: blockN, blockK: blockK,
 	}, true
 }
 
@@ -590,36 +724,47 @@ func traceTPBlock(g *ssaGraph, linears map[int]tpLinear, rl tpLinear, worldSize 
 	return blockSlots, blockCols, nil
 }
 
-func traceTPMatvecBlock(g *ssaGraph, matvecs map[int]tpIndexedMatvec, rm tpIndexedMatvec, worldSize int, globalSlots map[uint32]tpShardDim) (map[uint32]tpShardDim, map[int]tpColMatvec, error) {
+func traceTPMoEBlock(g *ssaGraph, projs map[int]tpMoEProj, rm tpMoEProj, worldSize int, globalSlots map[uint32]tpShardDim) (map[uint32]tpShardDim, map[int]tpColMoE, error) {
 	ws := int64(worldSize)
 	if rm.k%ws != 0 {
 		return nil, nil, fmt.Errorf("tp shard: moe intermediate dim %d not divisible by %d", rm.k, worldSize)
 	}
-	if rm.hasScale {
+	switch rm.quant {
+	case tpMoEFP4:
 		if (rm.k/2)%ws != 0 {
 			return nil, nil, fmt.Errorf("tp shard: fp4 packed dim %d not divisible by %d", rm.k/2, worldSize)
 		}
 		if rm.numBlocks%ws != 0 {
 			return nil, nil, fmt.Errorf("tp shard: fp4 scale blocks %d not divisible by %d", rm.numBlocks, worldSize)
 		}
+	case tpMoEFP8Block:
+		if (rm.k/ws)%rm.blockK != 0 {
+			return nil, nil, fmt.Errorf("tp shard: fp8 scale blocks for dim %d (block_k=%d) not divisible by %d", rm.k, rm.blockK, worldSize)
+		}
 	}
-	blockCols := map[int]tpColMatvec{}
-	blockSlots, err := traceTPBackwardBFS(g, tpSlotDim{rm.x, tpShardDim{dim: rm.xDim}}, int(rm.node), []uint32{rm.idx}, worldSize, globalSlots, func(prod *ssaNode, cur tpSlotDim) (bool, []uint32, error) {
-		cm, ok := matvecs[prod.idx]
-		if !ok {
+	blockCols := map[int]tpColMoE{}
+	blockSlots, err := traceTPBackwardBFS(g, tpSlotDim{rm.x, tpShardDim{dim: rm.xDim}}, int(rm.node), []uint32{rm.aux}, worldSize, globalSlots, func(prod *ssaNode, cur tpSlotDim) (bool, []uint32, error) {
+		cm, ok := projs[prod.idx]
+		if !ok || cm.isGrouped != rm.isGrouped || cur.sd.dim != cm.outDim {
 			return false, nil, nil
 		}
-		if cur.sd.dim != 2 {
-			return false, nil, nil
+		if cur.sd.splitHalves {
+			if cm.n%(2*ws) != 0 {
+				return false, nil, fmt.Errorf("tp shard: moe gate_up dim %d not divisible by %d", cm.n, 2*worldSize)
+			}
+			if cm.quant == tpMoEFP8Block && (cm.n/(2*ws))%cm.blockN != 0 {
+				return false, nil, fmt.Errorf("tp shard: fp8 gate_up scale blocks for dim %d (block_n=%d) not divisible by %d", cm.n, cm.blockN, 2*worldSize)
+			}
+		} else {
+			if cm.n%ws != 0 {
+				return false, nil, fmt.Errorf("tp shard: moe intermediate dim %d not divisible by %d", cm.n, worldSize)
+			}
+			if cm.quant == tpMoEFP8Block && (cm.n/ws)%cm.blockN != 0 {
+				return false, nil, fmt.Errorf("tp shard: fp8 scale blocks for dim %d (block_n=%d) not divisible by %d", cm.n, cm.blockN, worldSize)
+			}
 		}
-		if cur.sd.splitHalves && cm.n%(2*ws) != 0 {
-			return false, nil, fmt.Errorf("tp shard: moe gate_up dim %d not divisible by %d", cm.n, 2*worldSize)
-		}
-		if !cur.sd.splitHalves && cm.n%ws != 0 {
-			return false, nil, fmt.Errorf("tp shard: moe intermediate dim %d not divisible by %d", cm.n, worldSize)
-		}
-		blockCols[prod.idx] = tpColMatvec{mv: cm, splitHalves: cur.sd.splitHalves}
-		return true, []uint32{cm.x, cm.idx}, nil
+		blockCols[prod.idx] = tpColMoE{proj: cm, splitHalves: cur.sd.splitHalves}
+		return true, []uint32{cm.x, cm.aux}, nil
 	})
 	if err != nil || len(blockSlots) == 0 {
 		return nil, nil, err
@@ -822,25 +967,25 @@ func commitTPWeights(g *ssaGraph, dst map[uint32]tpShardDim, uses map[uint32]map
 	}
 }
 
-func commitTPMatvecWeights(dst map[uint32]tpShardDim, uses map[uint32]map[int]bool, blockSlots map[uint32]tpShardDim, rm tpIndexedMatvec, cols map[int]tpColMatvec) {
+func commitTPMoEWeights(dst map[uint32]tpShardDim, uses map[uint32]map[int]bool, blockSlots map[uint32]tpShardDim, rm tpMoEProj, cols map[int]tpColMoE) {
 	markUse := func(slot uint32, nodeIdx int) {
 		if uses[slot] == nil {
 			uses[slot] = map[int]bool{}
 		}
 		uses[slot][nodeIdx] = true
 	}
-	assign := func(mv tpIndexedMatvec, sd tpShardDim) {
-		dst[mv.weight] = sd
-		markUse(mv.weight, int(mv.node))
-		if mv.hasScale {
-			dst[mv.scale] = sd
-			markUse(mv.scale, int(mv.node))
+	assign := func(p tpMoEProj, sd tpShardDim) {
+		dst[p.weight] = sd
+		markUse(p.weight, int(p.node))
+		if p.quant != tpMoEBF16 {
+			dst[p.scale] = sd
+			markUse(p.scale, int(p.node))
 		}
 	}
 	maps.Copy(dst, blockSlots)
 	assign(rm, tpShardDim{dim: 2})
 	for _, col := range cols {
-		assign(col.mv, tpShardDim{dim: 1, splitHalves: col.splitHalves})
+		assign(col.proj, tpShardDim{dim: 1, splitHalves: col.splitHalves})
 	}
 }
 
@@ -876,7 +1021,7 @@ func buildWeightShardSpecs(g *ssaGraph, worldSize int, slotDim map[uint32]tpShar
 func buildTPRankRequest(plan *tpGraphPlan, worldSize int, slotDim map[uint32]tpShardDim) (*pb.DefineFunctionRequest, error) {
 	g := plan.g
 	outReq, slotMap := proto.CloneOf(g.req), make([]uint32, len(g.slots))
-	extra := len(plan.rowLinears)*2 + len(plan.rowMatvecs)
+	extra := len(plan.rowLinears)*2 + len(plan.rowMoEs)
 	outReq.Ops = make([]*pb.FunctionOp, 0, len(g.nodes)+extra)
 	outReq.SlotMeta = make([]*pb.SlotMeta, 0, len(g.slots)+extra)
 	shardedMeta := func(slot uint32) *pb.SlotMeta {
@@ -906,7 +1051,7 @@ func buildTPRankRequest(plan *tpGraphPlan, worldSize int, slotDim map[uint32]tpS
 			slotMap[n.outputs[0]] = out
 			continue
 		}
-		if _, isRowMV := plan.rowMatvecs[i]; isRowMV {
+		if _, isRowMoE := plan.rowMoEs[i]; isRowMoE {
 			prov, outMeta := n.op.GetProvenanceId(), g.meta(n.outputs[0])
 			out := emit(cloneShardedOp(n, slotMap, slotDim, worldSize), proto.CloneOf(outMeta))
 			out = emit(&pb.FunctionOp{Op: TPAllReduceSumOp, Args: []*pb.OpArg{opSlotArg(out)}, ProvenanceId: prov}, proto.CloneOf(outMeta))
