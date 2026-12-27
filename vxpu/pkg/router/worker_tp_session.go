@@ -369,29 +369,30 @@ func (g *TPSessionGroup) Sync(ctx context.Context, req *pb.SyncRequest) (*pb.Syn
 	return resps[0], nil
 }
 
-func preTPIndexedMatvecRules(device string) []ssaRewriteRule {
+func preTPMoERules(device string) []ssaRewriteRule {
 	active := activeRewriteRulesForDevice(device, defaultRewriteRules)
 	var rules []ssaRewriteRule
 	for _, r := range active {
-		if r.name == bf16IndexedMatvecRuleName || r.name == fp4IndexedMatvecRuleName {
+		switch r.name {
+		case bf16IndexedMatvecRuleName, fp4IndexedMatvecRuleName, fp4GroupedMMRuleName, fp8BlockGroupedMMRuleName:
 			rules = append(rules, r)
 		}
 	}
 	return rules
 }
 
-// DefineFunction runs device-active indexed_matvec rewrites, shards TP blocks
-// with ShardDefineFunctionTP, slices sharded bound weights onto each rank,
-// applies remaining per-rank device fusion rewrites, and defines per-rank
-// functions concurrently. Graphs without shardable TP blocks fall back to
-// replicated execution unless requireSharding is set.
+// DefineFunction runs device-active MoE rewrites, shards TP blocks with
+// ShardDefineFunctionTP, slices sharded bound weights onto each rank, applies
+// remaining per-rank device fusion rewrites, and defines per-rank functions
+// concurrently. Graphs without shardable TP blocks fall back to replicated
+// execution unless requireSharding is set.
 func (g *TPSessionGroup) DefineFunction(ctx context.Context, req *pb.DefineFunctionRequest) (*pb.DefineFunctionResponse, error) {
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "define function request is required")
 	}
 	preReq := req
 	var preRewrites []*pb.FunctionRewriteRuleInfo
-	if preRules := preTPIndexedMatvecRules(g.device); len(preRules) > 0 {
+	if preRules := preTPMoERules(g.device); len(preRules) > 0 {
 		preReq, preRewrites = rewriteDefineFunctionWithRuleSummary(req, preRules)
 	}
 	plan, shardErr := ShardDefineFunctionTP(preReq, len(g.ranks))

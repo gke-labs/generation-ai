@@ -132,6 +132,72 @@ func evalIndexedMatvec(x, w, idx testTensor, scale *testTensor) testTensor {
 	return testTensor{shape: []int64{m, topK, n}, data: out}
 }
 
+func evalFP4GroupedMM(x, w, scale, offs testTensor) testTensor {
+	m, k := x.shape[0], x.shape[1]
+	e, n, kHalf := w.shape[0], w.shape[1], w.shape[2]
+	numBlocks := scale.shape[2]
+	blockSize := k / numBlocks
+	out := make([]float64, m*n)
+	prev := int64(0)
+	for ei := range e {
+		end := min(max(int64(offs.data[ei]), prev), m)
+		for mi := prev; mi < end; mi++ {
+			xBase := mi * k
+			for ni := range n {
+				wBase := (ei*n + ni) * kHalf
+				sBase := (ei*n + ni) * numBlocks
+				acc := 0.0
+				for bi := range kHalf {
+					b := uint8(int64(w.data[wBase+bi]) & 0xff)
+					c0, c1 := bi*2, bi*2+1
+					acc += x.data[xBase+c0] * fp4E2M1LUT[b&0x0f] * scale.data[sBase+c0/blockSize]
+					acc += x.data[xBase+c1] * fp4E2M1LUT[(b>>4)&0x0f] * scale.data[sBase+c1/blockSize]
+				}
+				out[mi*n+ni] = acc
+			}
+		}
+		prev = end
+	}
+	return testTensor{shape: []int64{m, n}, data: out}
+}
+
+func evalFP8BlockGroupedMM(x, w, scale, offs testTensor, blockN, blockK int64) testTensor {
+	m, k := x.shape[0], x.shape[1]
+	e, n := w.shape[0], w.shape[1]
+	sN, sK := scale.shape[1], scale.shape[2]
+	out := make([]float64, m*n)
+	prev := int64(0)
+	for ei := range e {
+		end := min(max(int64(offs.data[ei]), prev), m)
+		for mi := prev; mi < end; mi++ {
+			xBase := mi * k
+			for ni := range n {
+				wBase := (ei*n + ni) * k
+				sRow := (ei*sN + ni/blockN) * sK
+				acc := 0.0
+				for ci := range k {
+					acc += x.data[xBase+ci] * w.data[wBase+ci] * scale.data[sRow+ci/blockK]
+				}
+				out[mi*n+ni] = acc
+			}
+		}
+		prev = end
+	}
+	return testTensor{shape: []int64{m, n}, data: out}
+}
+
+func evalIndexSelectDim0(src, idx testTensor) testTensor {
+	rowLen, _ := shapeNumel(src.shape[1:])
+	shape := slices.Clone(src.shape)
+	shape[0] = int64(len(idx.data))
+	buf := make([]float64, shape[0]*rowLen)
+	for i, idxf := range idx.data {
+		row := int64(idxf)
+		copy(buf[int64(i)*rowLen:(int64(i)+1)*rowLen], src.data[row*rowLen:(row+1)*rowLen])
+	}
+	return testTensor{shape: shape, data: buf}
+}
+
 func evalChunk2(src testTensor, dim int) (testTensor, testTensor) {
 	outer, _ := shapeNumel(src.shape[:dim])
 	inner, _ := shapeNumel(src.shape[dim+1:])
@@ -297,6 +363,15 @@ func evalTPMultiRank(t *testing.T, reqs []*pb.DefineFunctionRequest, rankInputs 
 			case op.GetOp() == fp4IndexedMatvecWorkerOp:
 				sc := slots[r][args[2].GetValueSlot()]
 				out = evalIndexedMatvec(slots[r][args[0].GetValueSlot()], slots[r][args[1].GetValueSlot()], slots[r][args[3].GetValueSlot()], &sc)
+			case op.GetOp() == fp4GroupedMMWorkerOp:
+				out = evalFP4GroupedMM(slots[r][args[0].GetValueSlot()], slots[r][args[1].GetValueSlot()], slots[r][args[2].GetValueSlot()], slots[r][args[3].GetValueSlot()])
+			case op.GetOp() == fp8BlockGroupedMMWorkerOp:
+				b, _ := bindOp(op, fp8BlockGroupedMMWorkerOp, 0, "x", "weight", "weight_scale_inv", "offs", "block_n", "block_k", "transpose_b")
+				bn, _ := argInt(b[4])
+				bk, _ := argInt(b[5])
+				out = evalFP8BlockGroupedMM(slots[r][b[0].GetValueSlot()], slots[r][b[1].GetValueSlot()], slots[r][b[2].GetValueSlot()], slots[r][b[3].GetValueSlot()], bn, bk)
+			case op.GetOp() == "aten.index_select.default":
+				out = evalIndexSelectDim0(slots[r][args[0].GetValueSlot()], slots[r][args[2].GetValueSlot()])
 			case op.GetOp() == "aten.clamp.default" || op.GetOp() == "aten.clamp_min.default" || op.GetOp() == "aten.clamp_max.default":
 				out = evalClamp(op, slots[r][args[0].GetValueSlot()])
 			case op.GetOp() == "aten.to.dtype" || op.GetOp() == "aten._to_copy.default":
@@ -1011,6 +1086,345 @@ func TestShardDefineFunctionTP_MoEFailClosed(t *testing.T) {
 		{"escaping_chunk_output", 2, "no shardable", bf16MoE(8, "", "", "%mul", "%out, %gate")},
 		{"unsafe_rmsnorm_between_projections", 2, "no shardable", bf16MoE(8, "bound %nw: bf16[8]", "%n: bf16[4, 8] = aten.rms_norm.default(%mul, [8], weight=%nw, eps=1e-6)", "%n", "%out")},
 		{"noop_squeeze_on_sharded_dim", 2, "no shardable", bf16MoE(2, "", "%sq: bf16[4, 2] = aten.squeeze.dim(%mul, 1)", "%sq", "%out")},
+	} {
+		if _, ok := newSSAGraph(tc.req); !ok {
+			t.Fatalf("%s: invalid test SSA graph", tc.name)
+		}
+		if _, err := ShardDefineFunctionTP(tc.req, tc.ws); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("%s: got err=%v, want substring %q", tc.name, err, tc.wantErr)
+		}
+	}
+}
+
+func makeGroupedMMInputs(req *pb.DefineFunctionRequest, offs []float64, indexMod int64) []testTensor {
+	inputs := make([]testTensor, int(req.GetNumInputs())+len(req.GetBoundInputHandles()))
+	for i := range inputs {
+		m := req.GetSlotMeta()[i]
+		n, _ := shapeNumel(m.GetShape())
+		switch m.GetDtype() {
+		case "int32":
+			inputs[i] = testTensor{shape: slices.Clone(m.GetShape()), data: slices.Clone(offs)}
+		case "int64":
+			data := make([]float64, n)
+			for j := range data {
+				data[j] = float64(int64(j*3+1) % indexMod)
+			}
+			inputs[i] = testTensor{shape: slices.Clone(m.GetShape()), data: data}
+		case "int8", "uint8":
+			data := make([]float64, n)
+			for j := range data {
+				data[j] = float64((j*37 + i*19 + 5) & 0xff)
+			}
+			inputs[i] = testTensor{shape: slices.Clone(m.GetShape()), data: data}
+		default:
+			inputs[i] = makeTestTensor(float64(i+1)*0.37, m.GetShape()...)
+		}
+	}
+	return inputs
+}
+
+const testTPMoEFP4GroupedDSL = `%x: bf16[6, 64]
+	%tok_idx: i64[12]
+	%inv_perm: i64[12]
+	%offs: i32[4]
+	%w_sorted: f32[12, 1]
+	bound %w_gu: i8[4, 256, 32]
+	bound %s_gu: e8m0[4, 256, 2]
+	bound %w_dn: i8[4, 64, 64]
+	bound %s_dn: e8m0[4, 64, 4]
+	%x_g: bf16[12, 64] = aten.index_select.default(%x, 0, %tok_idx)
+	%gu: bf16[12, 256] = vxpu.fp4_grouped_mm.default(%x_g, %w_gu, %s_gu, %offs)
+	(%gate: bf16[12, 128], %up: bf16[12, 128]) = aten.chunk.default(%gu, 2, -1)
+	%gf0: f32[12, 128] = aten.to.dtype(%gate, f32)
+	%gf: f32[12, 128] = aten.clamp.default(%gf0, max=2.0)
+	%uf0: f32[12, 128] = aten.to.dtype(%up, f32)
+	%uf: f32[12, 128] = aten.clamp.default(%uf0, -2.0, 2.0)
+	%act: f32[12, 128] = aten.silu.default(%gf)
+	%sw: f32[12, 128] = aten.mul.Tensor(%act, %uf)
+	%sw_bf: bf16[12, 128] = aten.to.dtype(%sw, bf16)
+	%sw_f32: f32[12, 128] = aten.to.dtype(%sw_bf, f32)
+	%mw: f32[12, 128] = aten.mul.Tensor(%sw_f32, %w_sorted)
+	%mid0: bf16[12, 128] = aten.to.dtype(%mw, bf16)
+	%mid: bf16[12, 128] = aten.contiguous.default(%mid0)
+	%out_g: bf16[12, 64] = vxpu.fp4_grouped_mm.default(%mid, %w_dn, %s_dn, %offs)
+	%out_u: bf16[12, 64] = aten.index_select.default(%out_g, 0, %inv_perm)
+	%out3: bf16[6, 2, 64] = aten.view.default(%out_u, [6, 2, 64])
+	%out: bf16[6, 64] = aten.sum.dim_IntList(%out3, [1])
+	return %out`
+
+const testTPMoEFP8GroupedDSL = `%x: bf16[6, 12]
+	%offs: i32[4]
+	%w_sorted: bf16[6, 1]
+	bound %w_gu: fp8[4, 32, 12]
+	bound %s_gu: f32[4, 8, 3]
+	bound %w_dn: fp8[4, 12, 16]
+	bound %s_dn: f32[4, 3, 4]
+	%gu: bf16[6, 32] = vxpu.fp8_block_grouped_mm.default(%x, %w_gu, %s_gu, %offs, 4, 4, true)
+	(%gate: bf16[6, 16], %up: bf16[6, 16]) = aten.chunk.default(%gu, 2, -1)
+	%act: bf16[6, 16] = aten.silu.default(%gate)
+	%sw: bf16[6, 16] = aten.mul.Tensor(%act, %up)
+	%mw: bf16[6, 16] = aten.mul.Tensor(%sw, %w_sorted)
+	%mid: bf16[6, 16] = aten.contiguous.default(%mw)
+	%out: bf16[6, 12] = vxpu.fp8_block_grouped_mm.default(%mid, %w_dn, %s_dn, %offs, 4, 4, true)
+	return %out`
+
+func TestShardDefineFunctionTP_MoEFP4GroupedMM(t *testing.T) {
+	t.Run("deepseek_prefill_with_clamp_weight_before_down_and_index_select", func(t *testing.T) {
+		req := parseATenGraph(t, testTPMoEFP4GroupedDSL)
+		inputs := makeGroupedMMInputs(req, []float64{3, 3, 8, 12}, 6)
+		// inv_perm is a permutation of [0..11].
+		for i := range inputs[2].data {
+			inputs[2].data[i] = float64((i*5 + 1) % 12)
+		}
+		for _, ws := range []int{2, 4} {
+			p := assertTPPlanEquiv(t, req, ws, inputs)
+			if p.ShardedBlocks != 1 {
+				t.Fatalf("ws=%d ShardedBlocks=%d, want 1", ws, p.ShardedBlocks)
+			}
+			wantSpecs := []struct {
+				dim   int
+				split bool
+				shape []int64
+			}{
+				{1, true, []int64{4, int64(256 / ws), 32}},
+				{1, true, []int64{4, int64(256 / ws), 2}},
+				{2, false, []int64{4, 64, int64(64 / ws)}},
+				{2, false, []int64{4, 64, int64(4 / ws)}},
+			}
+			for i, want := range wantSpecs {
+				got := p.WeightShards[i]
+				if !got.Sharded || got.Dim != want.dim || got.SplitHalves != want.split || !slices.Equal(got.RankShapes[0], want.shape) {
+					t.Fatalf("ws=%d weight[%d] = %+v, want dim=%d split=%v shape=%v", ws, i, got, want.dim, want.split, want.shape)
+				}
+			}
+			// offs (slot 3) remains replicated [4].
+			if gotOffs := p.RankRequests[0].GetSlotMeta()[3].GetShape(); !slices.Equal(gotOffs, []int64{4}) {
+				t.Fatalf("ws=%d offs shape = %v, want [4]", ws, gotOffs)
+			}
+			ops := opNamesOf(p.RankRequests[0])
+			firstGMM := slices.Index(ops, fp4GroupedMMWorkerOp)
+			dnIdx := firstGMM + 1 + slices.Index(ops[firstGMM+1:], fp4GroupedMMWorkerOp)
+			arIdx := slices.Index(ops, TPAllReduceSumOp)
+			if firstGMM < 0 || dnIdx <= firstGMM || arIdx != dnIdx+1 {
+				t.Fatalf("ws=%d want %s immediately after fp4 down_proj; ops=%v", ws, TPAllReduceSumOp, ops)
+			}
+		}
+	})
+
+	t.Run("fp16_and_mixed_dense_mlp", func(t *testing.T) {
+		req := parseATenGraph(t, `%x: f16[8, 64]
+			%offs: i32[4]
+			bound %wg: f16[16, 64]
+			bound %wu: f16[16, 64]
+			bound %wd: f16[64, 16]
+			bound %w_gu: u8[4, 256, 32]
+			bound %s_gu: f32[4, 256, 2]
+			bound %w_dn: u8[4, 64, 64]
+			bound %s_dn: f32[4, 64, 4]
+			%wgt: f16[64, 16] = aten.t.default(%wg)
+			%dg: f16[8, 16] = aten.mm.default(%x, %wgt)
+			%wut: f16[64, 16] = aten.t.default(%wu)
+			%du: f16[8, 16] = aten.mm.default(%x, %wut)
+			%da: f16[8, 16] = aten.silu.default(%dg)
+			%dm: f16[8, 16] = aten.mul.Tensor(%da, %du)
+			%wdt: f16[16, 64] = aten.t.default(%wd)
+			%shared: f16[8, 64] = aten.mm.default(%dm, %wdt)
+			%gu: f16[8, 256] = vxpu.fp4_grouped_mm.default(%x, %w_gu, %s_gu, %offs)
+			(%eg: f16[8, 128], %eu: f16[8, 128]) = aten.chunk.default(%gu, 2, -1)
+			%ea: f16[8, 128] = aten.silu.default(%eg)
+			%em: f16[8, 128] = aten.mul.Tensor(%ea, %eu)
+			%emc: f16[8, 128] = aten.contiguous.default(%em)
+			%routed: f16[8, 64] = vxpu.fp4_grouped_mm.default(%emc, %w_dn, %s_dn, %offs)
+			%out: f16[8, 64] = aten.add.Tensor(%shared, %routed)
+			return %out`)
+		p := assertTPPlanEquiv(t, req, 2, makeGroupedMMInputs(req, []float64{2, 5, 5, 8}, 8))
+		if p.ShardedBlocks != 2 || p.WeightShards[0].SplitHalves || !p.WeightShards[3].SplitHalves ||
+			!p.WeightShards[4].SplitHalves || p.WeightShards[5].Dim != 2 || p.WeightShards[6].Dim != 2 {
+			t.Fatalf("mixed dense+fp4 grouped_mm plan unexpected: blocks=%d shards=%+v", p.ShardedBlocks, p.WeightShards)
+		}
+	})
+}
+
+func TestShardDefineFunctionTP_MoEFP8BlockGroupedMM(t *testing.T) {
+	t.Run("paired_halves_and_block_scale_sharding", func(t *testing.T) {
+		req := parseATenGraph(t, testTPMoEFP8GroupedDSL)
+		inputs := makeGroupedMMInputs(req, []float64{0, 2, 4, 6}, 6)
+		for _, ws := range []int{2, 4} {
+			p := assertTPPlanEquiv(t, req, ws, inputs)
+			if p.ShardedBlocks != 1 {
+				t.Fatalf("ws=%d ShardedBlocks=%d, want 1", ws, p.ShardedBlocks)
+			}
+			wantSpecs := []struct {
+				dim   int
+				split bool
+				shape []int64
+			}{
+				{1, true, []int64{4, int64(32 / ws), 12}},
+				{1, true, []int64{4, int64(8 / ws), 3}},
+				{2, false, []int64{4, 12, int64(16 / ws)}},
+				{2, false, []int64{4, 3, int64(4 / ws)}},
+			}
+			for i, want := range wantSpecs {
+				got := p.WeightShards[i]
+				if !got.Sharded || got.Dim != want.dim || got.SplitHalves != want.split || !slices.Equal(got.RankShapes[0], want.shape) {
+					t.Fatalf("ws=%d weight[%d] = %+v, want dim=%d split=%v shape=%v", ws, i, got, want.dim, want.split, want.shape)
+				}
+			}
+			if gotOffs := p.RankRequests[0].GetSlotMeta()[1].GetShape(); !slices.Equal(gotOffs, []int64{4}) {
+				t.Fatalf("ws=%d offs shape = %v, want [4]", ws, gotOffs)
+			}
+			ops := opNamesOf(p.RankRequests[0])
+			dnIdx := slices.Index(ops[1:], fp8BlockGroupedMMWorkerOp) + 1
+			arIdx := slices.Index(ops, TPAllReduceSumOp)
+			if dnIdx <= 0 || arIdx != dnIdx+1 {
+				t.Fatalf("ws=%d want %s immediately after fp8 down_proj; ops=%v", ws, TPAllReduceSumOp, ops)
+			}
+		}
+	})
+
+	t.Run("non_divisible_hidden_dim_with_block_size_128_and_kwarg_default_transpose", func(t *testing.T) {
+		// Hidden dim H=192 is not divisible by block_k=128 (sK=2), which is valid because
+		// only the intermediate dim I=512 (sI=4) is partitioned across TP ranks.
+		req := parseATenGraph(t, `%x: bf16[4, 192]
+			%offs: i32[2]
+			bound %w_gu: fp8[2, 1024, 192]
+			bound %s_gu: f32[2, 8, 2]
+			bound %w_dn: fp8[2, 192, 512]
+			bound %s_dn: f32[2, 2, 4]
+			%gu: bf16[4, 1024] = vxpu.fp8_block_grouped_mm.default(%x, %w_gu, %s_gu, %offs, 128, 128)
+			(%gate: bf16[4, 512], %up: bf16[4, 512]) = aten.chunk.default(%gu, 2, -1)
+			%act: bf16[4, 512] = aten.silu.default(%gate)
+			%mid: bf16[4, 512] = aten.mul.Tensor(%act, %up)
+			%out: bf16[4, 192] = vxpu.fp8_block_grouped_mm.default(%mid, %w_dn, %s_dn, %offs, 128, 128, transpose_b=true)
+			return %out`)
+		p, err := ShardDefineFunctionTP(req, 4)
+		if err != nil {
+			t.Fatalf("ShardDefineFunctionTP(ws=4): %v", err)
+		}
+		wantShapes := [][]int64{{2, 256, 192}, {2, 2, 2}, {2, 192, 128}, {2, 2, 1}}
+		for i, want := range wantShapes {
+			if !slices.Equal(p.WeightShards[i].RankShapes[0], want) {
+				t.Fatalf("weight[%d] shape = %v, want %v", i, p.WeightShards[i].RankShapes[0], want)
+			}
+		}
+		if !p.WeightShards[0].SplitHalves || !p.WeightShards[1].SplitHalves || p.WeightShards[2].SplitHalves || p.WeightShards[3].SplitHalves {
+			t.Fatalf("unexpected SplitHalves flags: %+v", p.WeightShards)
+		}
+	})
+}
+
+func TestShardDefineFunctionTP_WhileLoopMoEGroupedMM(t *testing.T) {
+	hasAR := func(ops []*pb.FunctionOp) bool {
+		return slices.ContainsFunc(ops, func(op *pb.FunctionOp) bool { return op.GetOp() == TPAllReduceSumOp })
+	}
+
+	fp4Block := parseATenGraph(t, `%x: bf16[8, 64]
+		%offs: i32[4]
+		bound %w_gu: i8[4, 256, 32]
+		bound %s_gu: e8m0[4, 256, 2]
+		bound %w_dn: i8[4, 64, 64]
+		bound %s_dn: e8m0[4, 64, 4]
+		%gu: bf16[8, 256] = vxpu.fp4_grouped_mm.default(%x, %w_gu, %s_gu, %offs)
+		(%gate: bf16[8, 128], %up: bf16[8, 128]) = aten.chunk.default(%gu, 2, -1)
+		%act: bf16[8, 128] = aten.silu.default(%gate)
+		%mid: bf16[8, 128] = aten.mul.Tensor(%act, %up)
+		%mid_c: bf16[8, 128] = aten.contiguous.default(%mid)
+		%out: bf16[8, 64] = vxpu.fp4_grouped_mm.default(%mid_c, %w_dn, %s_dn, %offs)
+		return %out`)
+	loopFP4 := wrapTPWhileLoop(fp4Block, 2, false)
+	fp4In := makeGroupedMMInputs(loopFP4, []float64{2, 2, 5, 8}, 8)
+	fp4In[0] = testTensor{data: []float64{0}}
+	for _, ws := range []int{2, 4} {
+		p := assertTPPlanEquiv(t, loopFP4, ws, fp4In)
+		wl := p.RankRequests[0].GetOps()[0].GetWhileLoop()
+		if p.ShardedBlocks != 1 || !hasAR(wl.GetBody().GetOps()) ||
+			!slices.Equal(wl.GetCond().GetSlotMeta()[2].GetShape(), []int64{4}) ||
+			!slices.Equal(wl.GetCond().GetSlotMeta()[3].GetShape(), []int64{4, int64(256 / ws), 32}) ||
+			!slices.Equal(wl.GetBody().GetSlotMeta()[5].GetShape(), []int64{4, 64, int64(64 / ws)}) ||
+			!p.WeightShards[0].SplitHalves || !p.WeightShards[1].SplitHalves ||
+			p.WeightShards[2].Dim != 2 || p.WeightShards[3].Dim != 2 {
+			t.Fatalf("ws=%d unexpected FP4 grouped_mm while_loop plan: blocks=%d shards=%+v", ws, p.ShardedBlocks, p.WeightShards)
+		}
+	}
+
+	fp8Block := parseATenGraph(t, testTPMoEFP8GroupedDSL)
+	loopFP8 := wrapTPWhileLoop(fp8Block, 2, true)
+	fp8In := makeGroupedMMInputs(loopFP8, []float64{1, 3, 3, 6}, 6)
+	fp8In[0] = testTensor{data: []float64{0}}
+	for _, ws := range []int{2, 4} {
+		p := assertTPPlanEquiv(t, loopFP8, ws, fp8In)
+		ops := p.RankRequests[0].GetOps()
+		wl := ops[len(ops)-1].GetWhileLoop()
+		if p.ShardedBlocks != 2 || !hasAR(ops) || !hasAR(wl.GetBody().GetOps()) ||
+			!slices.Equal(wl.GetCond().GetSlotMeta()[2].GetShape(), []int64{4}) ||
+			!slices.Equal(wl.GetCond().GetSlotMeta()[5].GetShape(), []int64{4, int64(8 / ws), 3}) ||
+			!slices.Equal(wl.GetBody().GetSlotMeta()[7].GetShape(), []int64{4, 3, int64(4 / ws)}) ||
+			!p.WeightShards[0].SplitHalves || !p.WeightShards[1].SplitHalves ||
+			p.WeightShards[2].Dim != 2 || p.WeightShards[3].Dim != 2 {
+			t.Fatalf("ws=%d unexpected FP8 grouped_mm while_loop plan: blocks=%d shards=%+v", ws, p.ShardedBlocks, p.WeightShards)
+		}
+	}
+}
+
+func TestShardDefineFunctionTP_MoEGroupedMMFailClosed(t *testing.T) {
+	fp4Grouped := func(inter, numBlocks int, extra, mid, inDown, ret string) *pb.DefineFunctionRequest {
+		return parseATenGraph(t, fmt.Sprintf(`%%x: bf16[8, 64]
+			%%offs: i32[4]
+			bound %%w_gu: i8[4, %d, 32]
+			bound %%s_gu: e8m0[4, %d, 2]
+			%s
+			bound %%w_dn: i8[4, 64, %d]
+			bound %%s_dn: e8m0[4, 64, %d]
+			%%gu: bf16[8, %d] = vxpu.fp4_grouped_mm.default(%%x, %%w_gu, %%s_gu, %%offs)
+			(%%gate: bf16[8, %d], %%up: bf16[8, %d]) = aten.chunk.default(%%gu, 2, -1)
+			%%act: bf16[8, %d] = aten.silu.default(%%gate)
+			%%mul: bf16[8, %d] = aten.mul.Tensor(%%act, %%up)
+			%s
+			%%mid: bf16[8, %d] = aten.contiguous.default(%s)
+			%%out: bf16[8, 64] = vxpu.fp4_grouped_mm.default(%%mid, %%w_dn, %%s_dn, %%offs)
+			return %s`,
+			2*inter, 2*inter, extra, inter/2, numBlocks, 2*inter, inter, inter, inter, inter, mid, inter, inDown, ret))
+	}
+	fp8Grouped := func(inter, guBN, dnBK int, transposeB bool, ret string) *pb.DefineFunctionRequest {
+		sN := (2*inter-1)/guBN + 1
+		sK := (inter-1)/dnBK + 1
+		tbStr := "true"
+		if !transposeB {
+			tbStr = "false"
+		}
+		return parseATenGraph(t, fmt.Sprintf(`%%x: bf16[8, 128]
+			%%offs: i32[4]
+			bound %%w_gu: fp8[4, %d, 128]
+			bound %%s_gu: f32[4, %d, 1]
+			bound %%w_dn: fp8[4, 128, %d]
+			bound %%s_dn: f32[4, 1, %d]
+			%%gu: bf16[8, %d] = vxpu.fp8_block_grouped_mm.default(%%x, %%w_gu, %%s_gu, %%offs, %d, 128, %s)
+			(%%gate: bf16[8, %d], %%up: bf16[8, %d]) = aten.chunk.default(%%gu, 2, -1)
+			%%act: bf16[8, %d] = aten.silu.default(%%gate)
+			%%mid: bf16[8, %d] = aten.mul.Tensor(%%act, %%up)
+			%%out: bf16[8, 128] = vxpu.fp8_block_grouped_mm.default(%%mid, %%w_dn, %%s_dn, %%offs, 128, %d, %s)
+			return %s`,
+			2*inter, sN, inter, sK, 2*inter, guBN, tbStr, inter, inter, inter, inter, dnBK, tbStr, ret))
+	}
+
+	for _, tc := range []struct {
+		name    string
+		ws      int
+		wantErr string
+		req     *pb.DefineFunctionRequest
+	}{
+		{"fp4_packed_bytes_not_divisible", 2, "fp4 packed dim", fp4Grouped(6, 2, "", "", "%mul", "%out")},
+		{"fp4_scale_blocks_not_divisible", 4, "fp4 scale blocks", fp4Grouped(64, 2, "", "", "%mul", "%out")},
+		{"fp4_escaping_chunk_output", 2, "no shardable", fp4Grouped(64, 4, "", "", "%mul", "%out, %gate")},
+		{"fp4_unsafe_rmsnorm_between_projections", 2, "no shardable", fp4Grouped(64, 4, "bound %nw: bf16[64]", "%n: bf16[8, 64] = aten.rms_norm.default(%mul, [64], weight=%nw, eps=1e-6)", "%n", "%out")},
+		// inter=192, dnBK=128 has ceil(192/128)=2 scale blocks (divisible by ws=2),
+		// but local K=96 splits a 128-element scale block across ranks and must be rejected.
+		{"fp8_down_proj_block_k_misaligned_despite_even_scale_blocks", 2, "fp8 scale blocks", fp8Grouped(192, 64, 128, true, "%out")},
+		{"fp8_down_proj_scale_blocks_not_divisible_ws4", 4, "fp8 scale blocks", fp8Grouped(256, 128, 128, true, "%out")},
+		// inter=192, dnBK=32 passes down_proj (96 % 32 == 0), while gate_up local half 96 is not divisible by guBN=128.
+		{"fp8_gate_up_block_n_misaligned", 2, "fp8 gate_up scale blocks", fp8Grouped(192, 128, 32, true, "%out")},
+		{"fp8_non_transposed_backward_rejected", 2, "no shardable", fp8Grouped(256, 128, 128, false, "%out")},
+		{"fp8_escaping_chunk_output", 2, "no shardable", fp8Grouped(256, 128, 128, true, "%out, %gate")},
 	} {
 		if _, ok := newSSAGraph(tc.req); !ok {
 			t.Fatalf("%s: invalid test SSA graph", tc.name)

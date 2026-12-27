@@ -1501,4 +1501,55 @@ func TestTPSessionGroup_MoEIndexedMatvecSlicingAndFusion(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("raw_fp4_grouped_mm_fuses_before_tp_sharding", func(t *testing.T) {
+		g, ranks := newGroup("tp-moe-fp4-grouped", "cuda:0")
+		req := parseATenGraph(t, `%x: bf16[24, 64]
+			%offs: i32[8]
+			bound %w_gu: i8[8, 256, 32]
+			bound %s_gu: e8m0[8, 256, 2]
+			bound %w_dn: i8[8, 64, 64]
+			bound %s_dn: e8m0[8, 64, 4]
+			`+fp4GroupedDequantDSL("g_", "%w_gu", "%s_gu", "i8", "e8m0", "bf16", 8, 256, 64, 32)+`
+			%wt_gu: bf16[8, 64, 256] = aten.transpose.int(%g_wd, 1, 2)
+			%gu: bf16[24, 256] = aten._grouped_mm.default(%x, %wt_gu, offs=%offs)
+			(%gate: bf16[24, 128], %up: bf16[24, 128]) = aten.chunk.default(%gu, 2, -1)
+			%act: bf16[24, 128] = aten.silu.default(%gate)
+			%mid: bf16[24, 128] = aten.mul.Tensor(%act, %up)
+			%mid_c: bf16[24, 128] = aten.contiguous.default(%mid)
+			`+fp4GroupedDequantDSL("d_", "%w_dn", "%s_dn", "i8", "e8m0", "bf16", 8, 64, 128, 32)+`
+			%wt_dn: bf16[8, 128, 64] = aten.transpose.int(%d_wd, 1, 2)
+			%out: bf16[24, 64] = aten._grouped_mm.default(%mid_c, %wt_dn, offs=%offs)
+			return %out`)
+		req.BoundInputHandles = []uint64{
+			put(g, 8, 256, 32), put(g, 8, 256, 2), put(g, 8, 64, 64), put(g, 8, 64, 4),
+		}
+
+		defResp, err := g.DefineFunction(ctx, req)
+		if err != nil {
+			t.Fatalf("DefineFunction(raw fp4 grouped_mm): %v", err)
+		}
+		wantShapes := [][]int64{{8, 128, 32}, {8, 128, 2}, {8, 64, 32}, {8, 64, 2}}
+		for r, m := range ranks {
+			defined := m.funcs[g.functions[defResp.GetHandle()].rankHandles[r]]
+			ops := opNamesOf(defined)
+			wantOps := []string{
+				fp4GroupedMMWorkerOp,
+				"aten.chunk.default", "aten.silu.default", "aten.mul.Tensor", "aten.contiguous.default",
+				fp4GroupedMMWorkerOp, TPAllReduceSumOp,
+			}
+			if !slices.Equal(ops, wantOps) {
+				t.Fatalf("rank %d ops = %v, want %v", r, ops, wantOps)
+			}
+			for i, want := range wantShapes {
+				if got := m.tensors[defined.GetBoundInputHandles()[i]]; !slices.Equal(got, want) {
+					t.Fatalf("rank %d bound[%d] shape = %v, want %v", r, i, got, want)
+				}
+			}
+			// 4 uploaded originals + 4 final sharded weights = 8 live tensors (temp halves freed).
+			if len(m.tensors) != 8 {
+				t.Fatalf("rank %d live tensors = %d, want 8", r, len(m.tensors))
+			}
+		}
+	})
 }
