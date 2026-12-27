@@ -369,15 +369,32 @@ func (g *TPSessionGroup) Sync(ctx context.Context, req *pb.SyncRequest) (*pb.Syn
 	return resps[0], nil
 }
 
-// DefineFunction runs ShardDefineFunctionTP, slices sharded bound weights onto each rank
-// via aten.narrow.default, applies per-rank device fusion rewrites, and defines per-rank
-// functions concurrently. Graphs without shardable TP blocks fall back to replicated
-// execution unless requireSharding is set.
+func preTPIndexedMatvecRules(device string) []ssaRewriteRule {
+	active := activeRewriteRulesForDevice(device, defaultRewriteRules)
+	var rules []ssaRewriteRule
+	for _, r := range active {
+		if r.name == bf16IndexedMatvecRuleName || r.name == fp4IndexedMatvecRuleName {
+			rules = append(rules, r)
+		}
+	}
+	return rules
+}
+
+// DefineFunction runs device-active indexed_matvec rewrites, shards TP blocks
+// with ShardDefineFunctionTP, slices sharded bound weights onto each rank,
+// applies remaining per-rank device fusion rewrites, and defines per-rank
+// functions concurrently. Graphs without shardable TP blocks fall back to
+// replicated execution unless requireSharding is set.
 func (g *TPSessionGroup) DefineFunction(ctx context.Context, req *pb.DefineFunctionRequest) (*pb.DefineFunctionResponse, error) {
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "define function request is required")
 	}
-	plan, shardErr := ShardDefineFunctionTP(req, len(g.ranks))
+	preReq := req
+	var preRewrites []*pb.FunctionRewriteRuleInfo
+	if preRules := preTPIndexedMatvecRules(g.device); len(preRules) > 0 {
+		preReq, preRewrites = rewriteDefineFunctionWithRuleSummary(req, preRules)
+	}
+	plan, shardErr := ShardDefineFunctionTP(preReq, len(g.ranks))
 	if shardErr != nil && g.requireSharding {
 		return nil, status.Errorf(codes.FailedPrecondition, "tp sharding required: %v", shardErr)
 	}
@@ -399,7 +416,7 @@ func (g *TPSessionGroup) DefineFunction(ctx context.Context, req *pb.DefineFunct
 	var shardHandles [][]uint64
 	if shardErr != nil {
 		for r := range g.ranks {
-			rankReqs[r] = proto.CloneOf(req)
+			rankReqs[r] = proto.CloneOf(preReq)
 		}
 	} else if shardHandles, boundByRank, err = g.sliceBoundWeights(ctx, plan.WeightShards, srcHandles); err != nil {
 		return nil, err
@@ -408,11 +425,12 @@ func (g *TPSessionGroup) DefineFunction(ctx context.Context, req *pb.DefineFunct
 	}
 	for r, rs := range g.ranks {
 		rankReqs[r].SessionId, rankReqs[r].BoundInputHandles = rs.SessionID, boundByRank[r]
-		if rewritten, rewrites := rewriteDefineFunctionForDevice(rankReqs[r], g.device); len(rewrites) > 0 {
+		rewritten, rewrites := rewriteDefineFunctionForDevice(rankReqs[r], g.device)
+		if len(rewrites) > 0 {
 			rankReqs[r] = rewritten
-			if r == 0 {
-				log.V(1).Info("Fused TP DefineFunction op graph", "session_id", g.sessionID, "device", g.device, "name", req.GetName(), "world_size", len(g.ranks), "fused_ops", countRewrites(rewrites))
-			}
+		}
+		if r == 0 && (len(preRewrites) > 0 || len(rewrites) > 0) {
+			log.V(1).Info("Fused TP DefineFunction op graph", "session_id", g.sessionID, "device", g.device, "name", req.GetName(), "world_size", len(g.ranks), "fused_ops", countRewrites(preRewrites)+countRewrites(rewrites))
 		}
 	}
 	resps, err := fanOutRanks(ctx, g.ranks, func(c context.Context, r int, rs TPRankSession) (*pb.DefineFunctionResponse, error) {
@@ -433,25 +451,75 @@ func (g *TPSessionGroup) DefineFunction(ctx context.Context, req *pb.DefineFunct
 }
 
 func narrowBatchOps(specs []WeightShardSpec, idxList []int, src []uint64, rank int) []*pb.BatchOp {
-	ops := make([]*pb.BatchOp, len(idxList))
-	for k, idx := range idxList {
-		s, start := specs[idx], int64(0)
-		for p := range rank {
-			start += s.RankShapes[p][s.Dim]
-		}
-		ops[k] = &pb.BatchOp{Op: "aten.narrow.default", Args: []*pb.OpArg{
-			{Kind: &pb.OpArg_TensorHandle{TensorHandle: src[idx]}},
-			intOpArg(int64(s.Dim)), intOpArg(start), intOpArg(s.RankShapes[rank][s.Dim]),
+	ops := make([]*pb.BatchOp, 0, len(idxList))
+	narrowOp := func(handle uint64, dim int, start, length int64) *pb.BatchOp {
+		return &pb.BatchOp{Op: "aten.narrow.default", Args: []*pb.OpArg{
+			{Kind: &pb.OpArg_TensorHandle{TensorHandle: handle}},
+			intOpArg(int64(dim)), intOpArg(start), intOpArg(length),
 		}}
+	}
+	for _, idx := range idxList {
+		s := specs[idx]
+		if !s.SplitHalves {
+			start := int64(0)
+			for p := range rank {
+				start += s.RankShapes[p][s.Dim]
+			}
+			ops = append(ops, narrowOp(src[idx], s.Dim, start, s.RankShapes[rank][s.Dim]))
+			continue
+		}
+		halfStart, halfTotal := int64(0), int64(0)
+		for p, rs := range s.RankShapes {
+			h := rs[s.Dim] / 2
+			if p < rank {
+				halfStart += h
+			}
+			halfTotal += h
+		}
+		halfLen := s.RankShapes[rank][s.Dim] / 2
+		ops = append(ops,
+			narrowOp(src[idx], s.Dim, halfStart, halfLen),
+			narrowOp(src[idx], s.Dim, halfTotal+halfStart, halfLen),
+		)
 	}
 	return ops
 }
 
+func runSliceOps(ctx context.Context, ranks []TPRankSession, buildReq func(rank int, rs TPRankSession) *pb.RunOpsRequest) ([][]uint64, error) {
+	resps, err := fanOutRanks(ctx, ranks, func(c context.Context, r int, rs TPRankSession) (*pb.RunOpsResponse, error) {
+		req := buildReq(r, rs)
+		resp, e := rs.Client.RunOps(c, req)
+		if e == nil && len(resp.GetResults()) != len(req.GetOps()) {
+			e = status.Errorf(codes.Internal, "weight slice returned %d results, want %d", len(resp.GetResults()), len(req.GetOps()))
+		}
+		for i := 0; e == nil && i < len(resp.GetResults()); i++ {
+			if resp.GetResults()[i].GetTensor().GetHandle() == 0 {
+				e = status.Errorf(codes.Internal, "weight slice[%d] returned no tensor handle", i)
+			}
+		}
+		return resp, e
+	})
+	handles := make([][]uint64, len(resps))
+	for r, resp := range resps {
+		handles[r] = collectResultHandles(resp.GetResults()...)
+	}
+	return handles, err
+}
+
 func (g *TPSessionGroup) sliceBoundWeights(ctx context.Context, specs []WeightShardSpec, src [][]uint64) ([][]uint64, [][]uint64, error) {
 	opIdx, idxList := map[uint64]int{}, []int(nil)
+	narrowPos, splitList := []int(nil), []int(nil)
+	nextNarrow := 0
 	for i, s := range specs {
 		if _, ok := opIdx[s.Handle]; s.Sharded && !ok {
-			opIdx[s.Handle], idxList = len(idxList), append(idxList, i)
+			k := len(idxList)
+			opIdx[s.Handle], idxList, narrowPos = k, append(idxList, i), append(narrowPos, nextNarrow)
+			if s.SplitHalves {
+				splitList = append(splitList, k)
+				nextNarrow += 2
+			} else {
+				nextNarrow++
+			}
 		}
 	}
 	bound := make([][]uint64, len(g.ranks))
@@ -461,26 +529,55 @@ func (g *TPSessionGroup) sliceBoundWeights(ctx context.Context, specs []WeightSh
 	if len(idxList) == 0 {
 		return nil, bound, nil
 	}
-	resps, err := fanOutRanks(ctx, g.ranks, func(c context.Context, r int, rs TPRankSession) (*pb.RunOpsResponse, error) {
-		ops := narrowBatchOps(specs, idxList, src[r], r)
-		resp, e := rs.Client.RunOps(c, &pb.RunOpsRequest{SessionId: rs.SessionID, Ops: ops})
-		if e == nil && len(resp.GetResults()) != len(ops) {
-			e = status.Errorf(codes.Internal, "weight slice returned %d results, want %d", len(resp.GetResults()), len(ops))
+	narrowHandles, err := runSliceOps(ctx, g.ranks, func(r int, rs TPRankSession) *pb.RunOpsRequest {
+		return &pb.RunOpsRequest{SessionId: rs.SessionID, Ops: narrowBatchOps(specs, idxList, src[r], r)}
+	})
+	if err != nil {
+		g.freePartial(ctx, nil, narrowHandles)
+		return nil, nil, err
+	}
+	shards := narrowHandles
+	if len(splitList) > 0 {
+		catHandles, err := runSliceOps(ctx, g.ranks, func(r int, rs TPRankSession) *pb.RunOpsRequest {
+			ops := make([]*pb.BatchOp, len(splitList))
+			temps := make([]uint64, 0, len(splitList)*2)
+			for j, k := range splitList {
+				p := narrowPos[k]
+				hGate, hUp := narrowHandles[r][p], narrowHandles[r][p+1]
+				temps = append(temps, hGate, hUp)
+				ops[j] = &pb.BatchOp{Op: "aten.cat.default", Args: []*pb.OpArg{
+					{Kind: &pb.OpArg_SequenceVal{SequenceVal: &pb.OpArgList{Items: []*pb.OpArg{
+						{Kind: &pb.OpArg_TensorHandle{TensorHandle: hGate}},
+						{Kind: &pb.OpArg_TensorHandle{TensorHandle: hUp}},
+					}}}},
+					intOpArg(int64(specs[idxList[k]].Dim)),
+				}}
+			}
+			return &pb.RunOpsRequest{SessionId: rs.SessionID, Ops: ops, FreeHandles: temps}
+		})
+		if err != nil {
+			all := make([][]uint64, len(g.ranks))
+			for r := range g.ranks {
+				all[r] = slices.Concat(narrowHandles[r], catHandles[r])
+			}
+			g.freePartial(ctx, nil, all)
+			return nil, nil, err
 		}
-		for i := 0; e == nil && i < len(resp.GetResults()); i++ {
-			if resp.GetResults()[i].GetTensor().GetHandle() == 0 {
-				e = status.Errorf(codes.Internal, "weight slice[%d] returned no tensor handle", i)
+		splitPos := make(map[int]int, len(splitList))
+		for j, k := range splitList {
+			splitPos[k] = j
+		}
+		shards = make([][]uint64, len(g.ranks))
+		for r := range g.ranks {
+			shards[r] = make([]uint64, len(idxList))
+			for k := range idxList {
+				if j, isSplit := splitPos[k]; isSplit {
+					shards[r][k] = catHandles[r][j]
+				} else {
+					shards[r][k] = narrowHandles[r][narrowPos[k]]
+				}
 			}
 		}
-		return resp, e
-	})
-	shards := make([][]uint64, len(resps))
-	for r, resp := range resps {
-		shards[r] = collectResultHandles(resp.GetResults()...)
-	}
-	if err != nil {
-		g.freePartial(ctx, nil, shards)
-		return nil, nil, err
 	}
 	for r := range g.ranks {
 		for i, s := range specs {
