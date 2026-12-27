@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import threading
 from typing import Any, cast
 
@@ -232,6 +233,32 @@ def ensure_initialized(device: torch.device) -> str | None:
         return _group_name
 
 
+def world_size() -> int:
+    """Returns the active or configured TP world size, or 1 when single-rank."""
+    if dist.is_initialized():
+        return dist.get_world_size() if dist.group.WORLD is not None else 1
+    with _lock:
+        cfg = _config if _config is not None else config_from_env()
+    return cfg.world_size if cfg is not None else 1
+
+
+def _normalize_dim(ndim: int, dim: int) -> int:
+    """Normalizes a gather dimension index or raises when out of bounds."""
+    if ndim == 0:
+        raise ValueError("all_gather requires a tensor with at least 1 dimension")
+    if dim < -ndim or dim >= ndim:
+        raise IndexError(f"Dimension out of range (expected [{-ndim}, {ndim - 1}], got {dim})")
+    return dim + ndim if dim < 0 else dim
+
+
+def all_gather_shape(x: torch.Tensor, dim: int = -1) -> tuple[int, ...]:
+    """Returns the gathered output shape for x along dim using the active or configured world size."""
+    norm_dim = _normalize_dim(x.ndim, dim)
+    out_shape = list(x.shape)
+    out_shape[norm_dim] *= world_size()
+    return tuple(out_shape)
+
+
 def all_reduce_sum(x: torch.Tensor) -> torch.Tensor:
     """Sums x across active TP ranks, using symmetric memory for small CUDA tensors."""
     if x.is_meta:
@@ -243,6 +270,29 @@ def all_reduce_sum(x: torch.Tensor) -> torch.Tensor:
     if out is not None:
         return out
     return _c10d_all_reduce_sum(x, group_name)
+
+
+def all_gather(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    """Gathers x across active TP ranks along dim using functional c10d ops, or clones x for world_size == 1."""
+    norm_dim = _normalize_dim(x.ndim, dim)
+    if x.is_meta or x.numel() == 0:
+        return x.new_empty(all_gather_shape(x, norm_dim))
+    group_name = _group_name if (_group_name is not None and dist.is_initialized()) else ensure_initialized(x.device)
+    if group_name is None:
+        return x.clone()
+    ws = dist.get_world_size()
+    c10d: Any = getattr(torch.ops, "_c10d_functional")
+    gathered = cast(
+        torch.Tensor,
+        c10d.wait_tensor(c10d.all_gather_into_tensor(x.contiguous(), ws, group_name)),
+    )
+    if norm_dim == 0:
+        return gathered
+    if math.prod(x.shape[:norm_dim]) == 1:
+        out_shape = list(x.shape)
+        out_shape[norm_dim] *= ws
+        return gathered.reshape(out_shape)
+    return torch.cat(torch.chunk(gathered, ws, dim=0), dim=norm_dim)
 
 
 def destroy() -> None:

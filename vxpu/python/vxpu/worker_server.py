@@ -366,7 +366,7 @@ def _is_op_overload(obj: object) -> TypeGuard[_OpOverload]:
     return isinstance(obj, torch._ops.OpOverload)  # pyright: ignore[reportPrivateUsage]
 
 
-_NON_REMAT_VXPU_OPS: frozenset[str] = frozenset({"allreduce", "tp_all_reduce_sum"})
+_NON_REMAT_VXPU_OPS: frozenset[str] = frozenset({"allreduce", "tp_all_reduce_sum", "tp_all_gather"})
 _NONDET_TAGS: frozenset[object] = frozenset({
     torch.Tag.nondeterministic_seeded,
     torch.Tag.nondeterministic_bitwise,
