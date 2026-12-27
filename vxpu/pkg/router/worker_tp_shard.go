@@ -99,6 +99,11 @@ type tpIndexedMatvec struct {
 	n, k, numBlocks             int64
 }
 
+type tpColMatvec struct {
+	mv          tpIndexedMatvec
+	splitHalves bool
+}
+
 type tpShardDim struct {
 	dim         int
 	splitHalves bool
@@ -208,12 +213,12 @@ func analyzeTPGraph(req *pb.DefineFunctionRequest, boundInputs map[uint32]uint64
 			continue
 		}
 		if g.producer(rm.x) != nil {
-			blockSlots, blockCols, colSplits, err := traceTPMatvecBlock(g, matvecs, rm, worldSize, plan.slotDim)
+			blockSlots, blockCols, err := traceTPMatvecBlock(g, matvecs, rm, worldSize, plan.slotDim)
 			if err != nil {
 				plan.lastErr = err
 			}
 			if err == nil && len(blockCols) > 0 {
-				commitTPMatvecWeights(plan.slotDim, plan.weightUses, blockSlots, rm, blockCols, colSplits)
+				commitTPMatvecWeights(plan.slotDim, plan.weightUses, blockSlots, rm, blockCols)
 				plan.rowMatvecs[i], plan.blocks = rm, plan.blocks+1
 				for ci := range blockCols {
 					delete(matvecs, ci)
@@ -585,20 +590,20 @@ func traceTPBlock(g *ssaGraph, linears map[int]tpLinear, rl tpLinear, worldSize 
 	return blockSlots, blockCols, nil
 }
 
-func traceTPMatvecBlock(g *ssaGraph, matvecs map[int]tpIndexedMatvec, rm tpIndexedMatvec, worldSize int, globalSlots map[uint32]tpShardDim) (map[uint32]tpShardDim, map[int]tpIndexedMatvec, map[int]bool, error) {
+func traceTPMatvecBlock(g *ssaGraph, matvecs map[int]tpIndexedMatvec, rm tpIndexedMatvec, worldSize int, globalSlots map[uint32]tpShardDim) (map[uint32]tpShardDim, map[int]tpColMatvec, error) {
 	ws := int64(worldSize)
 	if rm.k%ws != 0 {
-		return nil, nil, nil, fmt.Errorf("tp shard: moe intermediate dim %d not divisible by %d", rm.k, worldSize)
+		return nil, nil, fmt.Errorf("tp shard: moe intermediate dim %d not divisible by %d", rm.k, worldSize)
 	}
 	if rm.hasScale {
 		if (rm.k/2)%ws != 0 {
-			return nil, nil, nil, fmt.Errorf("tp shard: fp4 packed dim %d not divisible by %d", rm.k/2, worldSize)
+			return nil, nil, fmt.Errorf("tp shard: fp4 packed dim %d not divisible by %d", rm.k/2, worldSize)
 		}
 		if rm.numBlocks%ws != 0 {
-			return nil, nil, nil, fmt.Errorf("tp shard: fp4 scale blocks %d not divisible by %d", rm.numBlocks, worldSize)
+			return nil, nil, fmt.Errorf("tp shard: fp4 scale blocks %d not divisible by %d", rm.numBlocks, worldSize)
 		}
 	}
-	blockCols, colSplits := map[int]tpIndexedMatvec{}, map[int]bool{}
+	blockCols := map[int]tpColMatvec{}
 	blockSlots, err := traceTPBackwardBFS(g, tpSlotDim{rm.x, tpShardDim{dim: rm.xDim}}, int(rm.node), []uint32{rm.idx}, worldSize, globalSlots, func(prod *ssaNode, cur tpSlotDim) (bool, []uint32, error) {
 		cm, ok := matvecs[prod.idx]
 		if !ok {
@@ -613,13 +618,13 @@ func traceTPMatvecBlock(g *ssaGraph, matvecs map[int]tpIndexedMatvec, rm tpIndex
 		if !cur.sd.splitHalves && cm.n%ws != 0 {
 			return false, nil, fmt.Errorf("tp shard: moe intermediate dim %d not divisible by %d", cm.n, worldSize)
 		}
-		blockCols[prod.idx], colSplits[prod.idx] = cm, cur.sd.splitHalves
+		blockCols[prod.idx] = tpColMatvec{mv: cm, splitHalves: cur.sd.splitHalves}
 		return true, []uint32{cm.x, cm.idx}, nil
 	})
 	if err != nil || len(blockSlots) == 0 {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
-	return blockSlots, blockCols, colSplits, nil
+	return blockSlots, blockCols, nil
 }
 
 func tpBlockClosed(g *ssaGraph, blockSlots map[uint32]tpShardDim, blockNodes map[int]bool, repInputs []uint32, globalSlots map[uint32]tpShardDim) bool {
@@ -672,7 +677,11 @@ func stepTPBackward(g *ssaGraph, n *ssaNode, sd tpShardDim, worldSize int) ([]tp
 		}
 	case tpShapePassOps[op] && len(n.inputs) == 1:
 		if src, ok := firstSlotArg(n.op); ok && g.meta(src) != nil {
-			if inDim, ok := viewShardDim(g.meta(src).GetShape(), outS, sd.dim, worldSize); ok {
+			inS := g.meta(src).GetShape()
+			if op == "aten.squeeze.dim" && len(outS) != len(inS)-1 {
+				return nil, nil, nil
+			}
+			if inDim, ok := viewShardDim(inS, outS, sd.dim, worldSize); ok {
 				return []tpSlotDim{{src, tpShardDim{dim: inDim, splitHalves: sd.splitHalves}}}, nil, nil
 			}
 		}
@@ -813,7 +822,7 @@ func commitTPWeights(g *ssaGraph, dst map[uint32]tpShardDim, uses map[uint32]map
 	}
 }
 
-func commitTPMatvecWeights(dst map[uint32]tpShardDim, uses map[uint32]map[int]bool, blockSlots map[uint32]tpShardDim, rm tpIndexedMatvec, cols map[int]tpIndexedMatvec, colSplits map[int]bool) {
+func commitTPMatvecWeights(dst map[uint32]tpShardDim, uses map[uint32]map[int]bool, blockSlots map[uint32]tpShardDim, rm tpIndexedMatvec, cols map[int]tpColMatvec) {
 	markUse := func(slot uint32, nodeIdx int) {
 		if uses[slot] == nil {
 			uses[slot] = map[int]bool{}
@@ -830,8 +839,8 @@ func commitTPMatvecWeights(dst map[uint32]tpShardDim, uses map[uint32]map[int]bo
 	}
 	maps.Copy(dst, blockSlots)
 	assign(rm, tpShardDim{dim: 2})
-	for ci, cm := range cols {
-		assign(cm, tpShardDim{dim: 1, splitHalves: colSplits[ci]})
+	for _, col := range cols {
+		assign(col.mv, tpShardDim{dim: 1, splitHalves: col.splitHalves})
 	}
 }
 

@@ -512,7 +512,8 @@ func TestShardDefineFunctionTP_FailClosed(t *testing.T) {
 }
 
 func wrapTPWhileLoop(block *pb.DefineFunctionRequest, iters int64, includePrefill bool) *pb.DefineFunctionRequest {
-	nBound, nIn := len(block.GetBoundInputHandles()), int(block.GetNumInputs())+len(block.GetBoundInputHandles())
+	nDyn, nBound := int(block.GetNumInputs()), len(block.GetBoundInputHandles())
+	nIn := nDyn + nBound
 	stepMeta := &pb.SlotMeta{Dtype: "int64"}
 	inMetas := append([]*pb.SlotMeta{stepMeta}, block.GetSlotMeta()[:nIn]...)
 	shift := func(inDelta, opDelta uint32) ([]*pb.FunctionOp, []*pb.SlotMeta) {
@@ -533,7 +534,7 @@ func wrapTPWhileLoop(block *pb.DefineFunctionRequest, iters int64, includePrefil
 		}
 		return ops, metas
 	}
-	numLoopIn, inv := uint32(1+nIn), make([]uint32, nBound)
+	numLoopIn, inv := uint32(1+nIn), make([]uint32, nIn-1)
 	for i := range inv {
 		inv[i] = uint32(2 + i)
 	}
@@ -555,7 +556,7 @@ func wrapTPWhileLoop(block *pb.DefineFunctionRequest, iters int64, includePrefil
 	outerOps = append(outerOps, &pb.FunctionOp{WhileLoop: &pb.WhileLoopOp{Cond: cond, Body: body, CarriedSlots: []uint32{0, carriedX}, InvariantSlots: inv}})
 	outerMetas = append(outerMetas, proto.CloneOf(stepMeta), proto.CloneOf(block.GetSlotMeta()[0]))
 	return &pb.DefineFunctionRequest{
-		NumInputs: 2, BoundInputHandles: slices.Clone(block.GetBoundInputHandles()),
+		NumInputs: uint32(1 + nDyn), BoundInputHandles: slices.Clone(block.GetBoundInputHandles()),
 		Ops: outerOps, OutputSlots: []uint32{wlStart + 1}, SlotMeta: outerMetas,
 	}
 }
@@ -727,63 +728,6 @@ func makeMoEGraphInputs(req *pb.DefineFunctionRequest, numExperts int) []testTen
 		}
 	}
 	return inputs
-}
-
-func wrapTPMoEWhileLoop(block *pb.DefineFunctionRequest, iters int64, includePrefill bool) *pb.DefineFunctionRequest {
-	nDyn, nBound := int(block.GetNumInputs()), len(block.GetBoundInputHandles())
-	nIn := nDyn + nBound
-	stepMeta := &pb.SlotMeta{Dtype: "int64"}
-	inMetas := append([]*pb.SlotMeta{stepMeta}, block.GetSlotMeta()[:nIn]...)
-	shift := func(inDelta, opDelta uint32) ([]*pb.FunctionOp, []*pb.SlotMeta) {
-		ops, metas := make([]*pb.FunctionOp, len(block.GetOps())), make([]*pb.SlotMeta, len(block.GetSlotMeta())-nIn)
-		for i, op := range block.GetOps() {
-			ops[i] = proto.CloneOf(op)
-			visitOpValueSlots(ops[i], func(s *uint32) bool {
-				if int(*s) < nIn {
-					*s += inDelta
-				} else {
-					*s += opDelta
-				}
-				return true
-			})
-		}
-		for i, m := range block.GetSlotMeta()[nIn:] {
-			metas[i] = proto.CloneOf(m)
-		}
-		return ops, metas
-	}
-	numLoopIn := uint32(1 + nIn)
-	inv := make([]uint32, nIn-1)
-	for i := range inv {
-		inv[i] = uint32(2 + i)
-	}
-	bodyOps, bodyMetas := shift(1, 2)
-	cond := &pb.FunctionSubgraph{
-		NumInputs:   numLoopIn,
-		Ops:         []*pb.FunctionOp{{Op: "aten.lt.Scalar", Args: []*pb.OpArg{opSlotArg(0), intOpArg(iters)}}},
-		OutputSlots: []uint32{numLoopIn},
-		SlotMeta:    append(slices.Clone(inMetas), &pb.SlotMeta{Dtype: "bool"}),
-	}
-	body := &pb.FunctionSubgraph{
-		NumInputs:   numLoopIn,
-		Ops:         append([]*pb.FunctionOp{{Op: "aten.add.Scalar", Args: []*pb.OpArg{opSlotArg(0), intOpArg(1)}}}, bodyOps...),
-		OutputSlots: []uint32{numLoopIn, block.GetOutputSlots()[0] + 2},
-		SlotMeta:    append(append(slices.Clone(inMetas), proto.CloneOf(stepMeta)), bodyMetas...),
-	}
-	outerOps, outerMetas, carriedX := []*pb.FunctionOp(nil), slices.Clone(inMetas), uint32(1)
-	if includePrefill {
-		preOps, preMetas := shift(1, 1)
-		outerOps, outerMetas, carriedX = append(outerOps, preOps...), append(outerMetas, preMetas...), block.GetOutputSlots()[0]+1
-	}
-	wlStart := uint32(len(outerMetas))
-	outerOps = append(outerOps, &pb.FunctionOp{WhileLoop: &pb.WhileLoopOp{
-		Cond: cond, Body: body, CarriedSlots: []uint32{0, carriedX}, InvariantSlots: inv,
-	}})
-	outerMetas = append(outerMetas, proto.CloneOf(stepMeta), proto.CloneOf(block.GetSlotMeta()[0]))
-	return &pb.DefineFunctionRequest{
-		NumInputs: uint32(1 + nDyn), BoundInputHandles: slices.Clone(block.GetBoundInputHandles()),
-		Ops: outerOps, OutputSlots: []uint32{wlStart + 1}, SlotMeta: outerMetas,
-	}
 }
 
 const testTPMoEBF16DSL = `%x: bf16[2, 6]
@@ -980,7 +924,7 @@ func TestShardDefineFunctionTP_WhileLoopMoE(t *testing.T) {
 		%dn_mv: bf16[2, 2, 6] = vxpu.bf16_indexed_matvec.default(%mid3, %w_dn, %idx)
 		%out: bf16[2, 6] = aten.sum.dim_IntList(%dn_mv, [1])
 		return %out`)
-	loopBF16 := wrapTPMoEWhileLoop(bf16Block, 3, false)
+	loopBF16 := wrapTPWhileLoop(bf16Block, 3, false)
 	bf16In := makeMoEGraphInputs(loopBF16, 4)
 	bf16In[0] = testTensor{data: []float64{0}}
 	for _, ws := range []int{2, 4} {
@@ -994,7 +938,7 @@ func TestShardDefineFunctionTP_WhileLoopMoE(t *testing.T) {
 		}
 	}
 
-	prefillAndLoop := wrapTPMoEWhileLoop(bf16Block, 2, true)
+	prefillAndLoop := wrapTPWhileLoop(bf16Block, 2, true)
 	preIn := makeMoEGraphInputs(prefillAndLoop, 4)
 	preIn[0] = testTensor{data: []float64{0}}
 	pBoth := assertTPPlanEquiv(t, prefillAndLoop, 2, preIn)
@@ -1004,7 +948,7 @@ func TestShardDefineFunctionTP_WhileLoopMoE(t *testing.T) {
 	}
 
 	fp4Block := parseATenGraph(t, testTPMoEFP4DSL)
-	loopFP4 := wrapTPMoEWhileLoop(fp4Block, 2, false)
+	loopFP4 := wrapTPWhileLoop(fp4Block, 2, false)
 	fp4In := makeMoEGraphInputs(loopFP4, 4)
 	fp4In[0] = testTensor{data: []float64{0}}
 	for _, ws := range []int{2, 4} {
@@ -1066,6 +1010,7 @@ func TestShardDefineFunctionTP_MoEFailClosed(t *testing.T) {
 		{"fp4_scale_blocks_not_divisible", 4, "fp4 scale blocks", fp4MoE(64, 2)},
 		{"escaping_chunk_output", 2, "no shardable", bf16MoE(8, "", "", "%mul", "%out, %gate")},
 		{"unsafe_rmsnorm_between_projections", 2, "no shardable", bf16MoE(8, "bound %nw: bf16[8]", "%n: bf16[4, 8] = aten.rms_norm.default(%mul, [8], weight=%nw, eps=1e-6)", "%n", "%out")},
+		{"noop_squeeze_on_sharded_dim", 2, "no shardable", bf16MoE(2, "", "%sq: bf16[4, 2] = aten.squeeze.dim(%mul, 1)", "%sq", "%out")},
 	} {
 		if _, ok := newSSAGraph(tc.req); !ok {
 			t.Fatalf("%s: invalid test SSA graph", tc.name)
