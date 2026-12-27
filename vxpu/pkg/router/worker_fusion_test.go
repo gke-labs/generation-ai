@@ -994,6 +994,7 @@ func TestRegisterRewriteRule(t *testing.T) {
 	t.Run("built-in rules self-register in deterministic order with pure ops", func(t *testing.T) {
 		wantNames := []string{
 			bf16IndexedMatvecRuleName,
+			fp4GroupedMMRuleName,
 			fp4IndexedMatvecRuleName,
 			fp8BlockGroupedMMRuleName,
 			fp8BlockIndexedMatvecRuleName,
@@ -1014,6 +1015,7 @@ func TestRegisterRewriteRule(t *testing.T) {
 		}
 		for _, op := range []string{
 			bf16IndexedMatvecWorkerOp,
+			fp4GroupedMMWorkerOp,
 			fp4IndexedMatvecWorkerOp,
 			fp8BlockGroupedMMWorkerOp,
 			fp8BlockIndexedMatvecWorkerOp,
