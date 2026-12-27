@@ -87,6 +87,7 @@ _DTYPE_TO_SCALAR_TYPE_INT: dict[torch.dtype, int] = {
     torch.bfloat16: 15,
     torch.float8_e5m2: 23,
     torch.float8_e4m3fn: 24,
+    torch.float8_e8m0fnu: 44,
 }
 _SCALAR_TYPE_INT_TO_DTYPE: dict[int, torch.dtype] = {
     val: dtype for dtype, val in _DTYPE_TO_SCALAR_TYPE_INT.items()
