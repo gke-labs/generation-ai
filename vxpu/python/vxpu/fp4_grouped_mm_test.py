@@ -25,6 +25,7 @@ import torch.nn.functional as F
 
 from . import lower, ops, plan, testutil, worker_server
 from .kernels import fp4_grouped_mm as op_mod
+from .kernels.fp4_grouped_mm import gpu_triton as triton_mod
 from .kernels.fp4_grouped_mm import reference as ref_mod
 from .models import layers
 
@@ -292,6 +293,29 @@ class FP4GroupedMMTest(unittest.TestCase):
             tx2, tw2, ts2, toffs2 = op_mod.inputs(key, device="cpu", seed=3)
             self.assertEqual((tx2.shape, tw2.shape, ts2.shape, toffs2.shape), (tx.shape, tw.shape, ts.shape, toffs.shape))
 
+    def test_select_tile_config_multi_scale_k_and_scheduling(self) -> None:
+        select_cfg = cast(
+            Callable[[Any, int, int, int, int, int], tuple[int, int, int, int, int, int, bool]],
+            getattr(triton_mod, "_select_tile_config"),
+        )
+        # DeepSeek-V4.1-Flash MoE prefill (small avg_m, block_size=32) picks wide BLOCK_K > block_size
+        # and direct 2D expert scheduling.
+        bm, bn, bk, scale_mode, warps, stages, direct = select_cfg(768, 384, 4608, 5120, 32, 1)
+        self.assertEqual((bm, bn, bk, scale_mode, warps, stages, direct), (16, 128, 256, 0, 4, 3, True))
+        self.assertGreater(bk, 32)
+
+        # Dynamic M on wide-E models also selects direct expert scheduling and multi-scale BLOCK_K.
+        dyn_cfg = select_cfg(object(), 384, 5120, 2304, 32, 1)
+        self.assertEqual(dyn_cfg, (16, 128, 256, 0, 4, 3, True))
+
+        # Large avg_m uses persistent scheduling with BLOCK_M=64 and BLOCK_K=128 > block_size.
+        large_cfg = select_cfg(4096, 64, 2304, 5120, 32, 1)
+        self.assertEqual(large_cfg, (64, 64, 128, 0, 4, 2, False))
+
+        # Aligned block_size >= BLOCK_K uses single-scale mode; unaligned block_size falls back to mode 2.
+        self.assertEqual(select_cfg(43, 5, 109, 256, 256, 1)[3], 1)
+        self.assertEqual(select_cfg(35, 4, 97, 170, 10, 4)[3], 2)
+
     @testutil.requires_cuda_triton
     def test_gpu_triton_matches_dequant_grouped_mm_and_reference(self) -> None:
         ref = plan.reference_of("vxpu::fp4_grouped_mm")
@@ -301,6 +325,31 @@ class FP4GroupedMMTest(unittest.TestCase):
         cases = (
             (64, 256, 128, [0, 17, 17, 33, 64, 64], 32, torch.bfloat16, torch.uint8, torch.float8_e8m0fnu, 10),
             (64, 256, 128, [0, 17, 17, 33, 64, 64], 32, torch.float16, torch.int8, torch.float8_e8m0fnu, 11),
+            # Multi-scale-block K-tiling (BLOCK_K=256 > block_size=32, wide BLOCK_N=128, direct expert).
+            (
+                37,
+                512,
+                640,
+                [0, 5, 5, 11, 19, 19, 28, 37],
+                32,
+                torch.bfloat16,
+                torch.uint8,
+                torch.float8_e8m0fnu,
+                19,
+            ),
+            (
+                37,
+                512,
+                640,
+                [0, 5, 5, 11, 19, 19, 28, 37],
+                32,
+                torch.float16,
+                torch.int8,
+                torch.float32,
+                20,
+            ),
+            # Large avg_m persistent path with multi-scale-block K-tiling (BLOCK_M=64, BLOCK_K=128 > 32).
+            (160, 512, 256, [0, 45, 90, 160], 32, torch.bfloat16, torch.uint8, torch.float8_e8m0fnu, 22),
             (95, 256, 192, [1, 1, 20, 20, 20, 77, 95, 95], 16, torch.bfloat16, torch.int8, torch.float32, 12),
             (95, 256, 192, [1, 1, 20, 20, 20, 77, 95, 95], 64, torch.float16, torch.uint8, torch.bfloat16, 13),
             (43, 256, 109, [0, 0, 11, 29, 43], 256, torch.bfloat16, torch.uint8, torch.float8_e8m0fnu, 14),
@@ -326,6 +375,28 @@ class FP4GroupedMMTest(unittest.TestCase):
 
                 dispatched = cast(torch.Tensor, torch.ops.vxpu.fp4_grouped_mm.default(x, w, s, offs))
                 torch.testing.assert_close(dispatched, got, rtol=0.0, atol=0.0)
+
+        # Wide K=2304 multi-scale-block K-tiling (BLOCK_K=256 > block_size=32) against
+        # layers.dequantize_fp4 + F.grouped_mm and the float32 reference.
+        select_cfg = cast(
+            Callable[[Any, int, int, int, int, int], tuple[int, int, int, int, int, int, bool]],
+            getattr(triton_mod, "_select_tile_config"),
+        )
+        for x_dt, w_dt, s_dt, seed in (
+            (torch.bfloat16, torch.uint8, torch.float8_e8m0fnu, 21),
+            (torch.float16, torch.int8, torch.float8_e8m0fnu, 23),
+        ):
+            with self.subTest(k=2304, bs=32, x_dt=x_dt, w_dt=w_dt, s_dt=s_dt):
+                offs_2304 = [0, 4, 4, 12, 12, 19, 23, 23, 31, 31, 40, 40, 48, 55, 55, 61]
+                x, w, s, offs = _make_inputs(61, 2304, 640, offs_2304, 32, x_dt, w_dt, s_dt, "cuda", seed=seed)
+                x = (x.float() * 0.25).to(x_dt)
+                cfg = select_cfg(61, 16, 640, 2304, 32, s.element_size())
+                self.assertGreater(cfg[2], 32)
+                self.assertEqual(cfg[3], 0)
+                got = cast(torch.Tensor, triton_impl.fn(x, w, s, offs))
+                tol = 2e-2 if x_dt == torch.float16 else 3e-2
+                torch.testing.assert_close(got, _dequant_grouped_mm(x, w, s, offs), rtol=tol, atol=tol)
+                torch.testing.assert_close(got, cast(torch.Tensor, ref.fn(x, w, s, offs)), rtol=tol, atol=tol)
 
         # Realistic DeepSeek-V4.1-Flash prefill shapes with 384 experts and sparse groups.
         # Full-bank layers.dequantize_fp4 exceeds 22 GiB L4 HBM for 384 experts, so compare
@@ -435,6 +506,22 @@ class FP4GroupedMMTest(unittest.TestCase):
                 torch.cuda.synchronize()
 
                 torch.testing.assert_close(out_buf, _dequant_grouped_mm(buf_x, w, s, buf_offs), rtol=tol, atol=tol)
+
+        # Dynamic-M export and lowering on wide E=64 exercises direct-expert scheduling with symbolic M.
+        x_w, w_w, s_w, offs_w = op_mod.inputs("32x512->512 e=64", device="cuda", seed=40)
+        mod_w = _FP4GroupedMMModule(w_w, s_w).cuda()
+        m_dim = torch.export.Dim("m", min=2, max=128)
+        gm_dyn = torch.export.export(mod_w, (x_w, offs_w), dynamic_shapes=({0: m_dim}, None)).module()
+        rep_dyn = lower.lower(gm_dyn, p, write_record=False)
+        self.assertEqual(rep_dyn["vxpu::fp4_grouped_mm"]["lowered"]["gpu_triton"], 1)
+        for m_step, seed in ((12, 41), (75, 42)):
+            x_step, _, _, offs_step = op_mod.inputs(f"{m_step}x512->512 e=64", device="cuda", seed=seed)
+            torch.testing.assert_close(
+                cast(torch.Tensor, gm_dyn(x_step, offs_step)),
+                _dequant_grouped_mm(x_step, w_w, s_w, offs_step),
+                rtol=3e-2,
+                atol=3e-2,
+            )
 
 
 if __name__ == "__main__":
