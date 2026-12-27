@@ -295,26 +295,40 @@ class FP4GroupedMMTest(unittest.TestCase):
 
     def test_select_tile_config_multi_scale_k_and_scheduling(self) -> None:
         select_cfg = cast(
-            Callable[[Any, int, int, int, int, int], tuple[int, int, int, int, int, int, bool]],
+            Callable[..., tuple[int, int, int, int, int, int, bool]],
             getattr(triton_mod, "_select_tile_config"),
         )
         # DeepSeek-V4.1-Flash MoE prefill (small avg_m, block_size=32) picks wide BLOCK_K > block_size
         # and direct 2D expert scheduling.
-        bm, bn, bk, scale_mode, warps, stages, direct = select_cfg(768, 384, 4608, 5120, 32, 1)
+        bm, bn, bk, scale_mode, warps, stages, direct = select_cfg(
+            768, 384, 4608, 5120, 32, 1, torch.bfloat16
+        )
         self.assertEqual((bm, bn, bk, scale_mode, warps, stages, direct), (16, 128, 256, 0, 4, 3, True))
         self.assertGreater(bk, 32)
 
         # Dynamic M on wide-E models also selects direct expert scheduling and multi-scale BLOCK_K.
-        dyn_cfg = select_cfg(object(), 384, 5120, 2304, 32, 1)
+        dyn_cfg = select_cfg(object(), 384, 5120, 2304, 32, 1, torch.bfloat16)
         self.assertEqual(dyn_cfg, (16, 128, 256, 0, 4, 3, True))
 
         # Large avg_m uses persistent scheduling with BLOCK_M=64 and BLOCK_K=128 > block_size.
-        large_cfg = select_cfg(4096, 64, 2304, 5120, 32, 1)
+        large_cfg = select_cfg(4096, 64, 2304, 5120, 32, 1, torch.bfloat16)
         self.assertEqual(large_cfg, (64, 64, 128, 0, 4, 2, False))
 
+        # E >= 65535 exceeds CUDA gridDim.y (e + 1 > 65535) and falls back to the 1D persistent grid.
+        self.assertTrue(select_cfg(65534, 65534, 64, 256, 32, 1, torch.bfloat16)[6])
+        self.assertFalse(select_cfg(65535, 65535, 64, 256, 32, 1, torch.bfloat16)[6])
+        self.assertFalse(select_cfg(object(), 65535, 64, 256, 32, 1, torch.bfloat16)[6])
+
+        # Float16 keeps post-dot float32 scaling (SCALE_MODE=1) for block_size=16/32/64 and
+        # float32 fallback (SCALE_MODE=2) for unaligned block sizes.
+        self.assertEqual(select_cfg(64, 8, 128, 256, 32, 1, torch.float16)[2:4], (32, 1))
+        self.assertEqual(select_cfg(64, 8, 128, 256, 16, 1, torch.float16)[2:4], (16, 1))
+        self.assertEqual(select_cfg(64, 8, 128, 256, 64, 1, torch.float16)[2:4], (64, 1))
+        self.assertEqual(select_cfg(35, 4, 97, 170, 10, 4, torch.float16)[3], 2)
+
         # Aligned block_size >= BLOCK_K uses single-scale mode; unaligned block_size falls back to mode 2.
-        self.assertEqual(select_cfg(43, 5, 109, 256, 256, 1)[3], 1)
-        self.assertEqual(select_cfg(35, 4, 97, 170, 10, 4)[3], 2)
+        self.assertEqual(select_cfg(43, 5, 109, 256, 256, 1, torch.bfloat16)[3], 1)
+        self.assertEqual(select_cfg(35, 4, 97, 170, 10, 4, torch.bfloat16)[3], 2)
 
     @testutil.requires_cuda_triton
     def test_gpu_triton_matches_dequant_grouped_mm_and_reference(self) -> None:
@@ -379,7 +393,7 @@ class FP4GroupedMMTest(unittest.TestCase):
         # Wide K=2304 multi-scale-block K-tiling (BLOCK_K=256 > block_size=32) against
         # layers.dequantize_fp4 + F.grouped_mm and the float32 reference.
         select_cfg = cast(
-            Callable[[Any, int, int, int, int, int], tuple[int, int, int, int, int, int, bool]],
+            Callable[..., tuple[int, int, int, int, int, int, bool]],
             getattr(triton_mod, "_select_tile_config"),
         )
         for x_dt, w_dt, s_dt, seed in (
@@ -390,13 +404,59 @@ class FP4GroupedMMTest(unittest.TestCase):
                 offs_2304 = [0, 4, 4, 12, 12, 19, 23, 23, 31, 31, 40, 40, 48, 55, 55, 61]
                 x, w, s, offs = _make_inputs(61, 2304, 640, offs_2304, 32, x_dt, w_dt, s_dt, "cuda", seed=seed)
                 x = (x.float() * 0.25).to(x_dt)
-                cfg = select_cfg(61, 16, 640, 2304, 32, s.element_size())
-                self.assertGreater(cfg[2], 32)
-                self.assertEqual(cfg[3], 0)
+                cfg = select_cfg(61, 16, 640, 2304, 32, s.element_size(), x_dt)
+                if x_dt == torch.bfloat16:
+                    self.assertGreater(cfg[2], 32)
+                    self.assertEqual(cfg[3], 0)
+                else:
+                    self.assertEqual(cfg[2:4], (32, 1))
                 got = cast(torch.Tensor, triton_impl.fn(x, w, s, offs))
                 tol = 2e-2 if x_dt == torch.float16 else 3e-2
                 torch.testing.assert_close(got, _dequant_grouped_mm(x, w, s, offs), rtol=tol, atol=tol)
                 torch.testing.assert_close(got, cast(torch.Tensor, ref.fn(x, w, s, offs)), rtol=tol, atol=tol)
+
+        # Float16 dynamic range: scales outside float16's 5-bit exponent range (<= 2^-25 and >= 2^16,
+        # plus 16384.0 * 6.0 > 65504 with zero nibbles/activations) must match the float32 reference
+        # without underflowing to zero or overflowing to NaN across aligned (32, 16) and unaligned (10) blocks.
+        for k_ext, bs_ext in ((256, 32), (256, 16), (170, 10)):
+            with self.subTest(float16_extreme_scales=True, k=k_ext, bs=bs_ext):
+                num_blocks = k_ext // bs_ext
+                # Row 0: large activation (1e4) paired with tiny UE8M0 scale e=100 (2^-27).
+                # Row 1: zero activation paired with huge UE8M0 scale e=143 (2^16 = 65536).
+                # Row 2: tiny activation (2^-13) paired with huge UE8M0 scale e=143 and zero nibbles.
+                x_ext = torch.zeros((3, k_ext), dtype=torch.float16, device="cuda")
+                x_ext[0, :bs_ext] = 10000.0
+                x_ext[2, :bs_ext] = 2.0**-13
+                # Pack E2M1 code 6 (4.0) in low nibble and code 0 (0.0) in high nibble, plus code 7 (6.0).
+                w_ext = torch.zeros((1, 4, k_ext // 2), dtype=torch.uint8, device="cuda")
+                w_ext[0, 0, : bs_ext // 2] = 0x06  # lo=4.0, hi=0.0
+                w_ext[0, 1, : bs_ext // 2] = 0x07  # lo=6.0, hi=0.0
+                w_ext[0, 2, : bs_ext // 2] = 0x66  # lo=4.0, hi=4.0
+                w_ext[0, 3, : bs_ext // 2] = 0x70  # lo=0.0, hi=6.0
+                offs_ext = torch.tensor([3], dtype=torch.int32, device="cuda")
+
+                s_small = torch.full((1, 4, num_blocks), 100, dtype=torch.uint8, device="cuda").view(
+                    torch.float8_e8m0fnu
+                )
+                got_small = cast(torch.Tensor, triton_impl.fn(x_ext, w_ext, s_small, offs_ext))
+                want_small = cast(torch.Tensor, ref.fn(x_ext, w_ext, s_small, offs_ext))
+                self.assertTrue(torch.isfinite(got_small).all())
+                self.assertGreater(float(got_small[0, 0].item()), 0.0)
+                torch.testing.assert_close(got_small, want_small, rtol=1e-2, atol=1e-4)
+
+                s_large_e8m0 = torch.full((1, 4, num_blocks), 143, dtype=torch.uint8, device="cuda").view(
+                    torch.float8_e8m0fnu
+                )
+                got_large = cast(torch.Tensor, triton_impl.fn(x_ext[1:], w_ext, s_large_e8m0, torch.tensor([2], dtype=torch.int32, device="cuda")))
+                want_large = cast(torch.Tensor, ref.fn(x_ext[1:], w_ext, s_large_e8m0, torch.tensor([2], dtype=torch.int32, device="cuda")))
+                self.assertTrue(torch.isfinite(got_large).all())
+                torch.testing.assert_close(got_large, want_large, rtol=1e-2, atol=1e-2)
+
+                s_large_f32 = torch.full((1, 4, num_blocks), 16384.0, dtype=torch.float32, device="cuda")
+                got_f32 = cast(torch.Tensor, triton_impl.fn(x_ext[1:], w_ext, s_large_f32, torch.tensor([2], dtype=torch.int32, device="cuda")))
+                want_f32 = cast(torch.Tensor, ref.fn(x_ext[1:], w_ext, s_large_f32, torch.tensor([2], dtype=torch.int32, device="cuda")))
+                self.assertTrue(torch.isfinite(got_f32).all())
+                torch.testing.assert_close(got_f32, want_f32, rtol=1e-2, atol=1e-2)
 
         # Realistic DeepSeek-V4.1-Flash prefill shapes with 384 experts and sparse groups.
         # Full-bank layers.dequantize_fp4 exceeds 22 GiB L4 HBM for 384 experts, so compare

@@ -32,6 +32,9 @@ from .._triton_util import (
 )
 from . import validate_fp4_grouped_mm_args
 
+# CUDA gridDim.y allows at most 65535 blocks; direct expert scheduling launches e + 1 blocks on axis 1.
+_MAX_DIRECT_EXPERTS: int = 65535
+
 _clamp_offs_kernel, _kernel = load_triton_kernels(
     __package__, "clamp_offs_kernel", "fp4_grouped_mm_kernel"
 )
@@ -58,6 +61,7 @@ def _select_tile_config(
     k: int,
     block_size: int,
     scale_elem_bytes: int,
+    x_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[int, int, int, int, int, int, bool]:
     """Selects (BLOCK_M, BLOCK_N, BLOCK_K, scale_mode, num_warps, num_stages, direct_expert)."""
     if type(m) is int:
@@ -68,18 +72,28 @@ def _select_tile_config(
             tile_m = 32
         else:
             tile_m = 64
-        direct_expert = avg_m <= 16
+        direct_expert = avg_m <= 16 and e < _MAX_DIRECT_EXPERTS
     else:
         # Wide-expert models exported with dynamic M (for example DeepSeek-V4.1-Flash E=384)
         # run in the small-avg_m prefill regime, where direct expert scheduling avoids
         # sequential offset scans and register spills.
-        direct_expert = e >= 64
+        direct_expert = 64 <= e < _MAX_DIRECT_EXPERTS
         tile_m = 16 if direct_expert else 32
 
     max_k = 256 if tile_m == 16 else 128
     target_k = min(max_k, next_pow2(k, minimum=32))
 
-    if block_size % target_k == 0:
+    if x_dtype == torch.float16:
+        # Float16 has only a 5-bit exponent, so keep post-dot float32 scaling (SCALE_MODE=1)
+        # whenever block_size has a power-of-two divisor >= 16, or float32 fallback (SCALE_MODE=2).
+        div_k = largest_pow2_divisor(block_size, target_k)
+        if div_k >= 16:
+            scale_mode = 1
+            tile_k = div_k
+        else:
+            scale_mode = 2
+            tile_k = min(64, target_k)
+    elif block_size % target_k == 0:
         scale_mode = 1
         tile_k = target_k
     elif target_k % block_size == 0 and block_size % 2 == 0:
@@ -129,7 +143,7 @@ def _launch(
     m = x.shape[0]
     block_size = k // num_blocks
     tile_m, tile_n, tile_k, scale_mode, num_warps, num_stages, direct_expert = _select_tile_config(
-        m, e, n, k, block_size, scale_inv.element_size()
+        m, e, n, k, block_size, scale_inv.element_size(), x.dtype
     )
 
     w_u8 = w if w.dtype == torch.uint8 else w.view(torch.uint8)

@@ -60,7 +60,7 @@ def _decode_lo_16(b_u16, IS_FP16: tl.constexpr):
         return (sign | mag).to(tl.float16, bitcast=True) * 16384.0
     else:
         mag = (b_u16 & 0x0007) << 6
-        scale = tl.full((1,), 0x7E80, dtype=tl.uint16).to(tl.bfloat16, bitcast=True)
+        scale = tl.full((), 0x7E80, dtype=tl.uint16).to(tl.bfloat16, bitcast=True)
         return (sign | mag).to(tl.bfloat16, bitcast=True) * scale
 
 
@@ -73,7 +73,7 @@ def _decode_hi_16(b_u16, IS_FP16: tl.constexpr):
         return (sign | mag).to(tl.float16, bitcast=True) * 16384.0
     else:
         mag = (b_u16 & 0x0070) << 2
-        scale = tl.full((1,), 0x7E80, dtype=tl.uint16).to(tl.bfloat16, bitcast=True)
+        scale = tl.full((), 0x7E80, dtype=tl.uint16).to(tl.bfloat16, bitcast=True)
         return (sign | mag).to(tl.bfloat16, bitcast=True) * scale
 
 
@@ -89,23 +89,64 @@ def _decode_scale_f32(raw_s, IS_E8M0: tl.constexpr):
 
 
 @triton.jit
-def _decode_scale_16(raw_s, IS_E8M0: tl.constexpr, IS_FP16: tl.constexpr):
-    """Converts loaded scale values to bfloat16 or float16."""
+def _decode_scale_bf16(raw_s, IS_E8M0: tl.constexpr):
+    """Converts loaded scale values to bfloat16, preserving the full 8-bit exponent range."""
     if IS_E8M0:
-        if IS_FP16:
-            e = raw_s.to(tl.uint32)
-            sc = tl.where(e == 0, 5.877471754111438e-39, (e << 23).to(tl.float32, bitcast=True))
-            return tl.where(e == 255, float("nan"), sc).to(tl.float16)
-        else:
-            e = raw_s.to(tl.uint16)
-            sc = tl.where(e == 0, 0x0040, e << 7).to(tl.uint16)
-            sc = tl.where(e == 255, 0x7FC0, sc).to(tl.uint16)
-            return sc.to(tl.bfloat16, bitcast=True)
+        e = raw_s.to(tl.uint16)
+        sc = tl.where(e == 0, 0x0040, e << 7).to(tl.uint16)
+        sc = tl.where(e == 255, 0x7FC0, sc).to(tl.uint16)
+        return sc.to(tl.bfloat16, bitcast=True)
     else:
-        if IS_FP16:
-            return raw_s.to(tl.float16)
-        else:
-            return raw_s.to(tl.bfloat16)
+        return raw_s.to(tl.bfloat16)
+
+
+@triton.jit
+def _load_ab_tile(
+    x_ptr,
+    w_e_ptr,
+    rm,
+    rn,
+    rk,
+    rkh,
+    m_mask,
+    n_mask,
+    K,
+    K_HALF,
+    stride_xm64,
+    stride_xk64,
+    stride_wn64,
+    stride_wk64,
+    EVEN_K: tl.constexpr,
+    EVEN_N: tl.constexpr,
+):
+    """Loads one activation tile (BLOCK_M, BLOCK_K) and packed weight tile (BLOCK_N, BLOCK_K // 2)."""
+    if EVEN_K:
+        a = tl.load(
+            x_ptr + rm[:, None] * stride_xm64 + rk[None, :] * stride_xk64,
+            mask=m_mask[:, None],
+            other=0.0,
+            eviction_policy="evict_last",
+        )
+    else:
+        a = tl.load(
+            x_ptr + rm[:, None] * stride_xm64 + rk[None, :] * stride_xk64,
+            mask=m_mask[:, None] & (rk[None, :] < K),
+            other=0.0,
+            eviction_policy="evict_last",
+        )
+    if EVEN_K and EVEN_N:
+        b = tl.load(
+            w_e_ptr + rn[:, None] * stride_wn64 + rkh[None, :] * stride_wk64,
+            eviction_policy="evict_first",
+        )
+    else:
+        b = tl.load(
+            w_e_ptr + rn[:, None] * stride_wn64 + rkh[None, :] * stride_wk64,
+            mask=n_mask[:, None] & (rkh[None, :] < K_HALF),
+            other=0,
+            eviction_policy="evict_first",
+        )
+    return a, b.to(tl.uint16)
 
 
 @triton.jit
@@ -151,125 +192,76 @@ def _fp4_dot_tile(
             rk = k_start + k_arange
             rkh = (k_start // 2) + kh_arange
             rks = (k_start // BLOCK_SIZE) + ks_arange
-
-            if EVEN_K:
-                a = tl.load(
-                    x_ptr + rm[:, None] * stride_xm64 + rk[None, :] * stride_xk64,
-                    mask=m_mask[:, None],
-                    other=0.0,
-                    eviction_policy="evict_last",
-                )
-            else:
-                a = tl.load(
-                    x_ptr + rm[:, None] * stride_xm64 + rk[None, :] * stride_xk64,
-                    mask=m_mask[:, None] & (rk[None, :] < K),
-                    other=0.0,
-                    eviction_policy="evict_last",
-                )
+            a, b16 = _load_ab_tile(
+                x_ptr, w_e_ptr, rm, rn, rk, rkh, m_mask, n_mask,
+                K, K_HALF, stride_xm64, stride_xk64, stride_wn64, stride_wk64,
+                EVEN_K=EVEN_K, EVEN_N=EVEN_N,
+            )
             a_lo, a_hi = tl.split(tl.reshape(a, (BLOCK_M, BLOCK_K_HALF, 2)))
 
             if EVEN_K and EVEN_N:
-                b = tl.load(
-                    w_e_ptr + rn[:, None] * stride_wn64 + rkh[None, :] * stride_wk64,
-                    eviction_policy="evict_first",
-                )
                 raw_s = tl.load(
                     s_e_ptr + rn[:, None] * stride_sn64 + rks[None, :] * stride_sk64,
                     eviction_policy="evict_first",
                 )
             else:
-                b = tl.load(
-                    w_e_ptr + rn[:, None] * stride_wn64 + rkh[None, :] * stride_wk64,
-                    mask=n_mask[:, None] & (rkh[None, :] < K_HALF),
-                    other=0,
-                    eviction_policy="evict_first",
-                )
                 raw_s = tl.load(
                     s_e_ptr + rn[:, None] * stride_sn64 + rks[None, :] * stride_sk64,
                     mask=n_mask[:, None] & (rks[None, :] < NUM_BLOCKS),
                     other=0,
                     eviction_policy="evict_first",
                 )
-            sc = _decode_scale_16(raw_s, IS_E8M0, IS_FP16)
-            b16 = b.to(tl.uint16)
-
-            w_lo = tl.reshape(_decode_lo_16(b16, IS_FP16), (BLOCK_N, S_PER_BK, BS_HALF)) * sc[:, :, None]
+            # SCALE_MODE == 0 is selected only for bfloat16, which shares the 8-bit exponent of
+            # float8_e8m0fnu and float32 so pre-dot scaling preserves full dynamic range.
+            sc = _decode_scale_bf16(raw_s, IS_E8M0)
+            w_lo = tl.reshape(_decode_lo_16(b16, False), (BLOCK_N, S_PER_BK, BS_HALF)) * sc[:, :, None]
             acc = tl.dot(a_lo, tl.trans(tl.reshape(w_lo, (BLOCK_N, BLOCK_K_HALF))), acc)
 
-            w_hi = tl.reshape(_decode_hi_16(b16, IS_FP16), (BLOCK_N, S_PER_BK, BS_HALF)) * sc[:, :, None]
+            w_hi = tl.reshape(_decode_hi_16(b16, False), (BLOCK_N, S_PER_BK, BS_HALF)) * sc[:, :, None]
             acc = tl.dot(a_hi, tl.trans(tl.reshape(w_hi, (BLOCK_N, BLOCK_K_HALF))), acc)
     elif SCALE_MODE == 1:
         for k_start in range(0, K, BLOCK_K):
             rk = k_start + k_arange
             rkh = (k_start // 2) + kh_arange
             sk_id = k_start // BLOCK_SIZE
-
-            if EVEN_K:
-                a = tl.load(
-                    x_ptr + rm[:, None] * stride_xm64 + rk[None, :] * stride_xk64,
-                    mask=m_mask[:, None],
-                    other=0.0,
-                    eviction_policy="evict_last",
-                )
-            else:
-                a = tl.load(
-                    x_ptr + rm[:, None] * stride_xm64 + rk[None, :] * stride_xk64,
-                    mask=m_mask[:, None] & (rk[None, :] < K),
-                    other=0.0,
-                    eviction_policy="evict_last",
-                )
-            a_lo, a_hi = tl.split(tl.reshape(a, (BLOCK_M, BLOCK_K_HALF, 2)))
+            a, b16 = _load_ab_tile(
+                x_ptr, w_e_ptr, rm, rn, rk, rkh, m_mask, n_mask,
+                K, K_HALF, stride_xm64, stride_xk64, stride_wn64, stride_wk64,
+                EVEN_K=EVEN_K, EVEN_N=EVEN_N,
+            )
 
             if EVEN_K and EVEN_N:
-                b = tl.load(
-                    w_e_ptr + rn[:, None] * stride_wn64 + rkh[None, :] * stride_wk64,
-                    eviction_policy="evict_first",
-                )
                 raw_s = tl.load(
                     s_e_ptr + rn * stride_sn64 + sk_id * stride_sk64,
                     eviction_policy="evict_first",
                 )
             else:
-                b = tl.load(
-                    w_e_ptr + rn[:, None] * stride_wn64 + rkh[None, :] * stride_wk64,
-                    mask=n_mask[:, None] & (rkh[None, :] < K_HALF),
-                    other=0,
-                    eviction_policy="evict_first",
-                )
                 raw_s = tl.load(
                     s_e_ptr + rn * stride_sn64 + sk_id * stride_sk64,
                     mask=n_mask & (sk_id < NUM_BLOCKS),
                     other=0,
                     eviction_policy="evict_first",
                 )
-            b16 = b.to(tl.uint16)
-            dot = tl.dot(a_lo, tl.trans(_decode_lo_16(b16, IS_FP16)), out_dtype=tl.float32)
-            dot = tl.dot(a_hi, tl.trans(_decode_hi_16(b16, IS_FP16)), dot)
+            if BLOCK_K_HALF >= 16:
+                a_lo, a_hi = tl.split(tl.reshape(a, (BLOCK_M, BLOCK_K_HALF, 2)))
+                dot = tl.dot(a_lo, tl.trans(_decode_lo_16(b16, IS_FP16)), out_dtype=tl.float32)
+                dot = tl.dot(a_hi, tl.trans(_decode_hi_16(b16, IS_FP16)), dot)
+            else:
+                w_nk = tl.interleave(_decode_lo_16(b16, IS_FP16), _decode_hi_16(b16, IS_FP16))
+                dot = tl.dot(a, tl.trans(w_nk), out_dtype=tl.float32)
             sc = _decode_scale_f32(raw_s, IS_E8M0)
             acc += dot * sc[None, :]
     else:
         for k_start in range(0, K, BLOCK_K):
             rk = k_start + k_arange
             rkh = (k_start // 2) + kh_arange
-            k_mask = rk < K
-            kh_mask = rkh < K_HALF
-            w_mask = n_mask[:, None] & kh_mask[None, :]
-
-            a = tl.load(
-                x_ptr + rm[:, None] * stride_xm64 + rk[None, :] * stride_xk64,
-                mask=m_mask[:, None] & k_mask[None, :],
-                other=0.0,
-                eviction_policy="evict_last",
+            w_mask = n_mask[:, None] & (rkh[None, :] < K_HALF)
+            a, b16 = _load_ab_tile(
+                x_ptr, w_e_ptr, rm, rn, rk, rkh, m_mask, n_mask,
+                K, K_HALF, stride_xm64, stride_xk64, stride_wn64, stride_wk64,
+                EVEN_K=False, EVEN_N=False,
             )
             a_lo, a_hi = tl.split(tl.reshape(a, (BLOCK_M, BLOCK_K_HALF, 2)))
-
-            b = tl.load(
-                w_e_ptr + rn[:, None] * stride_wn64 + rkh[None, :] * stride_wk64,
-                mask=w_mask,
-                other=0,
-                eviction_policy="evict_first",
-            )
-            b16 = b.to(tl.uint16)
 
             sk_lo = (2 * rkh) // BLOCK_SIZE
             sk_hi = (2 * rkh + 1) // BLOCK_SIZE
@@ -283,10 +275,18 @@ def _fp4_dot_tile(
                 mask=w_mask & (sk_hi[None, :] < NUM_BLOCKS),
                 other=0,
             )
-            w_lo = _decode_lo_16(b16, IS_FP16) * _decode_scale_16(raw_s_lo, IS_E8M0, IS_FP16)
-            acc = tl.dot(a_lo, tl.trans(w_lo), acc)
-            w_hi = _decode_hi_16(b16, IS_FP16) * _decode_scale_16(raw_s_hi, IS_E8M0, IS_FP16)
-            acc = tl.dot(a_hi, tl.trans(w_hi), acc)
+            if IS_FP16:
+                # Accumulate unaligned float16 blocks in float32 so scales outside float16 range
+                # never underflow to zero or overflow to inf * 0 = NaN before tl.dot.
+                w_lo_f32 = _decode_lo_16(b16, True).to(tl.float32) * _decode_scale_f32(raw_s_lo, IS_E8M0)
+                acc = tl.dot(a_lo.to(tl.float32), tl.trans(w_lo_f32), acc, input_precision="ieee")
+                w_hi_f32 = _decode_hi_16(b16, True).to(tl.float32) * _decode_scale_f32(raw_s_hi, IS_E8M0)
+                acc = tl.dot(a_hi.to(tl.float32), tl.trans(w_hi_f32), acc, input_precision="ieee")
+            else:
+                w_lo = _decode_lo_16(b16, False) * _decode_scale_bf16(raw_s_lo, IS_E8M0)
+                acc = tl.dot(a_lo, tl.trans(w_lo), acc)
+                w_hi = _decode_hi_16(b16, False) * _decode_scale_bf16(raw_s_hi, IS_E8M0)
+                acc = tl.dot(a_hi, tl.trans(w_hi), acc)
 
     return acc
 
@@ -328,8 +328,8 @@ def fp4_grouped_mm_kernel(
     """Computes grouped matmul over a 3D bank of packed 4-bit E2M1 expert weights.
 
     SCALE_MODE selects how per-block scales align with BLOCK_K:
-      0: BLOCK_SIZE < BLOCK_K, BLOCK_K % BLOCK_SIZE == 0, and BLOCK_SIZE % 2 == 0
-      1: BLOCK_SIZE % BLOCK_K == 0 (one shared scale per output row per K tile)
+      0: bfloat16 multi-scale-block K-tiling (BLOCK_SIZE < BLOCK_K, BLOCK_K % BLOCK_SIZE == 0)
+      1: aligned single-scale K-tiling (BLOCK_SIZE % BLOCK_K == 0, post-dot float32 scaling)
       2: general fallback for arbitrary block sizes dividing K
 
     When DIRECT_EXPERT is True, the launch grid is (cdiv(N, BLOCK_N), E + 1) and
