@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator
+import contextlib
 import multiprocessing as mp
 from multiprocessing.queues import Queue
 import socket
@@ -59,22 +61,38 @@ def _swiglu_ops(*, sharded: bool) -> tuple[list[worker_pb2.FunctionOp], int]:
     return graph_ops, 12
 
 
+def _tp_meta(rank: int | str, world_size: int | str) -> tuple[tuple[str, str], ...]:
+    return (("x-vxpu-tp-rank", str(rank)), ("x-vxpu-tp-world-size", str(world_size)))
+
+
+@contextlib.contextmanager
+def _worker_stub(
+    *, tp_config: tp_runtime.TPConfig | None = None
+) -> Generator[worker_pb2_grpc.TensorWorkerStub]:
+    server, servicer = worker_server.create_server(max_workers=2, device="cpu", keep_alive_s=0, tp_config=tp_config)
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+    try:
+        yield worker_pb2_grpc.TensorWorkerStub(channel)
+    finally:
+        channel.close()
+        server.stop(grace=1)
+        servicer.close()
+
+
 def _run_define_function_worker(
     tensors: list[torch.Tensor],
     graph_ops: list[worker_pb2.FunctionOp],
     out_slot: int,
     *,
     name: str,
-    tp_config: tp_runtime.TPConfig | None,
+    tp_config: tp_runtime.TPConfig | None = None,
+    metadata: tuple[tuple[str, str], ...] = (),
 ) -> tuple[torch.Tensor, bool]:
     """Runs a compiled DefineFunction on TensorWorker and returns (output, pg_alive_after_close)."""
-    server, servicer = worker_server.create_server(max_workers=2, device="cpu", keep_alive_s=0, tp_config=tp_config)
-    port = server.add_insecure_port("127.0.0.1:0")
-    server.start()
-    channel = grpc.insecure_channel(f"127.0.0.1:{port}")
-    try:
-        stub = worker_pb2_grpc.TensorWorkerStub(channel)
-        sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+    with _worker_stub(tp_config=tp_config) as stub:
+        sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu"), metadata=metadata).session_id
         handles = [
             stub.PutTensor(
                 worker_pb2.PutTensorRequest(
@@ -100,10 +118,6 @@ def _run_define_function_worker(
         call = stub.CallFunction(worker_pb2.CallFunctionRequest(session_id=sid, handle=fn.handle, input_handles=[handles[0]]))
         got = stub.GetTensor(worker_pb2.GetTensorRequest(session_id=sid, handle=call.outputs[0].handle))
         out = worker_server.bytes_to_tensor(got.data, list(got.tensor.shape), got.tensor.dtype, torch.device("cpu"))
-    finally:
-        channel.close()
-        server.stop(grace=1)
-        servicer.close()
     return out, dist.is_initialized()
 
 
@@ -112,9 +126,16 @@ def _gloo_rank_main(
 ) -> None:
     try:
         tensors = [worker_server.bytes_to_tensor(d, s, "float32", torch.device("cpu")) for d, s in payload]
-        cfg = tp_runtime.TPConfig(rank=rank, world_size=world_size, master_addr="127.0.0.1", master_port=master_port)
         graph_ops, out_slot = _swiglu_ops(sharded=True)
-        out, pg_alive = _run_define_function_worker(tensors, graph_ops, out_slot, name="tp_swiglu", tp_config=cfg)
+        with (
+            plan.override_env("VXPU_TP_RANK", ""),
+            plan.override_env("VXPU_TP_WORLD_SIZE", ""),
+            plan.override_env("VXPU_TP_MASTER_ADDR", "127.0.0.1"),
+            plan.override_env("VXPU_TP_MASTER_PORT", str(master_port)),
+        ):
+            out, pg_alive = _run_define_function_worker(
+                tensors, graph_ops, out_slot, name="tp_swiglu", metadata=_tp_meta(rank, world_size)
+            )
         result_queue.put((rank, worker_server.tensor_to_bytes(out), list(out.shape), pg_alive, ""))
     except Exception as exc:
         result_queue.put((rank, b"", [], True, f"{type(exc).__name__}: {exc}"))
@@ -173,6 +194,66 @@ class TPRuntimeTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         tp_runtime.destroy()
+
+    def _assert_create_err(
+        self, stub: worker_pb2_grpc.TensorWorkerStub, metadata: tuple[tuple[str, str], ...], code: grpc.StatusCode
+    ) -> str:
+        with self.assertRaises(grpc.RpcError) as cm:
+            stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu"), metadata=metadata)
+        self.assertEqual(cm.exception.code(), code)
+        return cm.exception.details() or ""
+
+    def test_create_session_metadata_configures_tp_runtime(self) -> None:
+        """Verifies CreateSession TP metadata configures tp_runtime and rejects invalid or conflicting values."""
+        req = worker_pb2.CreateSessionRequest(device="cpu")
+        with (
+            plan.override_env("VXPU_TP_RANK", ""),
+            plan.override_env("VXPU_TP_WORLD_SIZE", ""),
+            plan.override_env("VXPU_TP_MASTER_ADDR", "127.0.0.1"),
+            plan.override_env("VXPU_TP_MASTER_PORT", "29611"),
+            plan.override_env("VXPU_TP_BACKEND", "gloo"),
+            _worker_stub() as stub,
+        ):
+            for bad in (_tp_meta(2, 2), (("x-vxpu-tp-world-size", "2"),), _tp_meta("bad", 2)):
+                self._assert_create_err(stub, bad, grpc.StatusCode.INVALID_ARGUMENT)
+            self.assertIsNone(tp_runtime.current_config())
+
+            want = tp_runtime.TPConfig(rank=1, world_size=2, master_addr="127.0.0.1", master_port=29611, backend="gloo")
+            stub.CreateSession(req, metadata=_tp_meta(1, 2))
+            self.assertEqual(tp_runtime.current_config(), want)
+            stub.CreateSession(req, metadata=_tp_meta(1, 2))
+            self.assertEqual(tp_runtime.current_config(), want)
+            for conflict in (_tp_meta(0, 2), _tp_meta(1, 4)):
+                self._assert_create_err(stub, conflict, grpc.StatusCode.FAILED_PRECONDITION)
+
+    def test_create_session_metadata_conflicts_with_env_and_explicit_config(self) -> None:
+        """Verifies CreateSession TP metadata fails loudly on env or active TPConfig conflicts."""
+        req = worker_pb2.CreateSessionRequest(device="cpu")
+        with plan.override_env("VXPU_TP_RANK", "0"), plan.override_env("VXPU_TP_WORLD_SIZE", "2"), _worker_stub() as stub:
+            for conflict in (_tp_meta(1, 2), _tp_meta(0, 4)):
+                self._assert_create_err(stub, conflict, grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertIsNone(tp_runtime.current_config())
+            stub.CreateSession(req, metadata=_tp_meta(0, 2))
+            self.assertEqual(tp_runtime.current_config(), tp_runtime.TPConfig(rank=0, world_size=2))
+
+        with (
+            plan.override_env("VXPU_TP_RANK", ""),
+            plan.override_env("RANK", "0"),
+            plan.override_env("VXPU_TP_WORLD_SIZE", "2"),
+            _worker_stub() as stub,
+        ):
+            details = self._assert_create_err(stub, _tp_meta(1, 2), grpc.StatusCode.FAILED_PRECONDITION)
+            self.assertIn("RANK=0", details)
+            self.assertNotIn("VXPU_TP_RANK", details)
+
+        with plan.override_env("VXPU_TP_RANK", ""), plan.override_env("VXPU_TP_WORLD_SIZE", "1"), _worker_stub() as stub:
+            self._assert_create_err(stub, _tp_meta(0, 2), grpc.StatusCode.FAILED_PRECONDITION)
+
+        explicit = tp_runtime.TPConfig(rank=0, world_size=2, master_port=29622)
+        with _worker_stub(tp_config=explicit) as stub:
+            stub.CreateSession(req, metadata=_tp_meta(0, 2))
+            self.assertEqual(tp_runtime.current_config(), explicit)
+            self._assert_create_err(stub, _tp_meta(1, 2), grpc.StatusCode.FAILED_PRECONDITION)
 
     def test_single_rank_identity_fake_tensor_and_compile(self) -> None:
         """Verifies world_size == 1 identity, FakeTensor meta propagation, Inductor compile, and config checks."""

@@ -8513,6 +8513,40 @@ def _normalize_device_label(spec: str) -> str:
     return trimmed
 
 
+_TP_RANK_METADATA_KEY: str = "x-vxpu-tp-rank"
+_TP_WORLD_SIZE_METADATA_KEY: str = "x-vxpu-tp-world-size"
+
+
+def _parse_tp_metadata(context: grpc.ServicerContext) -> tuple[int, int] | None:
+    """Extracts and validates optional (rank, world_size) TP metadata from CreateSession."""
+    get_metadata: Callable[[], Sequence[tuple[str, str | bytes]] | None] | None = getattr(
+        context, "invocation_metadata", None
+    )
+    vals: dict[str, list[str | bytes]] = {_TP_RANK_METADATA_KEY: [], _TP_WORLD_SIZE_METADATA_KEY: []}
+    for key, value in (get_metadata() if get_metadata is not None else None) or ():
+        if (lower := key.lower()) in vals:
+            vals[lower].append(value)
+    if not vals[_TP_RANK_METADATA_KEY] and not vals[_TP_WORLD_SIZE_METADATA_KEY]:
+        return None
+    if len(vals[_TP_RANK_METADATA_KEY]) != 1 or len(vals[_TP_WORLD_SIZE_METADATA_KEY]) != 1:
+        raise ValueError(
+            f"metadata {_TP_RANK_METADATA_KEY!r} and {_TP_WORLD_SIZE_METADATA_KEY!r} "
+            "must each be provided once together"
+        )
+    parsed: list[int] = []
+    for key in (_TP_RANK_METADATA_KEY, _TP_WORLD_SIZE_METADATA_KEY):
+        raw = vals[key][0]
+        text = (raw.decode("utf-8") if isinstance(raw, bytes) else raw).strip()
+        try:
+            parsed.append(int(text))
+        except ValueError as exc:
+            raise ValueError(f"metadata {key!r} must be an integer, got {text!r}") from exc
+    rank, world_size = parsed
+    if world_size < 1 or not (0 <= rank < world_size):
+        raise ValueError(f"invalid TP metadata rank={rank} for world_size={world_size}")
+    return rank, world_size
+
+
 class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
     """Serves session-scoped remote tensor storage, op execution, and functions over gRPC."""
 
@@ -8834,6 +8868,10 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
         context: grpc.ServicerContext,
     ) -> worker_pb2.CreateSessionResponse:
         """Creates a new tensor session bound to the requested or default device."""
+        try:
+            tp_meta = _parse_tp_metadata(context)
+        except ValueError as e:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         spmd: xla_runtime.SPMDMesh | None = None
         with self._lock:
             target_spec = request.device or self._default_device_spec_locked()
@@ -8922,6 +8960,13 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
             except RuntimeError as e:
                 context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
+            if tp_meta is not None:
+                try:
+                    tp_runtime.configure_from_metadata(tp_meta[0], tp_meta[1])
+                except ValueError as e:
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+                except RuntimeError as e:
+                    context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
             if device.type == "xla" and spmd is None and self._xla_mode is None:
                 self._xla_mode = "non_spmd"
             session_id = uuid.uuid4().hex

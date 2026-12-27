@@ -14,13 +14,18 @@
 
 """Type stubs for generated worker_pb2_grpc module."""
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from typing import Protocol
 import grpc
 from . import worker_pb2
 
 class _UnaryCall[Req, Resp](Protocol):
-    def __call__(self, request: Req, timeout: float | None = None) -> Resp: ...
+    def __call__(
+        self,
+        request: Req,
+        timeout: float | None = None,
+        metadata: Sequence[tuple[str, str | bytes]] | None = None,
+    ) -> Resp: ...
 
 class _StreamResponse[Resp](Iterator[Resp], Protocol):
     def cancel(self) -> bool: ...

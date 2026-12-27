@@ -68,6 +68,23 @@ def _env_int(primary: str, fallback: str, default: int) -> int:
     return int(text)
 
 
+def _optional_env_int(name: str) -> int | None:
+    raw, src = plan.env_text(name, "")
+    text = raw.strip() if src != "default" else ""
+    return int(text) if text else None
+
+
+def _env_transport_config(rank: int, world_size: int) -> TPConfig:
+    addr = plan.env_text("VXPU_TP_MASTER_ADDR", "")[0] or plan.env_text("MASTER_ADDR", "127.0.0.1")[0]
+    return TPConfig(
+        rank=rank,
+        world_size=world_size,
+        master_addr=addr,
+        master_port=_env_int("VXPU_TP_MASTER_PORT", "MASTER_PORT", 29500),
+        backend=plan.env_text("VXPU_TP_BACKEND", "")[0].strip().lower(),
+    )
+
+
 def config_from_env() -> TPConfig | None:
     """Reads TPConfig from VXPU_TP_* environment variables, or returns None for single-rank."""
     world_size = _env_int("VXPU_TP_WORLD_SIZE", "", 1)
@@ -75,14 +92,13 @@ def config_from_env() -> TPConfig | None:
         raise ValueError(f"VXPU_TP_WORLD_SIZE must be >= 1, got {world_size}")
     if world_size == 1:
         return None
-    addr = plan.env_text("VXPU_TP_MASTER_ADDR", "")[0] or plan.env_text("MASTER_ADDR", "127.0.0.1")[0]
-    return TPConfig(
-        rank=_env_int("VXPU_TP_RANK", "RANK", 0),
-        world_size=world_size,
-        master_addr=addr,
-        master_port=_env_int("VXPU_TP_MASTER_PORT", "MASTER_PORT", 29500),
-        backend=plan.env_text("VXPU_TP_BACKEND", "")[0].strip().lower(),
-    )
+    return _env_transport_config(_env_int("VXPU_TP_RANK", "RANK", 0), world_size)
+
+
+def current_config() -> TPConfig | None:
+    """Returns the currently registered TPConfig, or None when unconfigured."""
+    with _lock:
+        return _config
 
 
 def configure(config: TPConfig | None) -> None:
@@ -92,6 +108,48 @@ def configure(config: TPConfig | None) -> None:
         if _group_name is not None and dist.is_initialized() and config is not None and config != _config:
             raise RuntimeError("cannot change TPConfig while a TP process group is active")
         _config = config
+
+
+def configure_from_metadata(rank: int, world_size: int) -> TPConfig | None:
+    """Validates CreateSession TP metadata and configures tp_runtime when world_size > 1."""
+    global _config
+    if world_size < 1 or not (0 <= rank < world_size):
+        raise ValueError(f"invalid TP rank={rank} for world_size={world_size}")
+    if world_size == 1:
+        return None
+    with _lock:
+        if dist.is_initialized() and (dist.get_world_size() != world_size or dist.get_rank() != rank):
+            raise RuntimeError(
+                f"TP metadata rank={rank} world_size={world_size} conflicts with active "
+                f"process group rank={dist.get_rank()} world_size={dist.get_world_size()}"
+            )
+        if _config is not None:
+            if _config.rank != rank or _config.world_size != world_size:
+                raise RuntimeError(
+                    f"TP metadata rank={rank} world_size={world_size} conflicts with "
+                    f"configured TP rank={_config.rank} world_size={_config.world_size}"
+                )
+            return _config
+        try:
+            env_ws = _optional_env_int("VXPU_TP_WORLD_SIZE")
+            env_rank_name = "VXPU_TP_RANK"
+            env_rank = _optional_env_int(env_rank_name)
+            if env_rank is None and env_ws is not None:
+                env_rank_name = "RANK"
+                env_rank = _optional_env_int(env_rank_name)
+            if env_ws is not None and env_ws != world_size:
+                raise RuntimeError(
+                    f"TP metadata world_size={world_size} conflicts with VXPU_TP_WORLD_SIZE={env_ws}"
+                )
+            if env_rank is not None and env_rank != rank:
+                raise RuntimeError(
+                    f"TP metadata rank={rank} conflicts with {env_rank_name}={env_rank}"
+                )
+            cfg = _env_transport_config(rank, world_size)
+        except ValueError as exc:
+            raise RuntimeError(f"invalid VXPU_TP environment configuration: {exc}") from exc
+        _config = cfg
+        return cfg
 
 
 def _reset_symm_mem_locked() -> None:
