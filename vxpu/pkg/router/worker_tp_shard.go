@@ -1110,7 +1110,15 @@ func stepTPBroadcastArgs(g *ssaGraph, args []*pb.OpArg, outS []int64, sd tpShard
 	var rep []uint32
 	for _, a := range args {
 		s, ok := argSlot(a)
-		if !ok || g.meta(s) == nil || len(g.meta(s).GetShape()) > len(outS) {
+		if !ok {
+			switch a.GetKind().(type) {
+			case *pb.OpArg_FloatVal, *pb.OpArg_IntVal, *pb.OpArg_BoolVal:
+				continue
+			default:
+				return nil, nil, nil
+			}
+		}
+		if g.meta(s) == nil || len(g.meta(s).GetShape()) > len(outS) {
 			return nil, nil, nil
 		}
 		inS := g.meta(s).GetShape()

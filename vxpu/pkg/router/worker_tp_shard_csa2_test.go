@@ -74,7 +74,7 @@ func buildCSA2EinsumDSL(bsz, seq, heads, headDim, ropeDim, kvLen, oGroups, oRank
 		%q_rope: f32[{B}, {S}, {H}, {D}] = aten.cat.default([%q_head, %q_rot_d], -1)
 		%q_f: f32[{B}, {S}, {H}, {D}] = aten.to.dtype(%q_rope, f32)
 		%scores_raw: f32[{B}, {S}, {H}, {T}] = aten.einsum.default("bmhd,bmtd->bmht", [%q_f, %rows])
-		%scores_sc: f32[{B}, {S}, {H}, {T}] = aten.mul.Scalar(%scores_raw, {SC})
+		%scores_sc: f32[{B}, {S}, {H}, {T}] = aten.mul.Tensor(%scores_raw, {SC})
 		%scores: f32[{B}, {S}, {H}, {T}] = aten.masked_fill.Scalar(%scores_sc, %inv_mask, -inf)
 		%sink_f: f32[{H}] = aten.to.dtype(%attn_sink, f32)
 		%sink: f32[1, 1, {H}, 1] = aten.view.default(%sink_f, [1, 1, {H}, 1])
@@ -446,6 +446,18 @@ func evalCSA2Op(t *testing.T, op *pb.FunctionOp, slots []testTensor) ([]testTens
 	t.Helper()
 	args := op.GetArgs()
 	one := func(v testTensor) ([]testTensor, bool) { return []testTensor{v}, true }
+	argTensor := func(a *pb.OpArg) testTensor {
+		if s, ok := argSlot(a); ok {
+			return slots[s]
+		}
+		if bv, ok := a.GetKind().(*pb.OpArg_BoolVal); ok {
+			if bv.BoolVal {
+				return testTensor{data: []float64{1}}
+			}
+			return testTensor{data: []float64{0}}
+		}
+		return testTensor{data: []float64{evalFloatArg(a)}}
+	}
 	switch op.GetOp() {
 	case "aten.unbind.int":
 		src := slots[args[0].GetValueSlot()]
@@ -505,15 +517,15 @@ func evalCSA2Op(t *testing.T, op *pb.FunctionOp, slots []testTensor) ([]testTens
 		n, _ := shapeNumel(target)
 		return one(evalBroadcastOp(t, src, testTensor{shape: target, data: make([]float64, n)}, func(x, _ float64) float64 { return x }))
 	case "aten.add.Tensor":
-		return one(evalBroadcastOp(t, slots[args[0].GetValueSlot()], slots[args[1].GetValueSlot()], func(x, y float64) float64 { return x + y }))
+		return one(evalBroadcastOp(t, argTensor(args[0]), argTensor(args[1]), func(x, y float64) float64 { return x + y }))
 	case "aten.sub.Tensor":
-		return one(evalBroadcastOp(t, slots[args[0].GetValueSlot()], slots[args[1].GetValueSlot()], func(x, y float64) float64 { return x - y }))
+		return one(evalBroadcastOp(t, argTensor(args[0]), argTensor(args[1]), func(x, y float64) float64 { return x - y }))
 	case "aten.mul.Tensor":
-		return one(evalBroadcastOp(t, slots[args[0].GetValueSlot()], slots[args[1].GetValueSlot()], func(x, y float64) float64 { return x * y }))
+		return one(evalBroadcastOp(t, argTensor(args[0]), argTensor(args[1]), func(x, y float64) float64 { return x * y }))
 	case "aten.div.Tensor":
-		return one(evalBroadcastOp(t, slots[args[0].GetValueSlot()], slots[args[1].GetValueSlot()], func(x, y float64) float64 { return x / y }))
+		return one(evalBroadcastOp(t, argTensor(args[0]), argTensor(args[1]), func(x, y float64) float64 { return x / y }))
 	case "aten.maximum.default":
-		return one(evalBroadcastOp(t, slots[args[0].GetValueSlot()], slots[args[1].GetValueSlot()], func(x, y float64) float64 { return max(x, y) }))
+		return one(evalBroadcastOp(t, argTensor(args[0]), argTensor(args[1]), func(x, y float64) float64 { return max(x, y) }))
 	case "aten.masked_fill.Scalar":
 		fill := evalFloatArg(args[2])
 		return one(evalBroadcastOp(t, slots[args[0].GetValueSlot()], slots[args[1].GetValueSlot()], func(x, m float64) float64 {
