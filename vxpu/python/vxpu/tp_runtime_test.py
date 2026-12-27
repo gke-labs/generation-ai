@@ -22,10 +22,12 @@ from multiprocessing.queues import Queue
 import socket
 from typing import Any, cast
 import unittest
+from unittest import mock
 
 import grpc
 import torch
 import torch.distributed as dist
+import torch.distributed._symmetric_memory as symm_mem
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from . import ops, plan, tp_runtime, worker_pb2, worker_pb2_grpc, worker_server
@@ -180,6 +182,134 @@ class TPRuntimeTest(unittest.TestCase):
             self.assertFalse(pg_alive, f"rank {rank} leaked distributed process group on close")
             got = worker_server.bytes_to_tensor(raw, shape, "float32", torch.device("cpu"))
             torch.testing.assert_close(got, ref_out, rtol=1e-5, atol=1e-5)
+
+    def test_symm_mem_fast_path_reuse_fallbacks_and_compile(self) -> None:
+        """Verifies symm_mem buffer reuse, destroy cleanup, fallbacks, and clean compile graphs."""
+        allocs: list[torch.Tensor] = []
+        rendezvous_calls: list[tuple[int, str]] = []
+        one_shot_ptrs: list[int] = []
+        c10d_calls: list[tuple[tuple[int, ...], torch.dtype]] = []
+
+        def fake_empty(size: tuple[int, ...], *, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+            buf = torch.empty(size, dtype=dtype, device=device)
+            allocs.append(buf)
+            return buf
+
+        def fake_rendezvous(buf: torch.Tensor, group: str) -> object:
+            rendezvous_calls.append((buf.data_ptr(), group))
+            return object()
+
+        def fake_one_shot(slot: torch.Tensor, group_name: str) -> torch.Tensor:
+            self.assertEqual(group_name, "tp0")
+            one_shot_ptrs.append(slot.data_ptr())
+            return slot * 2
+
+        def fake_c10d(x: torch.Tensor, group_name: str) -> torch.Tensor:
+            self.assertEqual(group_name, "tp0")
+            c10d_calls.append((tuple(x.shape), x.dtype))
+            return x * 3
+
+        with (
+            mock.patch.object(dist, "is_initialized", return_value=True),
+            mock.patch.object(tp_runtime, "_group_name", "tp0"),
+            mock.patch.object(symm_mem, "empty", side_effect=fake_empty),
+            mock.patch.object(symm_mem, "rendezvous", side_effect=fake_rendezvous),
+            mock.patch.object(tp_runtime, "_symm_mem_one_shot_all_reduce", side_effect=fake_one_shot),
+            mock.patch.object(tp_runtime, "_c10d_all_reduce_sum", side_effect=fake_c10d),
+        ):
+            # Real CPU tensor bypasses symmetric memory completely.
+            cpu_x = torch.randn(1, 16, dtype=torch.bfloat16)
+            torch.testing.assert_close(tp_runtime.all_reduce_sum(cpu_x), cpu_x * 3)
+            self.assertEqual((len(allocs), len(one_shot_ptrs), len(c10d_calls)), (0, 0, 1))
+
+            with mock.patch.object(tp_runtime, "_is_cuda_tensor", return_value=True):
+                # VXPU_TP_SYMM_MEM=0 skips allocation and rendezvous.
+                with plan.override_env("VXPU_TP_SYMM_MEM", "0"):
+                    torch.testing.assert_close(tp_runtime.all_reduce_sum(cpu_x), cpu_x * 3)
+                self.assertEqual((len(allocs), len(rendezvous_calls), len(c10d_calls)), (0, 0, 2))
+
+                # Eligible small bf16 and non-contiguous fp32 reuse one scratch buffer and return unaliased output.
+                x_bf16 = torch.randn(1, 5120, dtype=torch.bfloat16)
+                out1 = tp_runtime.all_reduce_sum(x_bf16)
+                torch.testing.assert_close(out1, x_bf16 * 2)
+                self.assertNotIn(out1.data_ptr(), (x_bf16.data_ptr(), allocs[0].data_ptr()))
+
+                x_fp32 = torch.randn(8, 4, dtype=torch.float32).t()
+                torch.testing.assert_close(tp_runtime.all_reduce_sum(x_fp32), x_fp32 * 2)
+                self.assertEqual((len(allocs), len(rendezvous_calls)), (1, 1))
+                self.assertEqual(one_shot_ptrs, [allocs[0].data_ptr(), allocs[0].data_ptr()])
+
+                # Oversized, unsupported dtype, and unaligned size fall back to c10d without disabling symm_mem.
+                for fallback_x in (
+                    torch.randn(1, 256 * 1024 // 2 + 2, dtype=torch.bfloat16),
+                    torch.randn(1, 16, dtype=torch.float16),
+                    torch.randn(1, 3, dtype=torch.bfloat16),
+                ):
+                    torch.testing.assert_close(tp_runtime.all_reduce_sum(fallback_x), fallback_x * 3)
+                self.assertEqual(len(c10d_calls), 5)
+
+                # torch.compile lowers to a single vxpu.tp_all_reduce_sum node and reuses the cached buffer.
+                ops_ns: Any = getattr(torch.ops, "vxpu")
+                captured_targets: list[Any] = []
+
+                def inspect_backend(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Any:
+                    del example_inputs
+                    captured_targets.extend(n.target for n in gm.graph.nodes if n.op == "call_function")
+                    return gm.forward
+
+                def fn(t: torch.Tensor) -> torch.Tensor:
+                    return cast(torch.Tensor, ops_ns.tp_all_reduce_sum.default(t))
+
+                with torch.no_grad():
+                    torch.testing.assert_close(torch.compile(fn, backend=inspect_backend, fullgraph=True)(x_bf16), x_bf16 * 2)
+                    inductor_fn = torch.compile(fn, backend="inductor", fullgraph=True)
+                    torch.testing.assert_close(inductor_fn(x_bf16), x_bf16 * 2)
+                    torch.testing.assert_close(inductor_fn(x_bf16), x_bf16 * 2)
+                self.assertEqual(captured_targets, [ops_ns.tp_all_reduce_sum.default])
+                self.assertEqual((len(allocs), len(rendezvous_calls), len(one_shot_ptrs)), (1, 1, 5))
+
+                # destroy() releases the cached buffer so the next active group allocates a fresh one.
+                tp_runtime.destroy()
+                with mock.patch.object(tp_runtime, "_group_name", "tp0"):
+                    torch.testing.assert_close(tp_runtime.all_reduce_sum(x_bf16), x_bf16 * 2)
+                self.assertEqual((len(allocs), len(rendezvous_calls)), (2, 2))
+
+    def test_symm_mem_rendezvous_failure_is_sticky_until_destroy(self) -> None:
+        """Verifies rendezvous failure falls back to c10d and is not retried on subsequent calls."""
+        rendezvous_attempts = 0
+        c10d_calls = 0
+
+        def fake_empty(size: tuple[int, ...], *, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+            return torch.empty(size, dtype=dtype, device=device)
+
+        def failing_rendezvous(buf: torch.Tensor, group: str) -> object:
+            del buf, group
+            nonlocal rendezvous_attempts
+            rendezvous_attempts += 1
+            raise RuntimeError("P2P unavailable")
+
+        def fake_c10d(x: torch.Tensor, group_name: str) -> torch.Tensor:
+            del group_name
+            nonlocal c10d_calls
+            c10d_calls += 1
+            return x + 1
+
+        x = torch.randn(1, 16, dtype=torch.bfloat16)
+        with (
+            mock.patch.object(dist, "is_initialized", return_value=True),
+            mock.patch.object(tp_runtime, "_group_name", "tp0"),
+            mock.patch.object(tp_runtime, "_is_cuda_tensor", return_value=True),
+            mock.patch.object(symm_mem, "empty", side_effect=fake_empty),
+            mock.patch.object(symm_mem, "rendezvous", side_effect=failing_rendezvous),
+            mock.patch.object(tp_runtime, "_c10d_all_reduce_sum", side_effect=fake_c10d),
+        ):
+            torch.testing.assert_close(tp_runtime.all_reduce_sum(x), x + 1)
+            torch.testing.assert_close(tp_runtime.all_reduce_sum(x), x + 1)
+            self.assertEqual((rendezvous_attempts, c10d_calls), (1, 2))
+            tp_runtime.destroy()
+            with mock.patch.object(tp_runtime, "_group_name", "tp0"):
+                torch.testing.assert_close(tp_runtime.all_reduce_sum(x), x + 1)
+            self.assertEqual((rendezvous_attempts, c10d_calls), (2, 3))
 
 
 if __name__ == "__main__":

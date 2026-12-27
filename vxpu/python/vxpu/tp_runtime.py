@@ -26,10 +26,18 @@ import torch.distributed as dist
 
 from . import plan
 
+_SYMM_MEM_MAX_BYTES: int = 256 * 1024
+# PyTorch's CUDA one_shot_all_reduce kernel dispatches only bfloat16 and float32.
+_SYMM_MEM_DTYPES: frozenset[torch.dtype] = frozenset({torch.bfloat16, torch.float32})
+
 _lock = threading.Lock()
 _config: TPConfig | None = None
 _group_name: str | None = None
 _owns_group: bool = False
+_symm_mem_group: str | None = None
+_symm_mem_buf: torch.Tensor | None = None
+_symm_mem_handle: Any = None
+_symm_mem_unavailable: bool = False
 
 
 @dataclass(frozen=True)
@@ -85,6 +93,107 @@ def configure(config: TPConfig | None) -> None:
         _config = config
 
 
+def _reset_symm_mem_locked() -> None:
+    global _symm_mem_group, _symm_mem_buf, _symm_mem_handle, _symm_mem_unavailable
+    _symm_mem_group = None
+    _symm_mem_buf = None
+    _symm_mem_handle = None
+    _symm_mem_unavailable = False
+
+
+def _mark_symm_mem_unavailable(group_name: str) -> None:
+    global _symm_mem_group, _symm_mem_unavailable
+    with _lock:
+        if _symm_mem_group in (None, group_name):
+            _reset_symm_mem_locked()
+            _symm_mem_group = group_name
+            _symm_mem_unavailable = True
+
+
+def _is_cuda_tensor(x: torch.Tensor) -> bool:
+    return x.is_cuda
+
+
+def _is_capturing_cuda() -> bool:
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
+def _c10d_all_reduce_sum(x: torch.Tensor, group_name: str) -> torch.Tensor:
+    c10d: Any = getattr(torch.ops, "_c10d_functional")
+    return cast(torch.Tensor, c10d.wait_tensor(c10d.all_reduce(x.contiguous(), "sum", group_name)))
+
+
+def _symm_mem_one_shot_all_reduce(slot: torch.Tensor, group_name: str) -> torch.Tensor:
+    symm_ops: Any = getattr(torch.ops, "symm_mem")
+    return cast(torch.Tensor, symm_ops.one_shot_all_reduce(slot, "sum", group_name))
+
+
+def _cached_symm_mem_buffer(device: torch.device, group_name: str) -> tuple[bool, torch.Tensor | None]:
+    if _symm_mem_group != group_name:
+        return False, None
+    if _symm_mem_unavailable:
+        return True, None
+    if _symm_mem_buf is not None:
+        return True, (_symm_mem_buf if _symm_mem_buf.device == device else None)
+    return False, None
+
+
+def _get_symm_mem_buffer(device: torch.device, group_name: str) -> torch.Tensor | None:
+    """Lazily allocates and rendezvouses one symmetric uint8 scratch buffer per TP group."""
+    global _symm_mem_group, _symm_mem_buf, _symm_mem_handle, _symm_mem_unavailable
+    hit, cached = _cached_symm_mem_buffer(device, group_name)
+    if hit:
+        return cached
+    with _lock:
+        hit, cached = _cached_symm_mem_buffer(device, group_name)
+        if hit:
+            return cached
+        if _is_capturing_cuda():
+            return None
+        _reset_symm_mem_locked()
+        _symm_mem_group = group_name
+        try:
+            symm_ops: Any = getattr(torch.ops, "symm_mem", None)
+            if symm_ops is None or not hasattr(symm_ops, "one_shot_all_reduce"):
+                _symm_mem_unavailable = True
+                return None
+            from torch.distributed import _symmetric_memory as symm_mem
+
+            buf = symm_mem.empty((_SYMM_MEM_MAX_BYTES,), dtype=torch.uint8, device=device)
+            hdl: Any = symm_mem.rendezvous(buf, dist.GroupName(group_name))
+        except Exception:
+            _symm_mem_unavailable = True
+            return None
+        _symm_mem_buf = buf
+        _symm_mem_handle = hdl
+        return _symm_mem_buf
+
+
+def _try_symm_mem_all_reduce_sum(x: torch.Tensor, group_name: str) -> torch.Tensor | None:
+    """Runs one_shot_all_reduce on the cached symmetric buffer for small CUDA tensors."""
+    if (
+        not _is_cuda_tensor(x)
+        or x.dtype not in _SYMM_MEM_DTYPES
+        or x.nbytes > _SYMM_MEM_MAX_BYTES
+        or x.nbytes % 4 != 0
+        or not plan.env_flag("VXPU_TP_SYMM_MEM", True)[0]
+    ):
+        return None
+    buf = _get_symm_mem_buffer(x.device, group_name)
+    if buf is None:
+        return None
+    try:
+        with torch.no_grad():
+            slot = buf[: x.nbytes].view(x.dtype).view(x.shape)
+            slot.copy_(x)
+            return _symm_mem_one_shot_all_reduce(slot, group_name)
+    except Exception:
+        if _is_capturing_cuda():
+            raise
+        _mark_symm_mem_unavailable(group_name)
+        return None
+
+
 def ensure_initialized(device: torch.device) -> str | None:
     """Lazily initializes the TP process group for device and returns its group name, or None."""
     global _group_name, _owns_group
@@ -95,6 +204,7 @@ def ensure_initialized(device: torch.device) -> str | None:
             return _group_name
         _group_name = None
         _owns_group = False
+        _reset_symm_mem_locked()
         cfg = _config if _config is not None else config_from_env()
         if dist.is_initialized():
             if cfg is not None and cfg.world_size > 1 and (
@@ -123,14 +233,16 @@ def ensure_initialized(device: torch.device) -> str | None:
 
 
 def all_reduce_sum(x: torch.Tensor) -> torch.Tensor:
-    """Sums x across active TP ranks using functional c10d ops, or clones x for world_size == 1."""
+    """Sums x across active TP ranks, using symmetric memory for small CUDA tensors."""
     if x.is_meta:
         return torch.empty_like(x)
     group_name = _group_name if (_group_name is not None and dist.is_initialized()) else ensure_initialized(x.device)
     if group_name is None or x.numel() == 0:
         return x.clone()
-    c10d: Any = getattr(torch.ops, "_c10d_functional")
-    return cast(torch.Tensor, c10d.wait_tensor(c10d.all_reduce(x.contiguous(), "sum", group_name)))
+    out = _try_symm_mem_all_reduce_sum(x, group_name)
+    if out is not None:
+        return out
+    return _c10d_all_reduce_sum(x, group_name)
 
 
 def destroy() -> None:
@@ -140,5 +252,6 @@ def destroy() -> None:
         owns = _owns_group
         _config = _group_name = None
         _owns_group = False
+        _reset_symm_mem_locked()
         if owns and dist.is_initialized():
             dist.destroy_process_group()
