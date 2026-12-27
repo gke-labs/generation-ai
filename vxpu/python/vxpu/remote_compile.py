@@ -46,12 +46,12 @@ _WHILE_LOOP_OP: Any = torch.ops.higher_order.while_loop
 _STATIC_OUT_TYPES = (bool, int, float, str, bytes)
 _PASSTHROUGH_ARG_TYPES = (bool, int, float, str, torch.dtype, torch.device, torch.memory_format, torch.layout)
 _HOST_FUNCS = frozenset((
-    torch.tensor,
     torch.as_tensor,
     torch.Tensor.cpu,
     torch.Tensor.numpy,
     getattr(torch.Tensor, "tolist"),
 ))
+_TENSOR_ALLOWED_KWARGS = frozenset(("data", "dtype", "device", "requires_grad", "pin_memory"))
 _TORCH_PKG_DIR = os.path.dirname(os.path.abspath(torch.__file__)) + os.sep
 _REMOTE_PY_FILE = os.path.abspath(remote.__file__)
 _STACK_FRAME_RE = re.compile(r'File "([^"]+)", line (\d+)')
@@ -288,6 +288,14 @@ def _active_vxpu_session() -> _VxpuSession | None:
         return None
     sess = cast(_VxpuSession | None, getter())
     return sess if sess is not None and not sess.closed else None
+
+
+def _is_constant_tensor_data(value: object) -> bool:
+    if isinstance(value, (bool, int, float)):
+        return True
+    if isinstance(value, (list, tuple)):
+        return all(_is_constant_tensor_data(item) for item in cast(Sequence[object], value))
+    return False
 
 
 def _is_vxpu_tensor(value: object) -> bool:
@@ -830,6 +838,82 @@ class _FXLowerer:
             self.bypass_dispatch = prev
         return self._record_outputs("aten.scaled_dot_product_attention.default", enc_args, enc_kwargs, raw_out, None)
 
+    def _normalize_tensor_device(self, raw_device: object) -> torch.device:
+        if raw_device is None:
+            raise _LoweringAbort("local host op aten.tensor.default")
+        if self.privateuse1:
+            if isinstance(raw_device, torch.device):
+                dev = raw_device
+            elif isinstance(raw_device, str):
+                try:
+                    dev = torch.device(raw_device)
+                except (RuntimeError, ValueError) as exc:
+                    raise _LoweringAbort(f"unsupported torch.tensor device {raw_device!r}") from exc
+            else:
+                raise _LoweringAbort(f"unsupported torch.tensor device {raw_device!r}")
+            if dev.type != "vxpu" or dev.index not in (None, self.session.device.index):
+                raise _LoweringAbort(f"non-vxpu torch.tensor device {dev}")
+            return self.session.device
+        assert isinstance(self.session, remote.RemoteSession)
+        if self.meta_as_remote and isinstance(raw_device, (torch.device, str)):
+            try:
+                dev = raw_device if isinstance(raw_device, torch.device) else torch.device(raw_device)
+            except (RuntimeError, ValueError) as exc:
+                raise _LoweringAbort(f"unsupported torch.tensor device {raw_device!r}") from exc
+            if dev.type == "meta":
+                return self.session.device
+        try:
+            is_remote = remote.is_remote_device(self.session, raw_device)
+        except (TypeError, ValueError, RuntimeError) as exc:
+            raise _LoweringAbort(f"unsupported torch.tensor device {raw_device!r}") from exc
+        if not is_remote:
+            raise _LoweringAbort(f"non-remote torch.tensor device {raw_device!r}")
+        return self.session.device
+
+    def dispatch_tensor(self, args: tuple[object, ...], kwargs: Mapping[str, object]) -> object:
+        if len(args) > 1 or any(k not in _TENSOR_ALLOWED_KWARGS for k in kwargs):
+            raise _LoweringAbort("unsupported torch.tensor signature")
+        if len(args) == 1:
+            if "data" in kwargs:
+                raise _LoweringAbort("duplicate data argument in torch.tensor")
+            data = args[0]
+        elif "data" in kwargs:
+            data = kwargs["data"]
+        else:
+            raise _LoweringAbort("missing data argument in torch.tensor")
+        if not _is_constant_tensor_data(data):
+            raise _LoweringAbort(f"non-constant torch.tensor data of type {type(data).__name__}")
+        raw_dtype = kwargs.get("dtype")
+        if raw_dtype is not None and not isinstance(raw_dtype, torch.dtype):
+            raise _LoweringAbort(f"unsupported torch.tensor dtype {raw_dtype!r}")
+        requires_grad = kwargs.get("requires_grad", False)
+        if not isinstance(requires_grad, bool) or requires_grad:
+            raise _LoweringAbort("grad-enabled torch.tensor requires eager execution")
+        pin_memory = kwargs.get("pin_memory", False)
+        if not isinstance(pin_memory, bool) or pin_memory:
+            raise _LoweringAbort("pinned torch.tensor requires eager execution")
+        norm_device = self._normalize_tensor_device(kwargs.get("device"))
+
+        prev = self.bypass_dispatch
+        self.bypass_dispatch = True
+        try:
+            meta_t = torch.tensor(data, dtype=raw_dtype, device="meta")
+            raw_out = torch.empty_strided(
+                tuple(meta_t.shape),
+                tuple(meta_t.stride()),
+                dtype=meta_t.dtype,
+                device="vxpu" if self.privateuse1 else "meta",
+            )
+        finally:
+            self.bypass_dispatch = prev
+
+        enc_args: tuple[object, ...] = (data,)
+        enc_kwargs: tuple[tuple[str, object], ...] = (
+            ("dtype", meta_t.dtype),
+            ("device", norm_device),
+        )
+        return self._record_outputs("aten.tensor.default", enc_args, enc_kwargs, raw_out, None)
+
     def _track_loop_tensor(self, item: object, role: str) -> tuple[torch.Tensor, _SlotRef, worker_pb2.SlotMeta]:
         if not self.privateuse1:
             if not isinstance(item, remote.RemoteTensor):
@@ -1055,6 +1139,10 @@ class _LoweringFunctionMode(TorchFunctionMode):
         self, func: Any, types: tuple[type, ...], args: tuple[object, ...] = (), kwargs: Mapping[str, object] | None = None
     ) -> object:
         kw = dict(kwargs) if kwargs else {}
+        if self._lowerer.bypass_dispatch:
+            return func(*args, **kw)
+        if func is torch.tensor:
+            return self._lowerer.dispatch_tensor(args, kw)
         if self._lowerer.privateuse1:
             if (
                 func in _HOST_FUNCS

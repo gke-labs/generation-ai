@@ -872,6 +872,9 @@ class _CoreAtenDecompMode(TorchDispatchMode):
             return self._lower_with_error(func, args, kw, exc)
 
 
+_ATEN_TENSOR_OP_NAMES: frozenset[str] = frozenset(("aten.tensor", "aten.tensor.default"))
+
+
 def _call_op(
     device: torch.device,
     op_name: str,
@@ -885,6 +888,9 @@ def _call_op(
     raises a backend-unimplemented error, execution enters _CoreAtenDecompMode
     to lower recursively and caches decompositions by (device.type, OpOverload).
     """
+    if op_name in _ATEN_TENSOR_OP_NAMES:
+        tensor_fn: Callable[..., torch.Tensor] = torch.tensor
+        return tensor_fn(*args, **kwargs)
     cache_key = (device.type, op_name)
     if _lowered_op_names and cache_key in _lowered_op_names:
         with _CoreAtenDecompMode(device.type):
@@ -6930,6 +6936,9 @@ def _build_fx_graph_module(
             }
         elif (host_fn := _HOST_OFFLOAD_EAGER_CALLERS.get(op.op_name)) is not None:
             fx_fn = host_fn
+            fx_kwargs = {k: _arg_to_fx(v, nodes) for k, v in op.kwargs}
+        elif op.op_name in _ATEN_TENSOR_OP_NAMES:
+            fx_fn = torch.tensor
             fx_kwargs = {k: _arg_to_fx(v, nodes) for k, v in op.kwargs}
         else:
             fx_fn = op_fn

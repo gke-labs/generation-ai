@@ -606,7 +606,8 @@ class TestRemoteCompileBackend(unittest.TestCase):
             with torch.no_grad():
                 want_const = add_const_tensor(x).cpu()
 
-            # Direct lowering of an FX graph containing torch.tensor(..., device="cuda") issues 0 PutTensors.
+            # Direct lowering of an FX graph containing constant torch.tensor(..., device="cuda")
+            # lowers to aten.tensor.default and issues 0 PutTensors.
             const_graph = torch.fx.Graph()
             n_t = const_graph.placeholder("t")
             n_c = const_graph.call_function(torch.tensor, ([1.0, 2.0, 3.0, 4.0],), {"device": "cuda"})
@@ -616,11 +617,28 @@ class TestRemoteCompileBackend(unittest.TestCase):
             self.servicer.reset_counts()
             with torch.no_grad():
                 lowered_const = remote.backend(gm_const, [x])
-            self.assertEqual(self.servicer.define_ops, [])
+            self.assertEqual(self.servicer.define_ops, [["aten.tensor.default", "aten.add.Tensor"]])
             self.assertEqual(self.servicer.put_count, 0)
             self.assertEqual(self.servicer.get_count, 0)
             with torch.no_grad():
                 torch.testing.assert_close(lowered_const(x).cpu(), want_const)
+            self.assertEqual(self.servicer.put_count, 0)
+
+            # Direct lowering of a non-lowerable host constructor (torch.as_tensor) aborts with 0 PutTensors.
+            as_tensor_graph = torch.fx.Graph()
+            n_at_t = as_tensor_graph.placeholder("t")
+            n_at_c = as_tensor_graph.call_function(torch.as_tensor, ([1.0, 2.0, 3.0, 4.0],), {"device": "cuda"})
+            n_at_sum = as_tensor_graph.call_function(operator.add, (n_at_t, n_at_c))
+            as_tensor_graph.output(n_at_sum)
+            gm_as_tensor = torch.fx.GraphModule(nn.Module(), as_tensor_graph)
+            self.servicer.reset_counts()
+            with torch.no_grad():
+                lowered_as_tensor = remote.backend(gm_as_tensor, [x])
+            self.assertEqual(self.servicer.define_ops, [])
+            self.assertEqual(self.servicer.put_count, 0)
+            self.assertEqual(self.servicer.get_count, 0)
+            with torch.no_grad():
+                torch.testing.assert_close(lowered_as_tensor(x).cpu(), want_const)
 
             # Under torch.compile, torch.tensor(..., device="cuda") graph-breaks cleanly:
             # exactly one PutTensor for runtime execution, zero during tracing/lowering.
@@ -2735,6 +2753,71 @@ with torch_vxpu.connect(addr, device="cpu") as sess:
             want_cond = torch.ones(2, 4) + (1.0 if float(x_ref.sum().item()) > 0 else -1.0)
             torch.testing.assert_close(got_cond, want_cond)
             self.assertFalse(sess.closed)
+
+    def test_constant_torch_tensor_lowering_and_rejections(self) -> None:
+        """Verifies constant torch.tensor lowering to aten.tensor.default under compiled_backend and clean rejections."""
+        with remote.enable(router=self.address, device="cpu"):
+            x_ref = torch.randn(2, 4, dtype=torch.bfloat16)
+            x = x_ref.to("cuda")
+
+            # Constant sequence + scalar targeting remote device lower and compile under worker Inductor.
+            g = torch.fx.Graph()
+            n_x = g.placeholder("x")
+            n_vec = g.call_function(
+                torch.tensor,
+                ((1.0, 2.0, 3.0, 4.0),),
+                {"dtype": torch.bfloat16, "device": torch.device("cuda:0")},
+            )
+            n_sc = g.call_function(
+                torch.tensor,
+                (0.5,),
+                {"dtype": torch.bfloat16, "device": "cuda"},
+            )
+            n_out = g.call_function(operator.add, (g.call_function(operator.add, (n_x, n_vec)), n_sc))
+            g.output(n_out)
+            gm = torch.fx.GraphModule(nn.Module(), g)
+
+            self.servicer.reset_counts()
+            with (
+                torch.no_grad(),
+                self.assertNoLogs("vxpu.remote_compile", level="WARNING"),
+                self.assertNoLogs("vxpu.worker_server", level="WARNING"),
+            ):
+                lowered = remote.compiled_backend(gm, [x])
+                got = lowered(x).cpu()
+            self.assertEqual(len(self.servicer.define_requests), 1)
+            req = self.servicer.define_requests[0]
+            self.assertEqual([op.op for op in req.ops], [
+                "aten.tensor.default", "aten.tensor.default", "aten.add.Tensor", "aten.add.Tensor",
+            ])
+            vec_kw = {k.name: k.value for k in req.ops[0].kwargs}
+            self.assertEqual(vec_kw["dtype"].dtype_val, "bfloat16")
+            self.assertEqual(vec_kw["device"].device_val, "")
+            self.assertEqual(list(req.slot_meta[1].shape), [4])
+            self.assertEqual(req.slot_meta[1].dtype, "bfloat16")
+            self.assertEqual(list(req.slot_meta[2].shape), [])
+            want = x_ref + torch.tensor((1.0, 2.0, 3.0, 4.0), dtype=torch.bfloat16) + torch.tensor(0.5, dtype=torch.bfloat16)
+            self.assertTrue(torch.equal(got, want))
+
+            # Non-constant data, non-remote device, omitted device, and requires_grad=True abort cleanly.
+            cpu_data = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.bfloat16)
+            bad_cases: tuple[tuple[tuple[Any, ...], dict[str, Any]], ...] = (
+                ((cpu_data,), {"device": "cuda"}),
+                (([1.0, 2.0, 3.0, 4.0],), {"device": "cpu"}),
+                (([1.0, 2.0, 3.0, 4.0],), {}),
+                (([1.0, 2.0, 3.0, 4.0],), {"device": "cuda:1"}),
+                (([1.0, 2.0, 3.0, 4.0],), {"device": "cuda", "requires_grad": True}),
+            )
+            for bad_args, bad_kwargs in bad_cases:
+                bad_g = torch.fx.Graph()
+                bad_x = bad_g.placeholder("x")
+                bad_c = bad_g.call_function(torch.tensor, bad_args, bad_kwargs)
+                bad_g.output((bad_x, bad_c))
+                bad_gm = torch.fx.GraphModule(nn.Module(), bad_g)
+                self.servicer.reset_counts()
+                with torch.no_grad():
+                    remote.backend(bad_gm, [x])
+                self.assertEqual(self.servicer.define_requests, [], f"expected abort for {bad_args!r} {bad_kwargs!r}")
 
 
 if __name__ == "__main__":
