@@ -433,6 +433,80 @@ def call_sites(
     return results
 
 
+def _select_5d_layer_view(gm: torch.fx.GraphModule, arg: Any) -> tuple[torch.fx.Node, int, int] | None:
+    """Returns (base_pool, layer_idx, num_layers) when arg selects dim 0 of a rank-5 base pool."""
+    if not isinstance(arg, torch.fx.Node) or arg.op != "call_function" or arg.kwargs:
+        return None
+    if arg.target is torch.ops.aten.select.int and len(arg.args) == 3:
+        base, dim, idx = arg.args
+        if dim != 0:
+            return None
+    elif arg.target is operator.getitem and len(arg.args) == 2:
+        base, idx = arg.args
+    else:
+        return None
+    if not isinstance(base, torch.fx.Node) or base.op not in ("placeholder", "get_attr"):
+        return None
+    if isinstance(idx, bool) or not isinstance(idx, int):
+        return None
+    try:
+        base_val = _value(gm, base)
+    except _NoShapes:
+        return None
+    if not isinstance(base_val, torch.Tensor) or base_val.ndim != 5:
+        return None
+    num_layers = base_val.shape[0]
+    if not isinstance(num_layers, int) or num_layers <= 0:
+        return None
+    layer_idx = idx + num_layers if idx < 0 else idx
+    if layer_idx < 0 or layer_idx >= num_layers:
+        return None
+    return base, layer_idx, num_layers
+
+
+def _rewrite_paged_kv_write_layer_views(gm: torch.fx.GraphModule) -> int:
+    """Rewrites lowered paged_kv_write calls on 5D dim-0 select views to mutate the base 5D pools.
+
+    PyTorch functionalization replaces a mutating Triton kernel on a non-zero-offset
+    aten.select view with clone_preserve_strides and select_scatter. Inductor then
+    lowers the as_strided copy to read past the end of the materialized single-layer
+    buffer, which triggers CUDA_ERROR_ILLEGAL_ADDRESS. Rewriting the call to mutate
+    the base 5D pool directly avoids view functionalization and keeps KV writes in place.
+    """
+    op_ns = getattr(torch.ops, "vxpu_triton", None)
+    layer_op_packet = getattr(op_ns, "paged_kv_write_layer", None) if op_ns is not None else None
+    layer_op = getattr(layer_op_packet, "default", None) if layer_op_packet is not None else None
+    if layer_op is None:
+        return 0
+    rewritten = 0
+    for node in list(gm.graph.nodes):
+        if node.op != "call_function" or str(node.target) != "vxpu_triton.paged_kv_write.default":
+            continue
+        if node.kwargs or len(node.args) != 6:
+            continue
+        k_arg, v_arg, k_view, v_view, bt_arg, pos_arg = node.args
+        k_match = _select_5d_layer_view(gm, k_view)
+        v_match = _select_5d_layer_view(gm, v_view)
+        if k_match is None or v_match is None:
+            continue
+        k_base, k_layer_idx, k_num_layers = k_match
+        v_base, v_layer_idx, v_num_layers = v_match
+        if k_layer_idx != v_layer_idx or k_num_layers != v_num_layers:
+            continue
+        with gm.graph.inserting_before(node):
+            replacement = gm.graph.call_function(
+                layer_op,
+                (k_arg, v_arg, k_base, v_base, bt_arg, pos_arg, k_layer_idx),
+            )
+        replacement.meta = dict(node.meta)
+        gm.graph.erase_node(node)
+        for view_node in (k_view, v_view):
+            if isinstance(view_node, torch.fx.Node) and not view_node.users:
+                gm.graph.erase_node(view_node)
+        rewritten += 1
+    return rewritten
+
+
 def lower(
     gm: torch.fx.GraphModule,
     plan: Any,
@@ -485,7 +559,8 @@ def lower(
         report[op]["lowered"][impl.name] += 1
         record.kernels.extend(kernel_names)
         plan.sites.append(record)
-    if any(r["lowered"] for r in report.values()):
+    rewritten_kv = _rewrite_paged_kv_write_layer_views(gm)
+    if any(r["lowered"] for r in report.values()) or rewritten_kv:
         gm.graph.lint()
         gm.recompile()
     if write_record:
