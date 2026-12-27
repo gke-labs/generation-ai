@@ -1,0 +1,60 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: mac-m4-max
+description: "Apple Mac Studio with M4 Max chip (16 CPU cores, 40 GPU cores, 128 GiB unified memory)"
+aliases: [m4-max, apple-m4-max]
+cpu:
+  cache_sizes:
+    l1d: 1835008  # 1792 KiB
+    l1i: 2883584  # 2816 KiB
+    l2: 37748736  # 36 MiB
+    l3: 50331648  # 48 MiB
+  cores: 16
+  memory_bandwidth_bytes_per_sec: 546e9
+  model: Apple M4 Max
+  simd: neon
+  threads: 16
+ram_bytes: 137438953472  # 128 GiB
+gpu_count: 1
+gpu:
+  device: mps
+  memory_bandwidth_bytes_per_sec: 546e9
+  memory_bytes: 137438953472  # 128 GiB
+  name: Apple M4 Max GPU
+  peak_compute_flops:
+    bf16: 34e12
+    fp32: 17e12
+    fp8: 0
+  sm_count: 0
+storage:
+  capacity_bytes: 1e12
+  devices: 1
+  read_bandwidth_bytes_per_sec: 7e9
+  read_iops: 200e3
+  write_bandwidth_bytes_per_sec: 5.5e9
+  write_iops: 200e3
+network:
+  bandwidth_bytes_per_sec: 1.25e9
+price:
+  on_demand_usd_per_hour: 0
+  spot_usd_per_hour: 0
+  # Apple US MSRP for Mac Studio (2025) with M4 Max (16-core CPU, 40-core GPU,
+  # 128 GB unified memory, 1 TB SSD, 10 Gigabit Ethernet): $1,999 base + $500
+  # CPU/GPU + $1,000 memory + $200 SSD. Amortized over DefaultLifetimeYears
+  # (3 years) unless overridden.
+  purchase_usd: 3699
+  # Apple published maximum power draw for Mac Studio (2025) with M4 Max.
+  # Priced at DefaultElectricityUSDPerKWh ($0.20/kWh) unless overridden.
+  max_power_watts: 145
