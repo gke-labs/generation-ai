@@ -569,6 +569,29 @@ func (g *TPSessionGroup) FreeFunctions(ctx context.Context, req *pb.FreeFunction
 	return resps[0], nil
 }
 
+// GetSessionStats queries rank 0 for session statistics, rewrites the response
+// session ID to this group's logical session ID, and falls back to the group's
+// device when unset. Rank 0's backend function handles are already the logical
+// handles returned by DefineFunction.
+func (g *TPSessionGroup) GetSessionStats(ctx context.Context, _ *pb.GetSessionStatsRequest) (*pb.GetSessionStatsResponse, error) {
+	if err := g.checkOpen(); err != nil {
+		return nil, err
+	}
+	resp, err := g.ranks[0].Client.GetSessionStats(ctx, &pb.GetSessionStatsRequest{SessionId: g.ranks[0].SessionID})
+	if err != nil {
+		return nil, tpRankStatusError(0, err)
+	}
+	out := proto.CloneOf(resp)
+	if out == nil {
+		out = &pb.GetSessionStatsResponse{}
+	}
+	out.SessionId = g.sessionID
+	if out.GetDevice() == "" {
+		out.Device = g.device
+	}
+	return out, nil
+}
+
 // CloseSession frees remaining temporary weight-shard handles and closes all
 // rank sessions best-effort without canceling healthy siblings if one rank fails.
 func (g *TPSessionGroup) CloseSession(ctx context.Context, _ *pb.CloseSessionRequest) (*pb.CloseSessionResponse, error) {
