@@ -24,6 +24,7 @@ func init() {
 	registerRewriteRule(ssaRewriteRule{name: "fp4_indexed_matvec", catalogOp: "vxpu::fp4_indexed_matvec", opNames: []string{"aten.bmm.default"}, pureOps: []string{"vxpu.fp4_indexed_matvec.default"}, match: matchFp4IndexedMatvec})
 	registerRewriteRule(ssaRewriteRule{name: "fused_add_rmsnorm", catalogOp: "vxpu::fused_add_rmsnorm", opNames: []string{"aten.rms_norm.default"}, pureOps: []string{"vxpu.fused_add_rmsnorm.default"}, match: matchFusedAddRMSNorm})
 	registerRewriteRule(ssaRewriteRule{name: "moe_topk_softmax", catalogOp: "vxpu::moe_topk_softmax", opNames: []string{"aten.topk.default"}, pureOps: []string{"vxpu.moe_topk_softmax.default"}, matchBounded: matchMoeTopKSoftmax})
+	registerRewriteRule(ssaRewriteRule{name: "csa2_attention", catalogOp: "vxpu::csa2_attention", opNames: []string{"aten.div.Tensor"}, pureOps: []string{"vxpu.csa2_attention.default"}, match: matchCsa2Attention})
 	registerRewriteRule(ssaRewriteRule{name: "fp8_block_linear", catalogOp: "vxpu::fp8_block_linear", opNames: []string{"aten.linear.default", "aten.mm.default", "aten.addmm.default"}, pureOps: []string{"vxpu.fp8_block_linear.default"}, match: matchFp8BlockLinear})
 	registerRewriteRule(ssaRewriteRule{name: "fp8_block_indexed_matvec", catalogOp: "vxpu::fp8_block_indexed_matvec", opNames: []string{"aten.bmm.default"}, pureOps: []string{"vxpu.fp8_block_indexed_matvec.default"}, match: matchFp8BlockIndexedMatvec})
 	registerRewriteRule(ssaRewriteRule{name: "fp8_block_grouped_mm", catalogOp: "vxpu::fp8_block_grouped_mm", opNames: []string{"aten._grouped_mm.default"}, pureOps: []string{"vxpu.fp8_block_grouped_mm.default"}, match: matchFp8BlockGroupedMM})
@@ -52,6 +53,9 @@ var generatedRuleDescriptors = []SSARuleDescriptor{
 		{Field: "Softmax", Ops: []string{"aten._softmax.default", "aten.softmax.int"}, Edge: "from:TopK.0:self", Peel: "aliases", Optional: false},
 		{Field: "Renorm.Sum", Ops: []string{"aten.sum.dim_IntList"}, Edge: "use:TopK.0", Peel: "", Optional: true},
 		{Field: "Renorm.Div", Ops: []string{"aten.div.Tensor", "aten.div.Tensor_mode"}, Edge: "use:TopK.0", Peel: "", Optional: true},
+	}},
+	{Name: "csa2_attention", CatalogOp: "vxpu::csa2_attention", PureOp: "vxpu.csa2_attention.default", Anchor: "Div", Bounded: false, RootOps: []string{"aten.div.Tensor"}, Nodes: []SSANodeDescriptor{
+		{Field: "Div", Ops: []string{"aten.div.Tensor"}, Edge: "root", Peel: "", Optional: false},
 	}},
 	{Name: "fp8_block_linear", CatalogOp: "vxpu::fp8_block_linear", PureOp: "vxpu.fp8_block_linear.default", Anchor: "Op", Bounded: false, RootOps: []string{"aten.linear.default", "aten.mm.default", "aten.addmm.default"}, Nodes: []SSANodeDescriptor{
 		{Field: "Op", Ops: []string{"aten.linear.default", "aten.mm.default", "aten.addmm.default"}, Edge: "root", Peel: "", Optional: false},
@@ -367,6 +371,40 @@ useSum:
 		}
 	}
 	return nil, nil, false
+}
+func matchCsa2Attention(g *ssaGraph, root *ssaNode) *ssaRewrite {
+	var m csa2AttentionMatch
+	var matched []*ssaNode
+	if root.op.GetOp() != "aten.div.Tensor" || root.op.GetUnpackOutputs() != 0 {
+		return nil
+	}
+	m.Div = root
+	matched = append(matched, root)
+	slotPV, okSlotPV := opSlot(m.Div.op, 0, "self")
+	if !okSlotPV {
+		return nil
+	}
+	m.PV = slotPV
+	if g.meta(m.PV) == nil || g.meta(m.PV).GetDtype() != "float32" || !validSlotMeta(g.meta(m.PV), 4) {
+		return nil
+	}
+	slotDenom, okSlotDenom := opSlot(m.Div.op, 1, "other")
+	if !okSlotDenom {
+		return nil
+	}
+	m.Denom = slotDenom
+	if g.meta(m.Denom) == nil || g.meta(m.Denom).GetDtype() != "float32" || !validSlotMeta(g.meta(m.Denom), 4) {
+		return nil
+	}
+	m.Out = m.Div.outputs[0]
+	if g.meta(m.Out) == nil || g.meta(m.Out).GetDtype() != "float32" || g.meta(m.PV) == nil || !slices.Equal(g.meta(m.Out).GetShape(), g.meta(m.PV).GetShape()) {
+		return nil
+	}
+	rw := g.newRewrite(m.Div, matched...)
+	if m.rewrite(g, rw) {
+		return rw
+	}
+	return nil
 }
 func matchFp8BlockLinear(g *ssaGraph, root *ssaNode) *ssaRewrite {
 	var m fp8BlockLinearMatch

@@ -22,8 +22,13 @@ import (
 )
 
 func TestGeneratedRuleDescriptors(t *testing.T) {
-	if got := GeneratedRuleDescriptors(); len(got) != 9 {
-		t.Fatalf("len(GeneratedRuleDescriptors()) = %d, want 9", len(got))
+	if got := GeneratedRuleDescriptors(); len(got) != 10 {
+		t.Fatalf("len(GeneratedRuleDescriptors()) = %d, want 10", len(got))
+	}
+	csa2 := GeneratedRuleDescriptor(csa2AttentionRuleName)
+	if csa2 == nil || csa2.CatalogOp != csa2AttentionCatalogOp || csa2.PureOp != csa2AttentionWorkerOp ||
+		csa2.Anchor != "Div" || csa2.Bounded || !slices.Equal(csa2.RootOps, []string{"aten.div.Tensor"}) {
+		t.Fatalf("unexpected csa2_attention descriptor: %+v", csa2)
 	}
 	bf16 := GeneratedRuleDescriptor(bf16IndexedMatvecRuleName)
 	if bf16 == nil || bf16.CatalogOp != bf16IndexedMatvecCatalogOp || bf16.PureOp != bf16IndexedMatvecWorkerOp ||
