@@ -311,6 +311,8 @@ type ssaGraph struct {
 	slots []ssaSlotInfo
 	// allowUnboundedGQARows permits gqa_attention matching beyond gqaAttentionMaxRows during speculative paged KV lowering.
 	allowUnboundedGQARows bool
+	// whileLoopGraphs caches parsed cond and body SSA graphs for WhileLoopOp nodes indexed by node idx.
+	whileLoopGraphs map[int]whileLoopSubgraphs
 }
 
 type ssaSlotInfo struct {

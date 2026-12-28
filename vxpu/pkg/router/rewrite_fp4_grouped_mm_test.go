@@ -307,3 +307,174 @@ return %out`},
 		})
 	}
 }
+
+func TestRewriteFP4GroupedMM_WhileLoopInvariants(t *testing.T) {
+	hasOp := func(ops []*pb.FunctionOp, name string) bool {
+		return slices.ContainsFunc(ops, func(op *pb.FunctionOp) bool { return op.GetOp() == name })
+	}
+
+	t.Run("prefill_fuses_and_shards_tp_with_decode_while_loop", func(t *testing.T) {
+		prefill := parseATenGraph(t, `%step: i64[]
+%x_pre: bf16[8, 64]
+%offs: i32[4]
+%x_dec: bf16[1, 64]
+%idx: i64[1, 2]
+bound %w_gu: i8[4, 256, 32]
+bound %s_gu: e8m0[4, 256, 2]
+bound %w_dn: i8[4, 64, 64]
+bound %s_dn: e8m0[4, 64, 4]
+`+fp4GroupedDequantDSL("g_", "%w_gu", "%s_gu", "i8", "e8m0", "bf16", 4, 256, 64, 32)+`
+%wt_gu: bf16[4, 64, 256] = aten.transpose.int(%g_wd, 1, 2)
+%gu: bf16[8, 256] = aten._grouped_mm.default(%x_pre, %wt_gu, offs=%offs)
+%gate: bf16[8, 128], %up: bf16[8, 128] = aten.chunk.default(%gu, 2, -1)
+%act: bf16[8, 128] = aten.silu.default(%gate)
+%mid: bf16[8, 128] = aten.mul.Tensor(%act, %up)
+%mid_c: bf16[8, 128] = aten.contiguous.default(%mid)
+`+fp4GroupedDequantDSL("d_", "%w_dn", "%s_dn", "i8", "e8m0", "bf16", 4, 64, 128, 32)+`
+%wt_dn: bf16[4, 128, 64] = aten.transpose.int(%d_wd, 1, 2)
+%out: bf16[8, 64] = aten._grouped_mm.default(%mid_c, %wt_dn, offs=%offs)
+return %out`)
+		decode := parseATenGraph(t, `%step: i64[]
+%x_dec: bf16[1, 64]
+%idx: i64[1, 2]
+%w_gu: i8[4, 256, 32]
+%s_gu: e8m0[4, 256, 2]
+%w_dn: i8[4, 64, 64]
+%s_dn: e8m0[4, 64, 4]
+%step_next: i64[] = aten.add.Scalar(%step, 1)
+%fx: bf16[2, 64] = aten.repeat_interleave.self_int(%x_dec, 2, 0)
+%idx1d: i64[2] = aten.reshape.default(%idx, [-1])`+
+			fp4UnpackDSL("g_", "%w_gu", "%s_gu", "%idx1d", 2, 256, 64)+`
+%xu: bf16[2, 64, 1] = aten.unsqueeze.default(%fx, -1)
+%bm1: bf16[2, 256, 1] = aten.bmm.default(%g_wd, %xu)
+%gu: bf16[2, 256] = aten.squeeze.dim(%bm1, -1)
+%gate: bf16[2, 128], %up: bf16[2, 128] = aten.chunk.default(%gu, 2, -1)
+%act: bf16[2, 128] = aten.silu.default(%gate)
+%mid: bf16[2, 128] = aten.mul.Tensor(%act, %up)
+%mid3: bf16[1, 2, 128] = aten.view.default(%mid, [1, 2, 128])
+%midf: bf16[2, 128] = aten.reshape.default(%mid3, [2, 128])`+
+			fp4UnpackDSL("d_", "%w_dn", "%s_dn", "%idx1d", 2, 64, 128)+`
+%mu: bf16[2, 128, 1] = aten.unsqueeze.default(%midf, -1)
+%bm2: bf16[2, 64, 1] = aten.bmm.default(%d_wd, %mu)
+%dn2: bf16[2, 64] = aten.squeeze.dim(%bm2, -1)
+%dn3: bf16[1, 2, 64] = aten.view.default(%dn2, [1, 2, 64])
+%dec_out: bf16[1, 64] = aten.sum.dim_IntList(%dn3, [1])
+return %step_next, %dec_out`)
+
+		wlOut := uint32(len(prefill.GetSlotMeta()))
+		req := proto.CloneOf(prefill)
+		req.Ops = append(req.Ops, &pb.FunctionOp{UnpackOutputs: 2, WhileLoop: &pb.WhileLoopOp{
+			CarriedSlots: []uint32{0, 3}, InvariantSlots: []uint32{4, 5, 6, 7, 8},
+			Cond: &pb.FunctionSubgraph{
+				NumInputs: 7, SlotMeta: append(slices.Clone(decode.GetSlotMeta()[:7]), testSlotMeta("bool")),
+				Ops: []*pb.FunctionOp{{Op: "aten.lt.Scalar", Args: []*pb.OpArg{opSlotArg(0), intOpArg(2)}}}, OutputSlots: []uint32{7},
+			},
+			Body: &pb.FunctionSubgraph{NumInputs: 7, SlotMeta: decode.GetSlotMeta(), Ops: decode.GetOps(), OutputSlots: decode.GetOutputSlots()},
+		}})
+		req.SlotMeta = append(req.SlotMeta, proto.CloneOf(req.GetSlotMeta()[0]), proto.CloneOf(req.GetSlotMeta()[3]))
+		req.OutputSlots = []uint32{prefill.GetOutputSlots()[0], wlOut + 1}
+
+		got, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+		if ruleCount(summary, fp4GroupedMMRuleName) != 2 || ruleCount(summary, fp4IndexedMatvecRuleName) != 2 {
+			t.Fatalf("summary = %v, want %s=2 and %s=2", summary, fp4GroupedMMRuleName, fp4IndexedMatvecRuleName)
+		}
+		plan, err := ShardDefineFunctionTP(got, 4)
+		if err != nil {
+			t.Fatalf("ShardDefineFunctionTP failed: %v", err)
+		}
+		rank0Ops := plan.RankRequests[0].GetOps()
+		rank0Body := rank0Ops[len(rank0Ops)-1].GetWhileLoop().GetBody().GetOps()
+		if plan.ShardedBlocks != 2 || !hasOp(rank0Ops, fp4GroupedMMWorkerOp) || !hasOp(rank0Ops, TPAllReduceSumOp) ||
+			!hasOp(rank0Body, fp4IndexedMatvecWorkerOp) || !hasOp(rank0Body, TPAllReduceSumOp) {
+			t.Fatalf("unexpected TP plan: blocks=%d outerOps=%v", plan.ShardedBlocks, opNamesOf(plan.RankRequests[0]))
+		}
+		wantShapes := [][]int64{{4, 64, 32}, {4, 64, 2}, {4, 64, 16}, {4, 64, 1}}
+		for i, shape := range wantShapes {
+			if ws := plan.WeightShards[i]; !ws.Sharded || !slices.Equal(ws.RankShapes[0], shape) {
+				t.Fatalf("weight[%d] = %+v, want sharded shape %v", i, ws, shape)
+			}
+		}
+	})
+
+	t.Run("fail_closed_mutations_and_invalid_loops", func(t *testing.T) {
+		makeStepLoop := func(inMeta []*pb.SlotMeta, carried, inv []uint32) *pb.WhileLoopOp {
+			return &pb.WhileLoopOp{
+				CarriedSlots: carried, InvariantSlots: inv,
+				Cond: &pb.FunctionSubgraph{
+					NumInputs: 4, SlotMeta: append(slices.Clone(inMeta), testSlotMeta("bool")),
+					Ops: []*pb.FunctionOp{{Op: "aten.lt.Scalar", Args: []*pb.OpArg{opSlotArg(0), intOpArg(2)}}}, OutputSlots: []uint32{4},
+				},
+				Body: &pb.FunctionSubgraph{
+					NumInputs: 4, SlotMeta: append(slices.Clone(inMeta), testSlotMeta("int64")),
+					Ops: []*pb.FunctionOp{{Op: "aten.add.Scalar", Args: []*pb.OpArg{opSlotArg(0), intOpArg(1)}}}, OutputSlots: []uint32{4},
+				},
+			}
+		}
+		buildLoopReq := func(mutate func(*pb.DefineFunctionRequest, *pb.WhileLoopOp)) *pb.DefineFunctionRequest {
+			base := parseATenGraph(t, `%step: i64[]
+%x: bf16[16, 64]
+%w: i8[8, 16, 32]
+%s: e8m0[8, 16, 2]
+%offs: i32[8]
+%idx: i64[1]
+`+fp4GroupedDequantDSL("p_", "%w", "%s", "i8", "e8m0", "bf16", 8, 16, 64, 32)+`
+%wt: bf16[8, 64, 16] = aten.transpose.int(%p_wd, 1, 2)
+%out: bf16[16, 16] = aten._grouped_mm.default(%x, %wt, offs=%offs)
+return %out`)
+			inMeta := []*pb.SlotMeta{base.GetSlotMeta()[0], base.GetSlotMeta()[2], base.GetSlotMeta()[3], base.GetSlotMeta()[5]}
+			wl := makeStepLoop(inMeta, []uint32{0}, []uint32{2, 3, 5})
+			wlOut := uint32(len(base.GetSlotMeta()))
+			base.Ops = append(base.Ops, &pb.FunctionOp{UnpackOutputs: 1, WhileLoop: wl})
+			base.SlotMeta = append(base.SlotMeta, testSlotMeta("int64"))
+			base.OutputSlots = []uint32{base.GetOutputSlots()[0], wlOut}
+			if mutate != nil {
+				mutate(base, wl)
+			}
+			return base
+		}
+		if got, sum := rewriteDefineFunctionForDevice(buildLoopReq(nil), "cuda:0"); ruleCount(sum, fp4GroupedMMRuleName) != 1 || !hasOp(got.GetOps(), fp4GroupedMMWorkerOp) {
+			t.Fatalf("baseline read-only loop failed to fuse: summary=%v", sum)
+		}
+		cases := []struct {
+			name   string
+			mutate func(*pb.DefineFunctionRequest, *pb.WhileLoopOp)
+		}{
+			{"body_index_copy_mutates_weight", func(_ *pb.DefineFunctionRequest, wl *pb.WhileLoopOp) {
+				wl.Body.Ops = append(wl.Body.Ops, &pb.FunctionOp{Op: "aten.index_copy_.default", Args: []*pb.OpArg{opSlotArg(1), intOpArg(0), opSlotArg(3), opSlotArg(1)}})
+				wl.Body.SlotMeta = append(wl.Body.SlotMeta, proto.CloneOf(wl.Body.SlotMeta[1]))
+			}},
+			{"body_scatter_add_mutates_scale", func(_ *pb.DefineFunctionRequest, wl *pb.WhileLoopOp) {
+				wl.Body.Ops = append(wl.Body.Ops, &pb.FunctionOp{Op: "aten.scatter_add_.default", Args: []*pb.OpArg{opSlotArg(2), intOpArg(0), opSlotArg(3), opSlotArg(2)}})
+				wl.Body.SlotMeta = append(wl.Body.SlotMeta, proto.CloneOf(wl.Body.SlotMeta[2]))
+			}},
+			{"weight_as_carried_slot", func(req *pb.DefineFunctionRequest, wl *pb.WhileLoopOp) {
+				wl.CarriedSlots, wl.InvariantSlots, wl.Body.OutputSlots = []uint32{0, 2}, []uint32{3, 5}, []uint32{4, 1}
+				req.Ops[len(req.Ops)-1].UnpackOutputs = 2
+				req.SlotMeta = append(req.SlotMeta, proto.CloneOf(req.SlotMeta[2]))
+			}},
+			{"cond_mutates_weight", func(_ *pb.DefineFunctionRequest, wl *pb.WhileLoopOp) {
+				wl.Cond.Ops = append(wl.Cond.Ops, &pb.FunctionOp{Op: "aten.zero_.default", Args: []*pb.OpArg{opSlotArg(1)}})
+				wl.Cond.SlotMeta = append(wl.Cond.SlotMeta, proto.CloneOf(wl.Cond.SlotMeta[1]))
+			}},
+			{"body_returns_invariant_alias", func(_ *pb.DefineFunctionRequest, wl *pb.WhileLoopOp) {
+				wl.Body.Ops = append(wl.Body.Ops, &pb.FunctionOp{Op: "aten.alias.default", Args: []*pb.OpArg{opSlotArg(1)}})
+				wl.Body.SlotMeta = append(wl.Body.SlotMeta, proto.CloneOf(wl.Body.SlotMeta[1]))
+				wl.Body.OutputSlots = []uint32{5}
+			}},
+			{"invalid_body_missing_slot_meta", func(_ *pb.DefineFunctionRequest, wl *pb.WhileLoopOp) { wl.Body.SlotMeta = nil }},
+			{"nested_depth_exceeds_limit", func(_ *pb.DefineFunctionRequest, wl *pb.WhileLoopOp) {
+				for cur, i := wl, 0; i < maxSubgraphDepth; i++ {
+					next := makeStepLoop(cur.Body.SlotMeta[:4], []uint32{0}, []uint32{1, 2, 3})
+					cur.Body.Ops, cur = []*pb.FunctionOp{{UnpackOutputs: 1, WhileLoop: next}}, next
+				}
+			}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got, sum := rewriteDefineFunctionForDevice(buildLoopReq(tc.mutate), "cuda:0"); ruleCount(sum, fp4GroupedMMRuleName) != 0 || hasOp(got.GetOps(), fp4GroupedMMWorkerOp) {
+					t.Fatalf("%s unexpectedly fused %s: summary=%v", tc.name, fp4GroupedMMRuleName, sum)
+				}
+			})
+		}
+	})
+}
