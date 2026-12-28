@@ -75,6 +75,8 @@ var (
 type WeightShardSpec struct {
 	// Handle is the bound input tensor handle from DefineFunctionRequest.BoundInputHandles.
 	Handle uint64
+	// Dtype is the canonical PyTorch dtype name of the bound weight from SlotMeta.
+	Dtype string
 	// Sharded reports whether the weight is partitioned across ranks rather than replicated.
 	Sharded bool
 	// Dim is the partitioned tensor dimension when Sharded is true.
@@ -1919,14 +1921,22 @@ func buildWeightShardSpecs(g *ssaGraph, worldSize int, slotDim map[uint32]tpShar
 			return nil, fmt.Errorf("tp shard: bound handle %d has conflicting shard dims", h)
 		}
 		seen[h] = key
-		shape, rankShapes := slices.Clone(g.meta(slot).GetShape()), make([][]int64, worldSize)
+		meta := g.meta(slot)
+		shape, rankShapes := slices.Clone(meta.GetShape()), make([][]int64, worldSize)
 		if sharded {
 			shape[sd.dim] /= int64(worldSize)
 		}
 		for r := range worldSize {
 			rankShapes[r] = slices.Clone(shape)
 		}
-		specs[i] = WeightShardSpec{Handle: h, Sharded: sharded, Dim: sd.dim, SplitHalves: sd.splitHalves, RankShapes: rankShapes}
+		specs[i] = WeightShardSpec{
+			Handle:      h,
+			Dtype:       canonicalDtype(meta.GetDtype()),
+			Sharded:     sharded,
+			Dim:         sd.dim,
+			SplitHalves: sd.splitHalves,
+			RankShapes:  rankShapes,
+		}
 	}
 	return specs, nil
 }
