@@ -227,6 +227,26 @@ class TestWorkerCodec(unittest.TestCase):
         self.assertEqual(res_tuple.sequence_val.items[0].WhichOneof("kind"), "tensor")
         self.assertEqual(res_tuple.sequence_val.items[1].float_val, 3.5)
 
+    def test_decode_arg_remaps_same_type_device_val(self) -> None:
+        session = worker_server._Session(session_id="s-cuda", device=torch.device("cuda", 2))  # pyright: ignore[reportPrivateUsage]
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "current_device", return_value=0),
+            mock.patch.object(torch.cuda, "device_count", return_value=4),
+        ):
+            for raw_dev, want_dev in (
+                ("", torch.device("cuda", 2)),
+                ("cuda", torch.device("cuda", 2)),
+                ("cuda:0", torch.device("cuda", 2)),
+                ("cpu", torch.device("cpu")),
+            ):
+                self.assertEqual(
+                    worker_server.decode_arg(worker_pb2.OpArg(device_val=raw_dev), session),
+                    want_dev,
+                )
+            with self.assertRaises(ValueError):
+                worker_server.decode_arg(worker_pb2.OpArg(device_val="cuda:9"), session)
+
     def test_non_cpu_cuda_read_only_aliasing(self) -> None:
         meta = torch.device("meta")
         session = worker_server._Session(session_id="s-meta", device=meta)  # pyright: ignore[reportPrivateUsage]
@@ -688,6 +708,39 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         self.stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=min_sess.session_id))
         self.stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=cuda_sess.session_id))
         self.stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=cpu_sess.session_id))
+
+    def test_create_session_preserves_default_device_index(self) -> None:
+        fake_props = types.SimpleNamespace(name="NVIDIA L4", major=8, minor=9, total_memory=24 * 1024**3)
+        srv, svc = worker_server.create_server(max_workers=2, device="cuda:2", keep_alive_s=0)
+        port = srv.add_insecure_port("127.0.0.1:0")
+        srv.start()
+        ch = grpc.insecure_channel(f"127.0.0.1:{port}")
+        try:
+            stub = worker_pb2_grpc.TensorWorkerStub(ch)
+            with (
+                mock.patch.object(torch.cuda, "is_available", return_value=True),
+                mock.patch.object(torch.cuda, "current_device", return_value=0),
+                mock.patch.object(torch.cuda, "device_count", return_value=4),
+                mock.patch.object(torch.cuda, "get_device_properties", return_value=fake_props),
+                mock.patch.object(torch.cuda, "mem_get_info", return_value=(16 * 1024**3, 24 * 1024**3)),
+                mock.patch.object(torch.cuda, "empty_cache"),
+            ):
+                for req_dev, want_dev in (
+                    ("cuda", "cuda:2"),
+                    ("CUDA", "cuda:2"),
+                    ("cpu", "cpu"),
+                    ("cuda:0", "cuda:0"),
+                ):
+                    resp = stub.CreateSession(worker_pb2.CreateSessionRequest(device=req_dev))
+                    self.assertEqual(resp.device, want_dev)
+                    stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=resp.session_id))
+                local_sid, local_dev = svc.open_session("cuda")
+                self.assertEqual(local_dev, torch.device("cuda", 2))
+                svc.close_session_local(local_sid)
+        finally:
+            ch.close()
+            srv.stop(grace=1)
+            svc.close()
 
     def test_idle_session_reaper(self) -> None:
         srv, svc = worker_server.create_server(device="cpu", keep_alive_s=1)
@@ -11450,6 +11503,29 @@ class TestWorkerServicerXLA(unittest.TestCase):
                 self.assertEqual(servicer.default_device, torch.device("xla", 0))
             finally:
                 servicer.close()
+
+            # PyTorch/XLA treats bare tpu/xla as aliases, before and after default resolution.
+            with mock.patch.dict(sys.modules, {"torch_tpu": None}):
+                tpu_srv = worker_server.TensorWorkerServicer(default_device="tpu:2", keep_alive_s=0)
+                try:
+                    sid1, dev1 = tpu_srv.open_session("xla")
+                    self.assertEqual(dev1, torch.device("xla", 2))
+                    tpu_srv.close_session_local(sid1)
+                    self.assertEqual(tpu_srv.default_device, torch.device("xla", 2))
+                    sid2, dev2 = tpu_srv.open_session("tpu")
+                    self.assertEqual(dev2, torch.device("xla", 2))
+                    tpu_srv.close_session_local(sid2)
+                finally:
+                    tpu_srv.close()
+
+            # When TorchTPU is available, tpu and xla remain distinct backends.
+            with mock.patch.dict(sys.modules, {"torch_tpu": types.ModuleType("torch_tpu")}):
+                tt_srv = worker_server.TensorWorkerServicer(default_device="tpu:2", keep_alive_s=0)
+                try:
+                    self.assertEqual(tt_srv._target_device_spec_locked("tpu"), "tpu:2")  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(tt_srv._target_device_spec_locked("xla"), "xla")  # pyright: ignore[reportPrivateUsage]
+                finally:
+                    tt_srv.close()
 
     def test_xla_session_step_barriers_over_grpc(self) -> None:
         sync_calls: list[bool] = []
