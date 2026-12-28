@@ -346,6 +346,22 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
             ("1x256->128 float32 bias", 1e-4),
             ("1x195->130 bias", 2e-2),
             ("1x37->17 bn=13 bk=17 bias", 2e-2),
+            ("1x5120->1536 bn=32 bk=32", 2e-2),
+            ("1x1536->2048 bn=32 bk=32 bias", 2e-2),
+            ("1x3072->5120 bn=32 bk=32 float16", 5e-3),
+            ("1x5120->576 bn=32 bk=32 bias", 2e-2),
+            ("1x576->5120 bn=32 bk=32", 2e-2),
+            ("1x576->576 bn=32 bk=32 float32 bias", 1e-4),
+            ("1x550->130 bn=32 bk=32 bias", 2e-2),
+            ("2x576->576 bn=32 bk=32 bias", 2e-2),
+            ("4x1536->576 bn=32 bk=32 float16 bias", 5e-3),
+            ("1x128->64 bn=128 bk=128 bias", 2e-2),
+            ("1x128->65 bn=13 bk=128 bias", 2e-2),
+            ("1x576->130 bn=128 bk=128 bias", 2e-2),
+            ("1x1536->256 bn=128 bk=128 float32", 1e-4),
+            ("4x512->130 bn=13 bk=32 bias", 2e-2),
+            ("1x512->64 bn=32 bk=17 bias", 2e-2),
+            ("5x576->128 bn=32 bk=32 bias", 2e-2),
             ("4x256->128", 2e-2),
             ("4x256->128 bias", 2e-2),
             ("8x512->256 float16 bias", 5e-3),
@@ -407,7 +423,13 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
         assert ref_impl is not None
         ops_mod: Any = ops
 
-        for shape in ("1x256->128", "1x195->130 bias", "32x256->128 bias"):
+        for shape in (
+            "1x256->128",
+            "1x195->130 bias",
+            "1x576->576 bn=32 bk=32 bias",
+            "2x1536->576 bn=32 bk=32",
+            "32x256->128 bias",
+        ):
             x, w, sc, bias, bn, bk = fp8_block_mod.inputs(shape, device="cuda", seed=29)
             mod = _FP8BlockLinearModule(w, sc, bias, bn, bk).eval()
             compiled = torch.compile(mod, mode="reduce-overhead")
