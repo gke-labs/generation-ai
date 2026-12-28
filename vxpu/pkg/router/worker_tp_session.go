@@ -507,16 +507,42 @@ func runSliceOps(ctx context.Context, ranks []TPRankSession, buildReq func(rank 
 	return handles, err
 }
 
+func materializeShardBatchOps(specs []WeightShardSpec, idxList, narrowPos []int, narrowHandles []uint64) []*pb.BatchOp {
+	ops := make([]*pb.BatchOp, len(idxList))
+	for k, idx := range idxList {
+		s := specs[idx]
+		p := narrowPos[k]
+		if s.SplitHalves {
+			ops[k] = &pb.BatchOp{Op: "aten.cat.default", Args: []*pb.OpArg{
+				{Kind: &pb.OpArg_SequenceVal{SequenceVal: &pb.OpArgList{Items: []*pb.OpArg{
+					{Kind: &pb.OpArg_TensorHandle{TensorHandle: narrowHandles[p]}},
+					{Kind: &pb.OpArg_TensorHandle{TensorHandle: narrowHandles[p+1]}},
+				}}}},
+				intOpArg(int64(s.Dim)),
+			}}
+			continue
+		}
+		// Materialize each narrow view into a contiguous standalone tensor so
+		// sharded weights avoid per-step copies and release unsharded storage.
+		ops[k] = &pb.BatchOp{
+			Op:   "aten.clone.default",
+			Args: []*pb.OpArg{{Kind: &pb.OpArg_TensorHandle{TensorHandle: narrowHandles[p]}}},
+			Kwargs: []*pb.NamedOpArg{{
+				Name:  "memory_format",
+				Value: &pb.OpArg{Kind: &pb.OpArg_MemoryFormatVal{MemoryFormatVal: "contiguous_format"}},
+			}},
+		}
+	}
+	return ops
+}
+
 func (g *TPSessionGroup) sliceBoundWeights(ctx context.Context, specs []WeightShardSpec, src [][]uint64) ([][]uint64, [][]uint64, error) {
-	opIdx, idxList := map[uint64]int{}, []int(nil)
-	narrowPos, splitList := []int(nil), []int(nil)
+	opIdx, idxList, narrowPos := map[uint64]int{}, []int(nil), []int(nil)
 	nextNarrow := 0
 	for i, s := range specs {
 		if _, ok := opIdx[s.Handle]; s.Sharded && !ok {
-			k := len(idxList)
-			opIdx[s.Handle], idxList, narrowPos = k, append(idxList, i), append(narrowPos, nextNarrow)
+			opIdx[s.Handle], idxList, narrowPos = len(idxList), append(idxList, i), append(narrowPos, nextNarrow)
 			if s.SplitHalves {
-				splitList = append(splitList, k)
 				nextNarrow += 2
 			} else {
 				nextNarrow++
@@ -537,48 +563,20 @@ func (g *TPSessionGroup) sliceBoundWeights(ctx context.Context, specs []WeightSh
 		g.freePartial(ctx, nil, narrowHandles)
 		return nil, nil, err
 	}
-	shards := narrowHandles
-	if len(splitList) > 0 {
-		catHandles, err := runSliceOps(ctx, g.ranks, func(r int, rs TPRankSession) *pb.RunOpsRequest {
-			ops := make([]*pb.BatchOp, len(splitList))
-			temps := make([]uint64, 0, len(splitList)*2)
-			for j, k := range splitList {
-				p := narrowPos[k]
-				hGate, hUp := narrowHandles[r][p], narrowHandles[r][p+1]
-				temps = append(temps, hGate, hUp)
-				ops[j] = &pb.BatchOp{Op: "aten.cat.default", Args: []*pb.OpArg{
-					{Kind: &pb.OpArg_SequenceVal{SequenceVal: &pb.OpArgList{Items: []*pb.OpArg{
-						{Kind: &pb.OpArg_TensorHandle{TensorHandle: hGate}},
-						{Kind: &pb.OpArg_TensorHandle{TensorHandle: hUp}},
-					}}}},
-					intOpArg(int64(specs[idxList[k]].Dim)),
-				}}
-			}
-			return &pb.RunOpsRequest{SessionId: rs.SessionID, Ops: ops, FreeHandles: temps}
-		})
-		if err != nil {
-			all := make([][]uint64, len(g.ranks))
-			for r := range g.ranks {
-				all[r] = slices.Concat(narrowHandles[r], catHandles[r])
-			}
-			g.freePartial(ctx, nil, all)
-			return nil, nil, err
+	shards, err := runSliceOps(ctx, g.ranks, func(r int, rs TPRankSession) *pb.RunOpsRequest {
+		return &pb.RunOpsRequest{
+			SessionId:   rs.SessionID,
+			Ops:         materializeShardBatchOps(specs, idxList, narrowPos, narrowHandles[r]),
+			FreeHandles: narrowHandles[r],
 		}
-		splitPos := make(map[int]int, len(splitList))
-		for j, k := range splitList {
-			splitPos[k] = j
-		}
-		shards = make([][]uint64, len(g.ranks))
+	})
+	if err != nil {
+		all := make([][]uint64, len(g.ranks))
 		for r := range g.ranks {
-			shards[r] = make([]uint64, len(idxList))
-			for k := range idxList {
-				if j, isSplit := splitPos[k]; isSplit {
-					shards[r][k] = catHandles[r][j]
-				} else {
-					shards[r][k] = narrowHandles[r][narrowPos[k]]
-				}
-			}
+			all[r] = slices.Concat(narrowHandles[r], shards[r])
 		}
+		g.freePartial(ctx, nil, all)
+		return nil, nil, err
 	}
 	for r := range g.ranks {
 		for i, s := range specs {
