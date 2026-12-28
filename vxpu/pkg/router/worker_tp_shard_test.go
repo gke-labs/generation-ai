@@ -348,6 +348,32 @@ func evalTPMultiRank(t *testing.T, reqs []*pb.DefineFunctionRequest, rankInputs 
 			}
 			continue
 		}
+		if op0.GetOp() == TPAllGatherOp {
+			s := op0.GetArgs()[0].GetValueSlot()
+			src0 := slots[0][s]
+			dim := len(src0.shape) - 1
+			if len(op0.GetArgs()) >= 2 {
+				var ok bool
+				if dim, ok = argNormDim(op0.GetArgs()[1], len(src0.shape)); !ok {
+					t.Fatalf("invalid %s dim arg %v", TPAllGatherOp, op0.GetArgs()[1])
+				}
+			}
+			outer, _ := shapeNumel(src0.shape[:dim])
+			inner, _ := shapeNumel(src0.shape[dim:])
+			outShape := slices.Clone(src0.shape)
+			outShape[dim] *= int64(len(slots))
+			outData := make([]float64, 0, int(outer*inner)*len(slots))
+			for o := range int(outer) {
+				off := o * int(inner)
+				for r := range slots {
+					outData = append(outData, slots[r][s].data[off:off+int(inner)]...)
+				}
+			}
+			for r := range slots {
+				slots[r] = append(slots[r], testTensor{shape: slices.Clone(outShape), data: slices.Clone(outData)})
+			}
+			continue
+		}
 		for r, req := range reqs {
 			op, args := req.GetOps()[opIdx], req.GetOps()[opIdx].GetArgs()
 			if op.GetOp() == "aten.chunk.default" {
@@ -395,6 +421,30 @@ func evalTPMultiRank(t *testing.T, reqs []*pb.DefineFunctionRequest, rankInputs 
 				out = evalFP8BlockLinear(slots[r][b[0].GetValueSlot()], slots[r][b[1].GetValueSlot()], slots[r][b[2].GetValueSlot()], bias, bn, bk)
 			case op.GetOp() == "aten.index_select.default":
 				out = evalIndexSelectDim0(slots[r][args[0].GetValueSlot()], slots[r][args[2].GetValueSlot()])
+			case op.GetOp() == "aten.embedding.default":
+				w, idx := slots[r][args[0].GetValueSlot()], slots[r][args[1].GetValueSlot()]
+				cols := int(w.shape[1])
+				buf := make([]float64, len(idx.data)*cols)
+				for i, id := range idx.data {
+					row := int(id)
+					copy(buf[i*cols:(i+1)*cols], w.data[row*cols:(row+1)*cols])
+				}
+				out = testTensor{shape: append(slices.Clone(idx.shape), w.shape[1]), data: buf}
+			case op.GetOp() == "aten.argmax.default":
+				src := slots[r][args[0].GetValueSlot()]
+				cols := int(src.shape[len(src.shape)-1])
+				rows := len(src.data) / cols
+				buf := make([]float64, rows)
+				for row := range rows {
+					bestIdx, bestVal := 0, src.data[row*cols]
+					for c := 1; c < cols; c++ {
+						if v := src.data[row*cols+c]; v > bestVal {
+							bestIdx, bestVal = c, v
+						}
+					}
+					buf[row] = float64(bestIdx)
+				}
+				out = testTensor{shape: slices.Clone(src.shape[:len(src.shape)-1]), data: buf}
 			case op.GetOp() == "aten.clamp.default" || op.GetOp() == "aten.clamp_min.default" || op.GetOp() == "aten.clamp_max.default":
 				out = evalClamp(op, slots[r][args[0].GetValueSlot()])
 			case op.GetOp() == "aten.to.dtype" || op.GetOp() == "aten._to_copy.default":
@@ -1517,4 +1567,201 @@ func TestShardDefineFunctionTP_FP8BlockLinear(t *testing.T) {
 			t.Errorf("bn1=%d bk2=%d: got err=%v, want substring %q", tc.bn1, tc.bk2, err, tc.wantErr)
 		}
 	}
+}
+
+func TestShardDefineFunctionTP_VocabParallelLMHead(t *testing.T) {
+	hasAG := func(ops []*pb.FunctionOp) bool {
+		return slices.ContainsFunc(ops, func(op *pb.FunctionOp) bool { return op.GetOp() == TPAllGatherOp })
+	}
+
+	t.Run("untied_lm_head_3d_reshape", func(t *testing.T) {
+		req := parseATenGraph(t, `%x: f32[6, 4]
+			bound %w_lm: f32[4096, 4]
+			%wt: f32[4, 4096] = aten.t.default(%w_lm)
+			%mm: f32[6, 4096] = aten.mm.default(%x, %wt)
+			%logits: f32[2, 3, 4096] = aten.view.default(%mm, [2, 3, 4096])
+			return %logits`)
+		inputs := makeGraphInputs(req)
+		for _, ws := range []int{2, 4} {
+			p := assertTPPlanEquiv(t, req, ws, inputs)
+			ops := opNamesOf(p.RankRequests[0])
+			agIdx := slices.Index(ops, TPAllGatherOp)
+			if p.ShardedBlocks != 1 || agIdx <= 0 || ops[agIdx-1] != "aten.mm.default" ||
+				!p.WeightShards[0].Sharded || p.WeightShards[0].Dim != 0 ||
+				!slices.Equal(p.WeightShards[0].RankShapes[0], []int64{int64(4096 / ws), 4}) {
+				t.Fatalf("ws=%d unexpected lm_head plan: blocks=%d ops=%v shard=%+v", ws, p.ShardedBlocks, ops, p.WeightShards[0])
+			}
+		}
+	})
+
+	t.Run("while_loop_decode_lm_head", func(t *testing.T) {
+		stepReq := parseATenGraph(t, `%tok: i64[2]
+			bound %w_emb: f32[4096, 4]
+			bound %w_lm: f32[4096, 4]
+			%emb: f32[2, 4] = aten.embedding.default(%w_emb, %tok)
+			%wt: f32[4, 4096] = aten.t.default(%w_lm)
+			%mm: f32[2, 4096] = aten.mm.default(%emb, %wt)
+			%logits: f32[2, 1, 4096] = aten.view.default(%mm, [2, 1, 4096])
+			%last: f32[2, 4096] = aten.select.int(%logits, 1, -1)
+			%f32: f32[2, 4096] = aten.to.dtype(%last, float32)
+			%next: i64[2] = aten.argmax.default(%f32, -1)
+			return %next`)
+		loopReq := wrapTPWhileLoop(stepReq, 2, true)
+		inputs := makeWhileLoopInputs(loopReq)
+		inputs[1] = testTensor{shape: []int64{2}, data: []float64{3, 7}}
+		p := assertTPPlanEquiv(t, loopReq, 4, inputs)
+		ops := p.RankRequests[0].GetOps()
+		bodyOps := ops[len(ops)-1].GetWhileLoop().GetBody().GetOps()
+		if p.ShardedBlocks != 2 || !hasAG(ops) || !hasAG(bodyOps) ||
+			p.WeightShards[0].Sharded || !p.WeightShards[1].Sharded || p.WeightShards[1].Dim != 0 {
+			t.Fatalf("unexpected while_loop lm_head plan: blocks=%d shards=%+v", p.ShardedBlocks, p.WeightShards)
+		}
+	})
+
+	t.Run("tied_embed_tokens_and_lm_head_skipped", func(t *testing.T) {
+		tiedOnly := parseATenGraph(t, `%ids: i64[2]
+			bound %w_emb: f32[4096, 4]
+			%emb: f32[2, 4] = aten.embedding.default(%w_emb, %ids)
+			%wt: f32[4, 4096] = aten.t.default(%w_emb)
+			%logits: f32[2, 4096] = aten.mm.default(%emb, %wt)
+			return %logits`)
+		if _, err := ShardDefineFunctionTP(tiedOnly, 2); err == nil {
+			t.Fatalf("expected tied embed_tokens/lm_head alone to be skipped")
+		}
+		tiedWithMLP := parseATenGraph(t, `%ids: i64[2]
+			bound %w_emb: f32[4096, 4]
+			bound %wu: f32[8, 4]
+			bound %wd: f32[4, 8]
+			%emb: f32[2, 4] = aten.embedding.default(%w_emb, %ids)
+			%wut: f32[4, 8] = aten.t.default(%wu)
+			%up: f32[2, 8] = aten.mm.default(%emb, %wut)
+			%act: f32[2, 8] = aten.silu.default(%up)
+			%wdt: f32[8, 4] = aten.t.default(%wd)
+			%h: f32[2, 4] = aten.mm.default(%act, %wdt)
+			%wt: f32[4, 4096] = aten.t.default(%w_emb)
+			%logits: f32[2, 4096] = aten.mm.default(%h, %wt)
+			return %logits`)
+		inputs := makeGraphInputs(tiedWithMLP)
+		inputs[0] = testTensor{shape: []int64{2}, data: []float64{5, 11}}
+		p := assertTPPlanEquiv(t, tiedWithMLP, 2, inputs)
+		if p.ShardedBlocks != 1 || hasAG(p.RankRequests[0].GetOps()) || p.WeightShards[0].Sharded || !p.WeightShards[1].Sharded {
+			t.Fatalf("tied weight unexpectedly sharded: blocks=%d shards=%+v", p.ShardedBlocks, p.WeightShards)
+		}
+	})
+
+	t.Run("tied_across_while_loop_boundary_preserves_mlp_sharding", func(t *testing.T) {
+		bodyMLPAndLM := parseATenGraph(t, `%x: f32[2, 4]
+			bound %w_emb: f32[4096, 4]
+			bound %wu: f32[8, 4]
+			bound %wd: f32[4, 8]
+			%wut: f32[4, 8] = aten.t.default(%wu)
+			%up: f32[2, 8] = aten.mm.default(%x, %wut)
+			%act: f32[2, 8] = aten.silu.default(%up)
+			%wdt: f32[8, 4] = aten.t.default(%wd)
+			%h: f32[2, 4] = aten.mm.default(%act, %wdt)
+			%wt: f32[4, 4096] = aten.t.default(%w_emb)
+			%mm: f32[2, 4096] = aten.mm.default(%h, %wt)
+			%tok: i64[2] = aten.argmax.default(%mm, -1)
+			return %h`)
+
+		// Case 1 & 2: outer embedding + body lm_head, via one shared slot or two slots sharing one handle.
+		for _, dupHandle := range []bool{false, true} {
+			req := wrapTPWhileLoop(bodyMLPAndLM, 2, false)
+			embSlot := uint32(2)
+			if dupHandle {
+				embSlot = uint32(len(req.GetSlotMeta()) - 2)
+				req.BoundInputHandles = append(req.BoundInputHandles, req.BoundInputHandles[0])
+				req.SlotMeta = slices.Insert(req.SlotMeta, int(embSlot), proto.CloneOf(req.SlotMeta[2]))
+				for _, op := range req.Ops {
+					visitOpValueSlots(op, func(s *uint32) bool {
+						if *s >= embSlot {
+							*s++
+						}
+						return true
+					})
+				}
+				req.OutputSlots[0]++
+			}
+			// Replace dynamic input 1 (%x) with %ids: i64[2] and compute %emb = embedding(%w_emb, %ids) before the loop.
+			req.SlotMeta[1] = &pb.SlotMeta{Shape: []int64{2}, Dtype: "int64"}
+			embOut := uint32(len(req.GetSlotMeta()) - 2)
+			wlOp := req.Ops[0]
+			wlOp.WhileLoop.CarriedSlots[1] = embOut
+			req.Ops = []*pb.FunctionOp{
+				{Op: "aten.embedding.default", Args: []*pb.OpArg{opSlotArg(embSlot), opSlotArg(1)}},
+				wlOp,
+			}
+			req.SlotMeta = slices.Insert(req.SlotMeta, int(embOut), &pb.SlotMeta{Shape: []int64{2, 4}, Dtype: "float32"})
+			req.OutputSlots[0]++
+
+			inputs := makeWhileLoopInputs(req)
+			inputs[1] = testTensor{shape: []int64{2}, data: []float64{3, 9}}
+			if dupHandle {
+				inputs[embSlot] = inputs[2]
+			}
+			p := assertTPPlanEquiv(t, req, 2, inputs)
+			bodyOps := p.RankRequests[0].GetOps()[1].GetWhileLoop().GetBody().GetOps()
+			if p.ShardedBlocks != 1 || hasAG(p.RankRequests[0].GetOps()) || hasAG(bodyOps) ||
+				p.WeightShards[0].Sharded || !p.WeightShards[1].Sharded || !p.WeightShards[2].Sharded ||
+				(dupHandle && p.WeightShards[3].Sharded) {
+				t.Fatalf("dupHandle=%v unexpected plan: blocks=%d shards=%+v", dupHandle, p.ShardedBlocks, p.WeightShards)
+			}
+		}
+
+		// Case 3: outer lm_head + body embedding on one shared bound slot.
+		bodyEmbAndMLP := parseATenGraph(t, `%x: f32[2, 4]
+			%ids: i64[2]
+			bound %w_emb: f32[4096, 4]
+			bound %wu: f32[8, 4]
+			bound %wd: f32[4, 8]
+			%emb: f32[2, 4] = aten.embedding.default(%w_emb, %ids)
+			%sum: f32[2, 4] = aten.add.Tensor(%x, %emb)
+			%wut: f32[4, 8] = aten.t.default(%wu)
+			%up: f32[2, 8] = aten.mm.default(%sum, %wut)
+			%act: f32[2, 8] = aten.silu.default(%up)
+			%wdt: f32[8, 4] = aten.t.default(%wd)
+			%h: f32[2, 4] = aten.mm.default(%act, %wdt)
+			return %h`)
+		outerLMReq := wrapTPWhileLoop(bodyEmbAndMLP, 2, false)
+		hOut := outerLMReq.OutputSlots[0]
+		wtOut := uint32(len(outerLMReq.SlotMeta))
+		outerLMReq.Ops = append(outerLMReq.Ops,
+			&pb.FunctionOp{Op: "aten.t.default", Args: []*pb.OpArg{opSlotArg(3)}},
+			&pb.FunctionOp{Op: "aten.mm.default", Args: []*pb.OpArg{opSlotArg(hOut), opSlotArg(wtOut)}},
+		)
+		outerLMReq.SlotMeta = append(outerLMReq.SlotMeta,
+			&pb.SlotMeta{Shape: []int64{4, 4096}, Dtype: "float32"},
+			&pb.SlotMeta{Shape: []int64{2, 4096}, Dtype: "float32"},
+		)
+		outerLMReq.OutputSlots = []uint32{wtOut + 1}
+		inputs := makeWhileLoopInputs(outerLMReq)
+		inputs[2] = testTensor{shape: []int64{2}, data: []float64{4, 12}}
+		p := assertTPPlanEquiv(t, outerLMReq, 2, inputs)
+		bodyOps := p.RankRequests[0].GetOps()[0].GetWhileLoop().GetBody().GetOps()
+		if p.ShardedBlocks != 1 || hasAG(p.RankRequests[0].GetOps()) || hasAG(bodyOps) ||
+			p.WeightShards[0].Sharded || !p.WeightShards[1].Sharded || !p.WeightShards[2].Sharded {
+			t.Fatalf("outer lm_head + body emb unexpected plan: blocks=%d shards=%+v", p.ShardedBlocks, p.WeightShards)
+		}
+	})
+
+	t.Run("small_and_non_divisible_outputs_skipped", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			v    int
+			ws   int
+		}{
+			{"small_gate_64", 64, 2},
+			{"below_threshold_2048", 2048, 2},
+			{"non_divisible_4098_ws4", 4098, 4},
+		} {
+			req := parseATenGraph(t, fmt.Sprintf(`%%x: f32[2, 4]
+				bound %%w: f32[%d, 4]
+				%%wt: f32[4, %d] = aten.t.default(%%w)
+				%%out: f32[2, %d] = aten.mm.default(%%x, %%wt)
+				return %%out`, tc.v, tc.v, tc.v))
+			if _, err := ShardDefineFunctionTP(req, tc.ws); err == nil {
+				t.Errorf("%s: expected output projection to be skipped, got nil error", tc.name)
+			}
+		}
+	})
 }
