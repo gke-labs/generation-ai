@@ -133,8 +133,8 @@ func matchSinkhornChain(g *ssaGraph, sm *ssaNode, combShape []int64) (*ssaNode, 
 		return nil, 0, 0, nil, false
 	}
 	addEps0 := g.uses(smOut)[0]
-	eps, ok := parseHCScalarOp(g, addEps0, "aten.add.Scalar", smOut, sm, combShape)
-	if !ok || eps < 0 {
+	addIn, eps, ok := parseHCScalarOp(g, addEps0, false, sm, combShape)
+	if !ok || addIn != smOut || eps < 0 {
 		return nil, 0, 0, nil, false
 	}
 	combNode, step0, ok := matchSinkhornNormStep(g, addEps0.outputs[0], sm, combShape, combRank-2, eps)
@@ -307,10 +307,10 @@ func matchSinkhornNormStep(g *ssaGraph, inSlot uint32, at *ssaNode, shape []int6
 		return nil, nil, false
 	}
 	addNode := g.uses(sumOut)[0]
-	eps, okEps := parseHCScalarOp(g, addNode, "aten.add.Scalar", sumOut, at, sumShape)
+	addIn, eps, okEps := parseHCScalarOp(g, addNode, false, at, sumShape)
 	denOut := addNode.outputs[0]
 	num, den, okDiv := parseHCDiv(divNode.op)
-	if !okEps || eps != wantEps || !slotPrivate(g, denOut) || !okDiv || num != inSlot || den != denOut || !metaMatches(g.meta(divNode.outputs[0]), shape, "float32") {
+	if !okEps || addIn != sumOut || eps != wantEps || !slotPrivate(g, denOut) || !okDiv || num != inSlot || den != denOut || !metaMatches(g.meta(divNode.outputs[0]), shape, "float32") {
 		return nil, nil, false
 	}
 	return divNode, []*ssaNode{sumNode, addNode, divNode}, true
@@ -332,9 +332,9 @@ func feedsSinkhornLikeStep(g *ssaGraph, slot uint32, at *ssaNode, shape []int64)
 }
 
 func findHCBranch(g *ssaGraph, combAff hcAffineMatch, at *ssaNode, mixShape, hcShape []int64, start, end int64, scaleIdx int, wantEps float64, isPost bool) (*ssaNode, []*ssaNode, bool) {
-	tailOp, wantVal := "aten.add.Scalar", wantEps
+	tailOps, wantVal := []string{"aten.add.Scalar", "aten.add.Tensor"}, wantEps
 	if isPost {
-		tailOp, wantVal = "aten.mul.Scalar", 2.0
+		tailOps, wantVal = []string{"aten.mul.Scalar", "aten.mul.Tensor"}, 2.0
 	}
 	for _, sel := range forwardHCUses(g, combAff.scaleSlot, at, true, "aten.select.int") {
 		if _, ok := parseHCScaleSelect(sel.op, scaleIdx); !ok {
@@ -350,10 +350,11 @@ func findHCBranch(g *ssaGraph, combAff hcAffineMatch, at *ssaNode, mixShape, hcS
 					if _, okS := bindOp(sig.op, "aten.sigmoid.default", 0, "self"); !okS || !metaMatches(g.meta(sig.outputs[0]), hcShape, "float32") {
 						continue
 					}
-					for _, out := range forwardHCUses(g, sig.outputs[0], at, false, tailOp) {
-						if inS, okIn := opSlot(out.op, 0, "self"); okIn {
-							if v, okV := parseHCScalarOp(g, out, tailOp, inS, at, hcShape); okV && v == wantVal {
-								return out, append(aff.matched, sig, out), true
+					for _, out := range forwardHCUses(g, sig.outputs[0], at, false, tailOps...) {
+						if inS, v, okV := parseHCScalarOp(g, out, isPost, at, hcShape); okV && v == wantVal {
+							base, al := g.stripTransparent(inS, out, peelAliases)
+							if base == sig.outputs[0] {
+								return out, slices.Concat(aff.matched, []*ssaNode{sig, out}, al), true
 							}
 						}
 					}
@@ -364,7 +365,7 @@ func findHCBranch(g *ssaGraph, combAff hcAffineMatch, at *ssaNode, mixShape, hcS
 	return nil, nil, false
 }
 
-func forwardHCUses(g *ssaGraph, start uint32, at *ssaNode, widen bool, opName string) []*ssaNode {
+func forwardHCUses(g *ssaGraph, start uint32, at *ssaNode, widen bool, opNames ...string) []*ssaNode {
 	queue, seen := []uint32{start}, map[uint32]bool{start: true}
 	var out []*ssaNode
 	for i := 0; i < len(queue); i++ {
@@ -373,7 +374,7 @@ func forwardHCUses(g *ssaGraph, start uint32, at *ssaNode, widen bool, opName st
 			if !g.noBarrierBetween(u, at) {
 				continue
 			}
-			if u.op.GetOp() == opName {
+			if slices.Contains(opNames, u.op.GetOp()) {
 				out = append(out, u)
 			}
 			if len(u.outputs) == 1 && !seen[u.outputs[0]] {
@@ -387,30 +388,41 @@ func forwardHCUses(g *ssaGraph, start uint32, at *ssaNode, widen bool, opName st
 	return out
 }
 
-func parseHCScalarOp(g *ssaGraph, node *ssaNode, opName string, wantSlot uint32, at *ssaNode, wantShape []int64) (float64, bool) {
+func parseHCScalarOp(g *ssaGraph, node *ssaNode, isMul bool, at *ssaNode, wantShape []int64) (uint32, float64, bool) {
 	if !g.noBarrierBetween(node, at) {
-		return 0, false
+		return 0, 0, false
 	}
-	params := []string{"self", "other"}
-	if opName == "aten.add.Scalar" {
-		params = append(params, "alpha")
+	opName := node.op.GetOp()
+	scalarOp, tensorOp, params := "aten.add.Scalar", "aten.add.Tensor", []string{"self", "other", "alpha"}
+	if isMul {
+		scalarOp, tensorOp, params = "aten.mul.Scalar", "aten.mul.Tensor", []string{"self", "other"}
+	}
+	if opName != scalarOp && opName != tensorOp {
+		return 0, 0, false
 	}
 	args, ok := bindOp(node.op, opName, 0, params...)
-	if !ok {
-		return 0, false
-	}
-	self, okS := argSlot(args[0])
-	val, okV := argFiniteFloat(args[1])
-	if !okS || self != wantSlot || !okV || !metaMatches(g.meta(node.outputs[0]), wantShape, "float32") {
-		return 0, false
+	if !ok || !metaMatches(g.meta(node.outputs[0]), wantShape, "float32") {
+		return 0, 0, false
 	}
 	if len(args) == 3 && !isNoneArg(args[2]) {
 		alpha, okA := argFiniteFloat(args[2])
 		if !okA || alpha != 1.0 {
-			return 0, false
+			return 0, 0, false
 		}
 	}
-	return val, true
+	if s, okS := argSlot(args[0]); okS {
+		if v, okV := argFiniteFloat(args[1]); okV {
+			return s, v, true
+		}
+	}
+	if opName == tensorOp {
+		if s, okS := argSlot(args[1]); okS {
+			if v, okV := argFiniteFloat(args[0]); okV {
+				return s, v, true
+			}
+		}
+	}
+	return 0, 0, false
 }
 
 func argFiniteFloat(a *pb.OpArg) (float64, bool) {

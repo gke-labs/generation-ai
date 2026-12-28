@@ -31,6 +31,10 @@ type hcSinkhornOpts struct {
 	eps, preEps, midIterEps, postScale                                   float64
 	inputDtype, arithDtype                                               string
 	useSoftmaxInt, useOpenSlices, keepdim                                bool
+	useTensorScalarOps, commutePostMul, postMulIntArg, aliasPostSig      bool
+	nonScalarSumAdd                                                      bool
+	addAlpha                                                             *pb.OpArg
+	mulKwargs                                                            []*pb.NamedOpArg
 	halfTail, skipPost, wrongPost, barrier, roundTripMix, roundTripSlice bool
 }
 
@@ -48,6 +52,17 @@ func appendHCSinkhornOps(b *fnGraphBuilder, mixesSlot, scaleSlot, baseSlot uint3
 	hcSh, combFlatSh := append(slices.Clone(o.lead), hc), append(slices.Clone(o.lead), hc*hc)
 	combSh := append(slices.Clone(o.lead), hc, hc)
 	colSh, rowSh := append(slices.Clone(o.lead), 1, hc), append(slices.Clone(o.lead), hc, 1)
+	addScalarOp, mulScalarOp := "aten.add.Scalar", "aten.mul.Scalar"
+	if o.useTensorScalarOps {
+		addScalarOp, mulScalarOp = "aten.add.Tensor", "aten.mul.Tensor"
+	}
+	scalarAdd := func(src uint32, val float64, sh []int64) uint32 {
+		op := &pb.FunctionOp{Op: addScalarOp, Args: []*pb.OpArg{slotArg(src), fltArg(val)}}
+		if o.addAlpha != nil {
+			op.Kwargs = []*pb.NamedOpArg{{Name: "alpha", Value: o.addAlpha}}
+		}
+		return b.addOp(op, testSlotMeta(dt, sh...))
+	}
 
 	cast := func(s uint32, targetDt string, sh []int64) uint32 {
 		return b.addOp(&pb.FunctionOp{
@@ -84,7 +99,7 @@ func appendHCSinkhornOps(b *fnGraphBuilder, mixesSlot, scaleSlot, baseSlot uint3
 	}
 
 	sigPre := b.addOp(&pb.FunctionOp{Op: "aten.sigmoid.default", Args: []*pb.OpArg{slotArg(affine(0, hc, 0, hcSh))}, ProvenanceId: 1}, testSlotMeta(dt, hcSh...))
-	preOut = b.addOp(&pb.FunctionOp{Op: "aten.add.Scalar", Args: []*pb.OpArg{slotArg(sigPre), fltArg(o.preEps)}}, testSlotMeta(dt, hcSh...))
+	preOut = scalarAdd(sigPre, o.preEps, hcSh)
 	postOut = preOut
 	if !o.skipPost {
 		pStart, pEnd := hc, 2*hc
@@ -92,7 +107,18 @@ func appendHCSinkhornOps(b *fnGraphBuilder, mixesSlot, scaleSlot, baseSlot uint3
 			pStart, pEnd = 0, hc
 		}
 		sigPost := b.addOp(&pb.FunctionOp{Op: "aten.sigmoid.default", Args: []*pb.OpArg{slotArg(affine(pStart, pEnd, 1, hcSh))}}, testSlotMeta(dt, hcSh...))
-		postOut = b.addOp(&pb.FunctionOp{Op: "aten.mul.Scalar", Args: []*pb.OpArg{slotArg(sigPost), fltArg(o.postScale)}}, testSlotMeta(dt, hcSh...))
+		if o.aliasPostSig {
+			sigPost = b.addOp(&pb.FunctionOp{Op: "aten.alias.default", Args: []*pb.OpArg{slotArg(sigPost)}}, testSlotMeta(dt, hcSh...))
+		}
+		scaleArg := fltArg(o.postScale)
+		if o.postMulIntArg {
+			scaleArg = intArg(int64(o.postScale))
+		}
+		mulArgs := []*pb.OpArg{slotArg(sigPost), scaleArg}
+		if o.commutePostMul {
+			mulArgs = []*pb.OpArg{scaleArg, slotArg(sigPost)}
+		}
+		postOut = b.addOp(&pb.FunctionOp{Op: mulScalarOp, Args: mulArgs, Kwargs: o.mulKwargs}, testSlotMeta(dt, hcSh...))
 	}
 
 	combView := b.addOp(&pb.FunctionOp{Op: "aten.view.default", Args: []*pb.OpArg{slotArg(affine(2*hc, w, 2, combFlatSh)), intSeqOpArg(combSh)}}, testSlotMeta(dt, combSh...))
@@ -100,13 +126,18 @@ func appendHCSinkhornOps(b *fnGraphBuilder, mixesSlot, scaleSlot, baseSlot uint3
 	if o.useSoftmaxInt {
 		smOp = &pb.FunctionOp{Op: "aten.softmax.int", Args: []*pb.OpArg{slotArg(combView), intArg(-1), noneArg()}, ProvenanceId: 2}
 	}
-	comb := b.addOp(&pb.FunctionOp{Op: "aten.add.Scalar", Args: []*pb.OpArg{slotArg(b.addOp(smOp, testSlotMeta(dt, combSh...))), fltArg(o.eps)}}, testSlotMeta(dt, combSh...))
+	comb := scalarAdd(b.addOp(smOp, testSlotMeta(dt, combSh...)), o.eps, combSh)
 	if o.barrier {
 		comb = b.addOp(&pb.FunctionOp{Op: "aten.add_.Scalar", Args: []*pb.OpArg{slotArg(comb), fltArg(0.0)}}, testSlotMeta(dt, combSh...))
 	}
 	normStep := func(cur uint32, dim int64, sumSh []int64, stepEps float64) uint32 {
 		sumOp := b.addOp(&pb.FunctionOp{Op: "aten.sum.dim_IntList", Args: []*pb.OpArg{slotArg(cur), seqArg(intArg(dim)), boolArg(o.keepdim)}}, testSlotMeta(dt, sumSh...))
-		den := b.addOp(&pb.FunctionOp{Op: "aten.add.Scalar", Args: []*pb.OpArg{slotArg(sumOp), fltArg(stepEps)}}, testSlotMeta(dt, sumSh...))
+		var den uint32
+		if o.nonScalarSumAdd {
+			den = b.addOp(&pb.FunctionOp{Op: "aten.add.Tensor", Args: []*pb.OpArg{slotArg(sumOp), slotArg(sumOp)}}, testSlotMeta(dt, sumSh...))
+		} else {
+			den = scalarAdd(sumOp, stepEps, sumSh)
+		}
 		return b.addOp(&pb.FunctionOp{Op: "aten.div.Tensor", Args: []*pb.OpArg{slotArg(cur), slotArg(den)}}, testSlotMeta(dt, combSh...))
 	}
 	comb = normStep(comb, -2, colSh, o.eps)
@@ -146,6 +177,18 @@ func TestRewriteDefineFunction_HCSinkhorn(t *testing.T) {
 		{"deepseek_v41_hc4_iters20", func() hcSinkhornOpts {
 			o := defaultHCSinkhornOpts([]int64{2, 5}, 4, 20)
 			o.useOpenSlices = true
+			return o
+		}()},
+		{"deepseek_v41_tensor_scalar_overloads", func() hcSinkhornOpts {
+			o := defaultHCSinkhornOpts([]int64{1, 1}, 4, 20)
+			o.inputDtype, o.useOpenSlices, o.useTensorScalarOps = "bfloat16", true, true
+			return o
+		}()},
+		{"tensor_scalar_alpha1_commuted_int_and_alias", func() hcSinkhornOpts {
+			o := defaultHCSinkhornOpts([]int64{2, 3}, 4, 4)
+			o.useTensorScalarOps = true
+			o.addAlpha = intArg(1)
+			o.commutePostMul, o.postMulIntArg, o.aliasPostSig = true, true, true
 			return o
 		}()},
 		{"small_hc2_iters4", defaultHCSinkhornOpts([]int64{3}, 2, 4)},
@@ -249,6 +292,14 @@ func TestRewriteDefineFunction_HCSinkhornDeviceGatingAndNegatives(t *testing.T) 
 		{"wrong_post_slice", func(o *hcSinkhornOpts) { o.wrongPost = true }},
 		{"wrong_scale_len", func(o *hcSinkhornOpts) { o.scaleLen = 4 }},
 		{"mutation_barrier_before_col_norm", func(o *hcSinkhornOpts) { o.barrier = true }},
+		{"tensor_add_non_unit_alpha", func(o *hcSinkhornOpts) { o.useTensorScalarOps, o.addAlpha = true, intArg(2) }},
+		{"tensor_add_non_scalar_other", func(o *hcSinkhornOpts) { o.useTensorScalarOps, o.nonScalarSumAdd = true, true }},
+		{"tensor_mul_extra_kwarg", func(o *hcSinkhornOpts) {
+			o.useTensorScalarOps = true
+			o.mulKwargs = []*pb.NamedOpArg{{Name: "alpha", Value: intArg(1)}}
+		}},
+		{"tensor_mul_nan_scalar", func(o *hcSinkhornOpts) { o.useTensorScalarOps, o.postScale = true, math.NaN() }},
+		{"scalar_mul_commuted_rejected", func(o *hcSinkhornOpts) { o.commutePostMul = true }},
 	}
 	for _, tc := range negCases {
 		t.Run(tc.name, func(t *testing.T) {
