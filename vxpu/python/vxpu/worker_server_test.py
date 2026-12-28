@@ -5934,6 +5934,129 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         self.assertEqual(spec_wl.static_carry_slots, frozenset({2}))
         spec_fn.close()
 
+    def test_define_function_while_loop_bound_weight_views_static_cudagraph_inputs(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        sess = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
+
+        w = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
+        mut_w = torch.zeros((2, 2), dtype=torch.float32)
+        ro_w = torch.tensor([[5.0, 6.0], [7.0, 8.0]], dtype=torch.float32)
+        h_w = int(self._put_tensor(sid, w).handle)
+        h_mut = int(self._put_tensor(sid, mut_w).handle)
+        h_ro = int(sess.store_tensor(ro_w, read_only=True).handle)
+
+        # Dynamic: 0=step, 1=acc, 2=ro_w. Bound: 3=w, 4=mut_w.
+        # Pre-loop: 5=t(w), 6=transpose(w), 7=slice(6), 8=expand(5),
+        # 9=clone(w), 10=t(acc), 11=t(mut_w), 12=t(ro_w).
+        # Body: 0=step, 1=acc, 2=t(w), 3=slice(transpose(w)), 4=expand(t(w)),
+        # 5=clone(w), 6=t(acc), 7=t(mut_w), 8=t(ro_w), 9=mut_w (mutated).
+        cond = worker_pb2.FunctionSubgraph(
+            num_inputs=10,
+            ops=[op(op="aten.lt.Scalar", args=[arg(value_slot=0), arg(int_val=2)])],
+            output_slots=[10],
+        )
+        body = worker_pb2.FunctionSubgraph(
+            num_inputs=10,
+            ops=[
+                op(op="aten.add_.Tensor", args=[arg(value_slot=9), arg(value_slot=2)]),
+                *(
+                    op(op="aten.add.Tensor", args=[arg(value_slot=1 if i == 2 else 8 + i), arg(value_slot=i)])
+                    for i in range(2, 9)
+                ),
+                op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+            ],
+            output_slots=[18, 17],
+        )
+        shape_2x2 = arg(sequence_val=worker_pb2.OpArgList(items=[arg(int_val=2), arg(int_val=2)]))
+        req = worker_pb2.DefineFunctionRequest(
+            session_id=sid,
+            name="licm_bound_views_while",
+            num_inputs=3,
+            bound_input_handles=[h_w, h_mut],
+            compile=True,
+            compile_mode="reduce-overhead",
+            ops=[
+                op(op="aten.t.default", args=[arg(value_slot=3)]),
+                op(op="aten.transpose.int", args=[arg(value_slot=3), arg(int_val=0), arg(int_val=1)]),
+                op(op="aten.slice.Tensor", args=[arg(value_slot=6), arg(int_val=0), arg(int_val=0), arg(int_val=2), arg(int_val=1)]),
+                op(op="aten.expand.default", args=[arg(value_slot=5), shape_2x2]),
+                op(op="aten.clone.default", args=[arg(value_slot=3)]),
+                op(op="aten.t.default", args=[arg(value_slot=1)]),
+                op(op="aten.t.default", args=[arg(value_slot=4)]),
+                op(op="aten.t.default", args=[arg(value_slot=2)]),
+                op(
+                    while_loop=worker_pb2.WhileLoopOp(
+                        cond=cond,
+                        body=body,
+                        carried_slots=[0, 1],
+                        invariant_slots=[5, 7, 8, 9, 10, 11, 12, 4],
+                    ),
+                    unpack_outputs=2,
+                ),
+            ],
+            output_slots=[13, 14],
+        )
+
+        # w feeds > _MAX_FOLD_SOURCE_MULTIPLICITY boundary ops, so pre-loop ops stay
+        # unfolded and each CallFunction creates fresh aten.t views sharing w's storage.
+        observed_static: list[list[object]] = []
+        observed_w_views: list[tuple[int, int]] = []
+        compile_count = 0
+
+        def _spy_compile(mod: torch.nn.Module, **_kwargs: object) -> Callable[..., object]:
+            nonlocal compile_count
+            is_body = compile_count == 1
+            compile_count += 1
+
+            def _wrapped(*args: torch.Tensor) -> object:
+                if is_body:
+                    snap: list[object] = [
+                        getattr(t, "_dynamo_static_input_type", None) for t in args
+                    ]
+                    observed_static.append(snap)
+                    observed_w_views.append((id(args[2]), args[2].data_ptr()))
+                return mod(*args)
+
+            return _wrapped
+
+        def _use_cg(_dev: torch.device, mode: str) -> bool:
+            return mode == "reduce-overhead"
+
+        with (
+            mock.patch.object(worker_server, "_uses_inductor_cudagraphs", side_effect=_use_cg),
+            mock.patch.object(torch, "compile", side_effect=_spy_compile),
+            mock.patch.object(torch.compiler, "cudagraph_mark_step_begin"),
+        ):
+            fn_h = int(self.stub.DefineFunction(req).handle)
+            fn = sess.functions[fn_h]
+            assert isinstance(fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+            self.assertIsNone(fn.fold_plan)
+            wl = fn.ops[-1].while_loop
+            assert wl is not None
+            self.assertEqual(wl.body.static_input_slots, frozenset({2, 3, 4, 9}))
+            self.assertEqual(wl.body.dynamic_input_slots, frozenset({0, 1, 5, 6, 7, 8}))
+            for _ in range(2):
+                h_step = int(self._put_tensor(sid, torch.tensor(0, dtype=torch.int64)).handle)
+                h_acc = int(self._put_tensor(sid, torch.ones((2, 2), dtype=torch.float32)).handle)
+                self.stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid, handle=fn_h, input_handles=[h_step, h_acc, h_ro]
+                    )
+                )
+
+        # Slot 8 (t(ro_w)) is a pre-loop view of a non-bound input, so it remains in
+        # dynamic_input_slots, which takes precedence over read_only in _classify_cudagraph_static_inputs.
+        want_static = [
+            None, None, "unguarded", "unguarded", "unguarded",
+            None, None, None, None, "unguarded",
+        ]
+        self.assertEqual(observed_static, [want_static] * 4)
+        self.assertNotEqual(observed_w_views[0][0], observed_w_views[2][0])
+        self.assertEqual(observed_w_views[0][1], observed_w_views[2][1])
+        self.assertEqual(observed_w_views[0][1], sess.get_tensor(h_w).data_ptr())
+        torch.testing.assert_close(sess.get_tensor(h_mut), 4.0 * w.t())
+
     def test_persistent_xla_hlo_cache(self) -> None:
         events: list[tuple[object, ...]] = []
         init_calls: list[tuple[str, bool]] = []

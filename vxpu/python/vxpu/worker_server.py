@@ -1879,6 +1879,13 @@ _FOLDABLE_WEIGHT_PACK_OPS: frozenset[str] = frozenset({
     "type_as", "unbind", "unflatten", "unsqueeze", "view", "_unsafe_view",
 })
 _FOLDABLE_SEQUENCE_OPS: frozenset[str] = frozenset({"chunk", "split", "split_with_sizes", "unbind"})
+# Guaranteed zero-copy ATen view ops whose outputs always alias their self tensor's storage.
+_PURE_ALIASING_VIEW_OPS: frozenset[str] = frozenset({
+    "alias", "as_strided", "broadcast_to", "chunk", "detach", "diagonal",
+    "expand", "movedim", "narrow", "permute", "select", "slice", "split",
+    "split_with_sizes", "squeeze", "swapaxes", "swapdims", "t", "transpose",
+    "unbind", "unflatten", "unsqueeze", "view", "_unsafe_view",
+})
 _MAX_FOLD_SOURCE_MULTIPLICITY = 2
 _FoldSourceRef = tuple[weakref.ref[torch.Tensor], int, int]
 _FoldCache = tuple[
@@ -5597,6 +5604,28 @@ def _validate_provenance(
     )
 
 
+def _pure_aliasing_view_source_slot(
+    op: _CompiledOp,
+    used_slots: Sequence[int],
+    has_writes: bool,
+    traits: _OpTraits,
+) -> int | None:
+    """Returns the aliased source slot when op is a guaranteed zero-copy view."""
+    if has_writes or op.fn is None:
+        return None
+    parts = op.op_name.split(".")
+    if len(parts) < 2 or parts[0] != "aten" or parts[1] not in _PURE_ALIASING_VIEW_OPS:
+        return None
+    if parts[1] in _FOLDABLE_SEQUENCE_OPS and op.unpack_outputs == 0:
+        return None
+    if not traits.deterministic or traits.always_mutating or traits.mutates_all_inputs:
+        return None
+    src_slot = _view_self_slot(op)
+    if src_slot is None or not used_slots or any(s != src_slot for s in used_slots):
+        return None
+    return src_slot
+
+
 def _compile_while_loop_op(
     op_idx: int,
     op_proto: worker_pb2.FunctionOp,
@@ -5607,6 +5636,8 @@ def _compile_while_loop_op(
     compile_mode: str,
     parent_name: str,
     depth: int,
+    outer_static_sources: Mapping[int, int],
+    outer_slot_origins: Sequence[frozenset[int]],
 ) -> _CompiledOp:
     if op_proto.op or op_proto.args or op_proto.kwargs:
         raise ValueError(f"op[{op_idx}]: while_loop op must not set op, args, or kwargs")
@@ -5641,8 +5672,50 @@ def _compile_while_loop_op(
     expected_inputs = num_carried + len(invariant_slots)
     label = parent_name or "<unnamed>"
 
+    def _sub_static_inputs(outer_invs: Sequence[int], inv_offset: int) -> frozenset[int]:
+        return frozenset(
+            inv_offset + idx
+            for idx, s in enumerate(outer_invs)
+            if (outer_num_inputs <= s < outer_total_inputs) or s in outer_static_sources
+        )
+
+    def _assign_cudagraph_slots(
+        sub_fn: _CompiledFunction,
+        outer_invs: Sequence[int],
+        carried_outer: Sequence[int],
+        inv_offset: int,
+        carried_offset: int,
+    ) -> None:
+        sub_mutated = frozenset(sub_fn.mutates_input_slots)
+        mutated_origins: set[int] = set()
+        for slot_idx in sub_mutated:
+            if slot_idx >= inv_offset:
+                mutated_origins.update(outer_slot_origins[outer_invs[slot_idx - inv_offset]])
+            elif slot_idx >= carried_offset:
+                mutated_origins.update(outer_slot_origins[carried_outer[slot_idx - carried_offset]])
+        dynamic_slots = set(range(inv_offset))
+        static_slots: set[int] = set()
+        for offset, outer_slot in enumerate(outer_invs):
+            sub_slot = inv_offset + offset
+            root = outer_static_sources.get(outer_slot)
+            if outer_slot >= outer_total_inputs:
+                if root is not None and sub_slot not in sub_mutated and root not in mutated_origins:
+                    static_slots.add(sub_slot)
+                else:
+                    dynamic_slots.add(sub_slot)
+            elif outer_slot >= outer_num_inputs or (
+                root is not None and sub_slot not in sub_mutated and root not in mutated_origins
+            ):
+                static_slots.add(sub_slot)
+        sub_fn.dynamic_input_slots = frozenset(dynamic_slots) - sub_mutated
+        sub_fn.static_input_slots = frozenset(static_slots)
+
     def _compile_part(
-        role: str, sub: worker_pb2.FunctionSubgraph, expected_outputs: int, sub_mode: str
+        role: str,
+        sub: worker_pb2.FunctionSubgraph,
+        expected_outputs: int,
+        sub_mode: str,
+        part_static_inputs: frozenset[int] = frozenset(),
     ) -> _CompiledFunction:
         if int(sub.num_inputs) != expected_inputs:
             raise ValueError(
@@ -5664,6 +5737,7 @@ def _compile_while_loop_op(
                 device=device,
                 compile_mode=sub_mode,
                 depth=depth + 1,
+                static_inputs=part_static_inputs,
             )
         except ValueError as e:
             raise ValueError(f"op[{op_idx}] (while_loop.{role}): {e}") from e
@@ -5671,20 +5745,12 @@ def _compile_while_loop_op(
     cond_fn = _compile_part("cond", wl.cond, 1, _COMPILE_MODE_DEFAULT)
     if cond_fn.mutates_input_slots:
         raise ValueError(f"op[{op_idx}] (while_loop.cond): cond subgraph must not mutate inputs")
-    body_fn = _compile_part("body", wl.body, num_carried, compile_mode)
-    # Carried slots and invariants produced by pre-loop ops change addresses
-    # across iterations or calls, so keep them dynamic unless mutated in place.
-    # Bound outer session handles passed as invariants stay static immediately.
-    dynamic_slots = set(range(num_carried))
-    static_slots: set[int] = set()
-    for inv_idx, slot in enumerate(invariant_slots):
-        body_slot = num_carried + inv_idx
-        if slot >= outer_total_inputs:
-            dynamic_slots.add(body_slot)
-        elif slot >= outer_num_inputs:
-            static_slots.add(body_slot)
-    body_fn.dynamic_input_slots = frozenset(dynamic_slots) - frozenset(body_fn.mutates_input_slots)
-    body_fn.static_input_slots = frozenset(static_slots)
+    body_fn = _compile_part(
+        "body", wl.body, num_carried, compile_mode, _sub_static_inputs(invariant_slots, num_carried)
+    )
+    # Keep carried slots and non-view pre-loop invariants dynamic unless mutated in place.
+    # Bound outer handles and unmutated pure aliasing views of them keep static addresses.
+    _assign_cudagraph_slots(body_fn, invariant_slots, carried_slots, num_carried, 0)
 
     compiled_spec: speculative_loop.CompiledWhileLoopSpeculation[_DeferredCudagraphSnapshots] | None = None
     if wl.HasField("speculation"):
@@ -5749,6 +5815,9 @@ def _compile_while_loop_op(
                 f"op[{op_idx}] (while_loop.speculation.verify_body): expected "
                 f"{expected_verify_outputs} output_slots, got {len(vb.output_slots)}"
             )
+        verify_outer_slots = tuple(invariant_slots[i] for i in verify_invs)
+        verify_carried_outer = tuple(carried_slots[i] for i in verify_carried)
+        verify_slot_offset = 2 + len(verify_carried)
         try:
             verify_fn = _compile_subgraph(
                 name=f"{label}.while_verify_{op_idx}",
@@ -5759,20 +5828,13 @@ def _compile_while_loop_op(
                 device=device,
                 compile_mode=compile_mode,
                 depth=depth + 1,
+                static_inputs=_sub_static_inputs(verify_outer_slots, verify_slot_offset),
             )
         except ValueError as e:
             raise ValueError(f"op[{op_idx}] (while_loop.speculation.verify_body): {e}") from e
-        v_dyn = set(range(2 + len(verify_carried)))
-        v_static: set[int] = set()
-        for v_offset, inv_idx in enumerate(verify_invs):
-            v_slot = 2 + len(verify_carried) + v_offset
-            outer_slot = invariant_slots[inv_idx]
-            if outer_slot >= outer_total_inputs:
-                v_dyn.add(v_slot)
-            elif outer_slot >= outer_num_inputs:
-                v_static.add(v_slot)
-        verify_fn.dynamic_input_slots = frozenset(v_dyn) - frozenset(verify_fn.mutates_input_slots)
-        verify_fn.static_input_slots = frozenset(v_static)
+        _assign_cudagraph_slots(
+            verify_fn, verify_outer_slots, verify_carried_outer, verify_slot_offset, 2
+        )
 
         guard_fn: _CompiledFunction | None = None
         if sp.HasField("sample_guard") and sp.sample_guard.output_slots:
@@ -6257,6 +6319,7 @@ def _compile_subgraph(
     compile_mode: str,
     bound_input_handles: tuple[int, ...] = (),
     depth: int = 0,
+    static_inputs: frozenset[int] = frozenset(),
 ) -> _CompiledFunction:
     if depth > _MAX_SUBGRAPH_DEPTH:
         raise ValueError(f"while_loop nesting depth exceeds maximum {_MAX_SUBGRAPH_DEPTH}")
@@ -6272,12 +6335,23 @@ def _compile_subgraph(
     alias_children: list[list[int]] = [[] for _ in range(total_inputs)]
     all_written_slots: set[int] = set()
     mutated_inputs: set[int] = set()
+    # Maps bound/static inputs and their pure aliasing views back to the root input slot.
+    static_view_sources: dict[int, int] = {s: s for s in range(num_inputs, total_inputs)}
+    for s in static_inputs:
+        if 0 <= s < total_inputs:
+            static_view_sources[s] = s
     all_ops_deterministic = True
     has_while_loop = False
 
     for op_idx, op_proto in enumerate(op_protos):
         if op_proto.HasField("while_loop"):
             has_while_loop = True
+            written_origins = {o for s in all_written_slots for o in slot_origins[s]}
+            active_static_sources = {
+                s: root
+                for s, root in static_view_sources.items()
+                if root not in written_origins
+            }
             op = _compile_while_loop_op(
                 op_idx,
                 op_proto,
@@ -6288,6 +6362,8 @@ def _compile_subgraph(
                 compile_mode,
                 name,
                 depth,
+                active_static_sources,
+                slot_origins,
             )
             op, num_slots, loop_det = _apply_while_loop_dataflow(
                 op_idx,
@@ -6415,6 +6491,10 @@ def _compile_subgraph(
                                         alias_children[src_slot].append(slot)
                                         matched.update(slot_origins[src_slot])
                     slot_origins.append(frozenset(matched) if matched else frozenset({slot}))
+        view_src = _pure_aliasing_view_source_slot(op, used_slots, bool(written_slots), traits)
+        if view_src is not None and (root := static_view_sources.get(view_src)) is not None:
+            for slot in range(op.output_start, op.output_start + produced):
+                static_view_sources[slot] = root
         num_slots += produced
         ops.append(op)
 
