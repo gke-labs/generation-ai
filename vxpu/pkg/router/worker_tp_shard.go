@@ -751,9 +751,10 @@ func traceTPBackwardBFS(
 		if !prod.pure {
 			return nil, nil
 		}
-		isChunk := prod.op.GetOp() == "aten.chunk.default" && prod.op.GetUnpackOutputs() == 2 && len(prod.outputs) == 2
+		isSplit2 := (prod.op.GetOp() == "aten.chunk.default" || prod.op.GetOp() == "aten.split.Tensor") &&
+			prod.op.GetUnpackOutputs() == 2 && len(prod.outputs) == 2
 		isUnbind := prod.op.GetOp() == "aten.unbind.int" && prod.op.GetUnpackOutputs() > 0 && len(prod.outputs) == int(prod.op.GetUnpackOutputs())
-		if !isChunk && !isUnbind && (prod.op.GetUnpackOutputs() != 0 || len(prod.outputs) != 1) {
+		if !isSplit2 && !isUnbind && (prod.op.GetUnpackOutputs() != 0 || len(prod.outputs) != 1) {
 			return nil, nil
 		}
 		matched, leafReps, err := onLeaf(prod, cur)
@@ -764,7 +765,7 @@ func traceTPBackwardBFS(
 			blockNodes[prod.idx], repInputs, leaves = true, append(repInputs, leafReps...), leaves+1
 			continue
 		}
-		if isChunk || isUnbind {
+		if isSplit2 || isUnbind {
 			for _, other := range prod.outputs {
 				if other == cur.slot {
 					continue
@@ -921,8 +922,8 @@ func stepTPBackward(g *ssaGraph, n *ssaNode, sd tpShardDim, worldSize int) ([]tp
 		if src, ok := parsePureCast(n.op); ok && len(n.inputs) == 1 && sameValidShape(g.meta(src), g.meta(n.outputs[0]), false) {
 			return []tpSlotDim{{src, sd}}, nil, nil
 		}
-	case op == "aten.chunk.default":
-		return stepTPChunk(g, n, sd, worldSize)
+	case op == "aten.chunk.default" || op == "aten.split.Tensor":
+		return stepTPChunkOrSplit(g, n, sd, worldSize)
 	case op == "aten.add.Tensor" || op == "aten.sub.Tensor" || op == "aten.mul.Tensor" || op == "aten.div.Tensor" ||
 		op == "aten.maximum.default" || op == "aten.masked_fill.Scalar" || op == "aten.masked_fill.Tensor" || op == "aten.where.self":
 		return stepTPBroadcast(g, n, outS, sd)
@@ -1127,17 +1128,22 @@ func stepTPSoftmax(g *ssaGraph, n *ssaNode, outS []int64, sd tpShardDim) ([]tpSl
 	return []tpSlotDim{{src, sd}}, nil, nil
 }
 
-func stepTPChunk(g *ssaGraph, n *ssaNode, sd tpShardDim, worldSize int) ([]tpSlotDim, []uint32, error) {
+func stepTPChunkOrSplit(g *ssaGraph, n *ssaNode, sd tpShardDim, worldSize int) ([]tpSlotDim, []uint32, error) {
 	if sd.splitHalves || n.op.GetUnpackOutputs() != 2 || len(n.outputs) != 2 {
 		return nil, nil, nil
 	}
-	b, ok := bindOp(n.op, "aten.chunk.default", 2, "self", "chunks", "dim")
+	op := n.op.GetOp()
+	sizeParam := "chunks"
+	if op == "aten.split.Tensor" {
+		sizeParam = "split_size"
+	}
+	b, ok := bindOp(n.op, op, 2, "self", sizeParam, "dim")
 	if !ok {
 		return nil, nil, nil
 	}
 	src, okS := argSlot(b[0])
-	chunks, okC := argInt(b[1])
-	if !okS || !okC || chunks != 2 {
+	sizeArg, okSz := argInt(b[1])
+	if !okS || !okSz {
 		return nil, nil, nil
 	}
 	sm, om0, om1 := g.meta(src), g.meta(n.outputs[0]), g.meta(n.outputs[1])
@@ -1145,20 +1151,27 @@ func stepTPChunk(g *ssaGraph, n *ssaNode, sd tpShardDim, worldSize int) ([]tpSlo
 		return nil, nil, nil
 	}
 	srcS, outS := sm.GetShape(), om0.GetShape()
-	chunkDim, okD := optNormDim(b[2], len(srcS))
-	if !okD || chunkDim != sd.dim || outS[chunkDim] <= 0 || outS[chunkDim]%int64(worldSize) != 0 {
+	splitDim, okD := optNormDim(b[2], len(srcS))
+	if !okD || splitDim != sd.dim || outS[splitDim] <= 0 || outS[splitDim]%int64(worldSize) != 0 {
+		return nil, nil, nil
+	}
+	if op == "aten.chunk.default" {
+		if sizeArg != 2 {
+			return nil, nil, nil
+		}
+	} else if sizeArg != outS[splitDim] {
 		return nil, nil, nil
 	}
 	for d, s := range srcS {
-		if d == chunkDim {
-			if s != 2*outS[d] {
+		if d == splitDim {
+			if s%2 != 0 || s/2 != outS[d] {
 				return nil, nil, nil
 			}
 		} else if s != outS[d] {
 			return nil, nil, nil
 		}
 	}
-	return []tpSlotDim{{src, tpShardDim{dim: chunkDim, splitHalves: true}}}, nil, nil
+	return []tpSlotDim{{src, tpShardDim{dim: splitDim, splitHalves: true}}}, nil, nil
 }
 
 func stepTPBroadcast(g *ssaGraph, n *ssaNode, outS []int64, sd tpShardDim) ([]tpSlotDim, []uint32, error) {
@@ -1799,14 +1812,14 @@ func buildTPRankRequest(plan *tpGraphPlan, worldSize int, slotDim map[uint32]tpS
 			prov, outMeta := n.op.GetProvenanceId(), g.meta(n.outputs[0])
 			localMeta := proto.CloneOf(outMeta)
 			localMeta.Shape[1] /= int64(worldSize)
-			out := emit(cloneShardedOp(n, slotMap, slotDim, worldSize), localMeta)
+			out := emit(cloneShardedOp(g, n, slotMap, slotDim, worldSize), localMeta)
 			out = emit(&pb.FunctionOp{Op: TPAllGatherOp, Args: []*pb.OpArg{opSlotArg(out), intOpArg(-1)}, ProvenanceId: prov}, proto.CloneOf(outMeta))
 			slotMap[n.outputs[0]] = out
 			continue
 		}
 		if _, isRowMoE := plan.rowMoEs[i]; isRowMoE {
 			prov, outMeta := n.op.GetProvenanceId(), g.meta(n.outputs[0])
-			out := emit(cloneShardedOp(n, slotMap, slotDim, worldSize), proto.CloneOf(outMeta))
+			out := emit(cloneShardedOp(g, n, slotMap, slotDim, worldSize), proto.CloneOf(outMeta))
 			out = emit(&pb.FunctionOp{Op: TPAllReduceSumOp, Args: []*pb.OpArg{opSlotArg(out)}, ProvenanceId: prov}, proto.CloneOf(outMeta))
 			slotMap[n.outputs[0]] = out
 			continue
@@ -1823,7 +1836,7 @@ func buildTPRankRequest(plan *tpGraphPlan, worldSize int, slotDim map[uint32]tpS
 				return nil, err
 			}
 		} else {
-			op = cloneShardedOp(n, slotMap, slotDim, worldSize)
+			op = cloneShardedOp(g, n, slotMap, slotDim, worldSize)
 		}
 		start := emit(op, outs...)
 		for j, s := range n.outputs {
@@ -1868,10 +1881,15 @@ func buildTPWhileLoopOp(origOp *pb.FunctionOp, lp *tpLoopPlan, slotMap []uint32,
 	return cloned, nil
 }
 
-func cloneShardedOp(n *ssaNode, slotMap []uint32, slotDim map[uint32]tpShardDim, worldSize int) *pb.FunctionOp {
+func cloneShardedOp(g *ssaGraph, n *ssaNode, slotMap []uint32, slotDim map[uint32]tpShardDim, worldSize int) *pb.FunctionOp {
 	cloned := proto.CloneOf(n.op)
 	visitOpValueSlots(cloned, func(s *uint32) bool { *s = slotMap[*s]; return true })
-	if sd, ok := slotDim[n.outputs[0]]; ok && (tpViewOps[cloned.GetOp()] || cloned.GetOp() == "aten.expand.default") {
+	sd, ok := slotDim[n.outputs[0]]
+	if !ok {
+		return cloned
+	}
+	switch {
+	case tpViewOps[cloned.GetOp()] || cloned.GetOp() == "aten.expand.default":
 		var sizeArg *pb.OpArg
 		if len(cloned.GetArgs()) >= 2 {
 			sizeArg = cloned.GetArgs()[1]
@@ -1886,6 +1904,20 @@ func cloneShardedOp(n *ssaNode, slotMap []uint32, slotDim map[uint32]tpShardDim,
 		if items := sizeArg.GetSequenceVal().GetItems(); sd.dim < len(items) {
 			if iv, ok := argInt(items[sd.dim]); ok && iv > 0 {
 				items[sd.dim] = intOpArg(iv / int64(worldSize))
+			}
+		}
+	case cloned.GetOp() == "aten.split.Tensor":
+		b, ok := bindOp(cloned, "aten.split.Tensor", 2, "self", "split_size", "dim")
+		if !ok {
+			return cloned
+		}
+		m := g.meta(n.outputs[0])
+		if m == nil {
+			return cloned
+		}
+		if splitDim, okD := optNormDim(b[2], len(m.GetShape())); okD && splitDim == sd.dim {
+			if iv, okI := argInt(b[1]); okI && iv > 0 && iv%int64(worldSize) == 0 {
+				b[1].Kind = &pb.OpArg_IntVal{IntVal: iv / int64(worldSize)}
 			}
 		}
 	}
