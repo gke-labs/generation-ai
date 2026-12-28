@@ -172,7 +172,7 @@ func ShardDefineFunctionTP(req *pb.DefineFunctionRequest, worldSize int) (*TPSha
 	if worldSize < 2 || req == nil {
 		return nil, fmt.Errorf("tp shard: requires world_size >= 2 and a non-nil request")
 	}
-	plan, err := analyzeTPGraph(req, nil, worldSize, 0)
+	plan, err := analyzeTPGraph(req, nil, nil, worldSize, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -198,7 +198,7 @@ func ShardDefineFunctionTP(req *pb.DefineFunctionRequest, worldSize int) (*TPSha
 	return &TPShardedPlan{WorldSize: worldSize, RankRequests: ranks, WeightShards: specs, ShardedBlocks: plan.blocks}, nil
 }
 
-func analyzeTPGraph(req *pb.DefineFunctionRequest, boundInputs map[uint32]uint64, worldSize, depth int) (*tpGraphPlan, error) {
+func analyzeTPGraph(req *pb.DefineFunctionRequest, boundInputs map[uint32]uint64, blocked map[uint32]error, worldSize, depth int) (*tpGraphPlan, error) {
 	if depth > maxSubgraphDepth {
 		return nil, fmt.Errorf("tp shard: while_loop nesting exceeds %d", maxSubgraphDepth)
 	}
@@ -216,6 +216,51 @@ func analyzeTPGraph(req *pb.DefineFunctionRequest, boundInputs map[uint32]uint64
 			return nil, fmt.Errorf("tp shard: invalid while_loop bound weight provenance")
 		}
 	}
+	localBlocked := maps.Clone(blocked)
+	if localBlocked == nil {
+		localBlocked = map[uint32]error{}
+	}
+	var firstConflict error
+	for {
+		plan, conflicts, err := analyzeTPGraphOnce(g, hasLoop, outerBound, localBlocked, worldSize, depth)
+		if err != nil {
+			return nil, err
+		}
+		if len(conflicts) == 0 {
+			if plan.blocks == 0 && plan.lastErr == nil && firstConflict != nil {
+				plan.lastErr = firstConflict
+			}
+			return plan, nil
+		}
+		conflictSlots := make([]uint32, 0, len(conflicts))
+		for s := range conflicts {
+			conflictSlots = append(conflictSlots, s)
+		}
+		slices.Sort(conflictSlots)
+		added := false
+		for _, s := range conflictSlots {
+			cerr := conflicts[s]
+			if firstConflict == nil {
+				firstConflict = cerr
+			}
+			if localBlocked[s] == nil {
+				localBlocked[s], added = cerr, true
+			}
+			if h := g.boundInputs[s]; h != 0 {
+				for s2, h2 := range g.boundInputs {
+					if h2 == h && localBlocked[s2] == nil {
+						localBlocked[s2], added = cerr, true
+					}
+				}
+			}
+		}
+		if !added {
+			return nil, firstConflict
+		}
+	}
+}
+
+func analyzeTPGraphOnce(g *ssaGraph, hasLoop bool, outerBound *outerBoundProvenance, blocked map[uint32]error, worldSize, depth int) (*tpGraphPlan, map[uint32]error, error) {
 	plan := &tpGraphPlan{
 		g: g, slotDim: map[uint32]tpShardDim{}, rowLinears: map[int]tpLinear{}, gatherLinears: map[int]tpLinear{},
 		rowMoEs: map[int]tpMoEProj{}, loopPlans: map[int]*tpLoopPlan{}, weightUses: map[uint32]map[int]bool{},
@@ -233,6 +278,10 @@ func analyzeTPGraph(req *pb.DefineFunctionRequest, boundInputs map[uint32]uint64
 					plan.lastErr = err
 				}
 				if err == nil && len(blockCols) > 0 {
+					if bErr := blockedLinearError(blocked, blockSlots, rl, blockCols); bErr != nil {
+						plan.lastErr = bErr
+						continue
+					}
 					commitTPWeights(g, plan.slotDim, plan.weightUses, blockSlots, rl, blockCols)
 					plan.rowLinears[i], plan.blocks = rl, plan.blocks+1
 					for ci := range blockCols {
@@ -254,6 +303,10 @@ func analyzeTPGraph(req *pb.DefineFunctionRequest, boundInputs map[uint32]uint64
 				plan.lastErr = err
 			}
 			if err == nil && len(blockCols) > 0 {
+				if bErr := blockedMoEError(blocked, blockSlots, rm, blockCols); bErr != nil {
+					plan.lastErr = bErr
+					continue
+				}
 				commitTPMoEWeights(plan.slotDim, plan.weightUses, blockSlots, rm, blockCols)
 				plan.rowMoEs[i], plan.blocks = rm, plan.blocks+1
 				for ci := range blockCols {
@@ -266,51 +319,161 @@ func analyzeTPGraph(req *pb.DefineFunctionRequest, boundInputs map[uint32]uint64
 	}
 	collectTPVocabCandidates(plan, linears, worldSize, hasLoop, outerBound)
 	if !hasLoop {
-		return plan, nil
+		return plan, nil, nil
 	}
-	if err := analyzeTPWhileLoops(plan, outerBound, worldSize, depth); err != nil {
-		return nil, err
+	conflicts, err := analyzeTPWhileLoops(plan, outerBound, blocked, worldSize, depth)
+	if err != nil {
+		return nil, nil, err
 	}
 	for s, sd := range plan.slotDim {
 		if s < g.numInputs {
-			if err := plan.checkShardedInput(s, sd); err != nil {
-				return nil, err
+			if err := plan.checkShardedInput(s, sd); err != nil && conflicts[s] == nil {
+				conflicts[s] = err
 			}
 		}
 	}
-	return plan, nil
+	return plan, conflicts, nil
 }
 
-func analyzeTPWhileLoops(plan *tpGraphPlan, outerBound *outerBoundProvenance, worldSize, depth int) error {
+func blockedLinearError(blocked map[uint32]error, blockSlots map[uint32]tpShardDim, rl tpLinear, blockCols map[int]tpLinear) error {
+	if len(blocked) == 0 {
+		return nil
+	}
+	var best uint32
+	var bestErr error
+	check := func(s uint32) {
+		if err := blocked[s]; err != nil && (bestErr == nil || s < best) {
+			best, bestErr = s, err
+		}
+	}
+	checkLin := func(l tpLinear) {
+		if l.isFP8 {
+			check(l.rhs)
+			check(l.scale)
+		} else if l.hasRawW {
+			check(l.rawW)
+		} else {
+			check(l.rhs)
+		}
+	}
+	checkLin(rl)
+	for _, cl := range blockCols {
+		checkLin(cl)
+		if cl.hasBias {
+			check(cl.bias)
+		}
+	}
+	for s := range blockSlots {
+		check(s)
+	}
+	return bestErr
+}
+
+func blockedMoEError(blocked map[uint32]error, blockSlots map[uint32]tpShardDim, rm tpMoEProj, blockCols map[int]tpColMoE) error {
+	if len(blocked) == 0 {
+		return nil
+	}
+	var best uint32
+	var bestErr error
+	check := func(s uint32) {
+		if err := blocked[s]; err != nil && (bestErr == nil || s < best) {
+			best, bestErr = s, err
+		}
+	}
+	checkProj := func(p tpMoEProj) {
+		check(p.weight)
+		if p.quant != tpMoEBF16 {
+			check(p.scale)
+		}
+	}
+	checkProj(rm)
+	for _, col := range blockCols {
+		checkProj(col.proj)
+	}
+	for s := range blockSlots {
+		check(s)
+	}
+	return bestErr
+}
+
+func (p *tpGraphPlan) outerInvariantBlocker(os uint32, wl *pb.WhileLoopOp, loc uint32, condUsed map[uint32]bool, body *pb.FunctionSubgraph, blocked map[uint32]error) error {
+	if err := blocked[os]; err != nil {
+		return err
+	}
+	if p.g.isGraphOutput(os) {
+		return fmt.Errorf("tp shard: weight slot %d escapes as graph output", os)
+	}
+	for _, u := range p.g.uses(os) {
+		if u.op.GetWhileLoop() == nil && !p.weightUses[os][u.idx] {
+			return fmt.Errorf("tp shard: weight slot %d is used outside sharded block", os)
+		}
+	}
+	if slices.Contains(wl.GetCarriedSlots(), os) {
+		return fmt.Errorf("tp shard: carried loop state slot %d conflicts with sharded dim", os)
+	}
+	if condUsed[loc] {
+		return fmt.Errorf("tp shard: while_loop cond reads sharded invariant slot %d", os)
+	}
+	if int(loc) >= len(body.GetSlotMeta()) || !sameValidShape(p.g.meta(os), body.GetSlotMeta()[loc], true) ||
+		(len(wl.GetCond().GetSlotMeta()) > 0 && (int(loc) >= len(wl.GetCond().GetSlotMeta()) || !sameValidShape(p.g.meta(os), wl.GetCond().GetSlotMeta()[loc], true))) {
+		return fmt.Errorf("tp shard: invariant weight slot %d shape mismatch across while_loop boundary", os)
+	}
+	if h := p.g.boundInputs[os]; h != 0 {
+		for s2, h2 := range p.g.boundInputs {
+			if h2 != h || s2 == os {
+				continue
+			}
+			if err := blocked[s2]; err != nil {
+				return err
+			}
+			if p.g.isGraphOutput(s2) {
+				return fmt.Errorf("tp shard: weight slot %d escapes as graph output", s2)
+			}
+			for _, u := range p.g.uses(s2) {
+				if u.op.GetWhileLoop() == nil && !p.weightUses[s2][u.idx] {
+					return fmt.Errorf("tp shard: weight slot %d is used outside sharded block", s2)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func analyzeTPWhileLoops(plan *tpGraphPlan, outerBound *outerBoundProvenance, blocked map[uint32]error, worldSize, depth int) (map[uint32]error, error) {
 	g, provCount := plan.g, uint32(len(plan.g.req.GetProvenance().GetEntries()))
+	conflicts := map[uint32]error{}
 	for i := range g.nodes {
 		wl := g.nodes[i].op.GetWhileLoop()
 		if wl == nil {
 			continue
 		}
 		if wl.GetSpeculation() != nil {
-			return fmt.Errorf("tp shard: speculative while_loop is not supported")
+			return nil, fmt.Errorf("tp shard: speculative while_loop is not supported")
 		}
 		nCarried := len(wl.GetCarriedSlots())
 		expectedInputs := uint32(nCarried + len(wl.GetInvariantSlots()))
 		cond, body := wl.GetCond(), wl.GetBody()
 		condUsed, ok := inspectCondSubgraph(cond, expectedInputs, provCount)
 		if !ok || body.GetNumInputs() != expectedInputs || len(body.GetOutputSlots()) != nCarried {
-			return fmt.Errorf("tp shard: invalid while_loop subgraph signature")
+			return nil, fmt.Errorf("tp shard: invalid while_loop subgraph signature")
 		}
-		childBound := make(map[uint32]uint64)
+		childBound, childBlocked := make(map[uint32]uint64), map[uint32]error{}
 		for j, os := range wl.GetInvariantSlots() {
 			if h := g.boundInputs[os]; h != 0 && (outerBound == nil || !outerBound.tainted[h]) {
-				childBound[uint32(nCarried+j)] = h
+				loc := uint32(nCarried + j)
+				childBound[loc] = h
+				if bErr := plan.outerInvariantBlocker(os, wl, loc, condUsed, body, blocked); bErr != nil {
+					childBlocked[loc] = bErr
+				}
 			}
 		}
 		bodyReq := &pb.DefineFunctionRequest{
 			NumInputs: body.GetNumInputs(), Ops: body.GetOps(),
 			OutputSlots: body.GetOutputSlots(), SlotMeta: body.GetSlotMeta(), Provenance: g.req.GetProvenance(),
 		}
-		bodyPlan, err := analyzeTPGraph(bodyReq, childBound, worldSize, depth+1)
+		bodyPlan, err := analyzeTPGraph(bodyReq, childBound, childBlocked, worldSize, depth+1)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if bodyPlan.blocks == 0 && bodyPlan.lastErr != nil && plan.lastErr == nil {
 			plan.lastErr = bodyPlan.lastErr
@@ -321,13 +484,16 @@ func analyzeTPWhileLoops(plan *tpGraphPlan, outerBound *outerBoundProvenance, wo
 				continue
 			}
 			if prev, exists := plan.slotDim[os]; exists && prev != bodySD {
-				return fmt.Errorf("tp shard: invariant weight slot %d has conflicting shard dims %d and %d", os, prev.dim, bodySD.dim)
+				if conflicts[os] == nil {
+					conflicts[os] = fmt.Errorf("tp shard: invariant weight slot %d has conflicting shard dims %d and %d", os, prev.dim, bodySD.dim)
+				}
+				continue
 			}
 			plan.slotDim[os] = bodySD
 		}
 		plan.loopPlans[i], plan.blocks = &tpLoopPlan{body: bodyPlan, condUsed: condUsed}, plan.blocks+bodyPlan.blocks
 	}
-	return nil
+	return conflicts, nil
 }
 
 func inspectCondSubgraph(cond *pb.FunctionSubgraph, expectedInputs, provCount uint32) (map[uint32]bool, bool) {
@@ -751,9 +917,10 @@ func traceTPBackwardBFS(
 		if !prod.pure {
 			return nil, nil
 		}
-		isChunk := prod.op.GetOp() == "aten.chunk.default" && prod.op.GetUnpackOutputs() == 2 && len(prod.outputs) == 2
+		isSplit2 := (prod.op.GetOp() == "aten.chunk.default" || prod.op.GetOp() == "aten.split.Tensor") &&
+			prod.op.GetUnpackOutputs() == 2 && len(prod.outputs) == 2
 		isUnbind := prod.op.GetOp() == "aten.unbind.int" && prod.op.GetUnpackOutputs() > 0 && len(prod.outputs) == int(prod.op.GetUnpackOutputs())
-		if !isChunk && !isUnbind && (prod.op.GetUnpackOutputs() != 0 || len(prod.outputs) != 1) {
+		if !isSplit2 && !isUnbind && (prod.op.GetUnpackOutputs() != 0 || len(prod.outputs) != 1) {
 			return nil, nil
 		}
 		matched, leafReps, err := onLeaf(prod, cur)
@@ -764,7 +931,7 @@ func traceTPBackwardBFS(
 			blockNodes[prod.idx], repInputs, leaves = true, append(repInputs, leafReps...), leaves+1
 			continue
 		}
-		if isChunk || isUnbind {
+		if isSplit2 || isUnbind {
 			for _, other := range prod.outputs {
 				if other == cur.slot {
 					continue
@@ -921,8 +1088,8 @@ func stepTPBackward(g *ssaGraph, n *ssaNode, sd tpShardDim, worldSize int) ([]tp
 		if src, ok := parsePureCast(n.op); ok && len(n.inputs) == 1 && sameValidShape(g.meta(src), g.meta(n.outputs[0]), false) {
 			return []tpSlotDim{{src, sd}}, nil, nil
 		}
-	case op == "aten.chunk.default":
-		return stepTPChunk(g, n, sd, worldSize)
+	case op == "aten.chunk.default" || op == "aten.split.Tensor":
+		return stepTPChunkOrSplit(g, n, sd, worldSize)
 	case op == "aten.add.Tensor" || op == "aten.sub.Tensor" || op == "aten.mul.Tensor" || op == "aten.div.Tensor" ||
 		op == "aten.maximum.default" || op == "aten.masked_fill.Scalar" || op == "aten.masked_fill.Tensor" || op == "aten.where.self":
 		return stepTPBroadcast(g, n, outS, sd)
@@ -1127,17 +1294,22 @@ func stepTPSoftmax(g *ssaGraph, n *ssaNode, outS []int64, sd tpShardDim) ([]tpSl
 	return []tpSlotDim{{src, sd}}, nil, nil
 }
 
-func stepTPChunk(g *ssaGraph, n *ssaNode, sd tpShardDim, worldSize int) ([]tpSlotDim, []uint32, error) {
+func stepTPChunkOrSplit(g *ssaGraph, n *ssaNode, sd tpShardDim, worldSize int) ([]tpSlotDim, []uint32, error) {
 	if sd.splitHalves || n.op.GetUnpackOutputs() != 2 || len(n.outputs) != 2 {
 		return nil, nil, nil
 	}
-	b, ok := bindOp(n.op, "aten.chunk.default", 2, "self", "chunks", "dim")
+	op := n.op.GetOp()
+	sizeParam := "chunks"
+	if op == "aten.split.Tensor" {
+		sizeParam = "split_size"
+	}
+	b, ok := bindOp(n.op, op, 2, "self", sizeParam, "dim")
 	if !ok {
 		return nil, nil, nil
 	}
 	src, okS := argSlot(b[0])
-	chunks, okC := argInt(b[1])
-	if !okS || !okC || chunks != 2 {
+	sizeArg, okSz := argInt(b[1])
+	if !okS || !okSz {
 		return nil, nil, nil
 	}
 	sm, om0, om1 := g.meta(src), g.meta(n.outputs[0]), g.meta(n.outputs[1])
@@ -1145,20 +1317,27 @@ func stepTPChunk(g *ssaGraph, n *ssaNode, sd tpShardDim, worldSize int) ([]tpSlo
 		return nil, nil, nil
 	}
 	srcS, outS := sm.GetShape(), om0.GetShape()
-	chunkDim, okD := optNormDim(b[2], len(srcS))
-	if !okD || chunkDim != sd.dim || outS[chunkDim] <= 0 || outS[chunkDim]%int64(worldSize) != 0 {
+	splitDim, okD := optNormDim(b[2], len(srcS))
+	if !okD || splitDim != sd.dim || outS[splitDim] <= 0 || outS[splitDim]%int64(worldSize) != 0 {
+		return nil, nil, nil
+	}
+	if op == "aten.chunk.default" {
+		if sizeArg != 2 {
+			return nil, nil, nil
+		}
+	} else if sizeArg != outS[splitDim] {
 		return nil, nil, nil
 	}
 	for d, s := range srcS {
-		if d == chunkDim {
-			if s != 2*outS[d] {
+		if d == splitDim {
+			if s%2 != 0 || s/2 != outS[d] {
 				return nil, nil, nil
 			}
 		} else if s != outS[d] {
 			return nil, nil, nil
 		}
 	}
-	return []tpSlotDim{{src, tpShardDim{dim: chunkDim, splitHalves: true}}}, nil, nil
+	return []tpSlotDim{{src, tpShardDim{dim: splitDim, splitHalves: true}}}, nil, nil
 }
 
 func stepTPBroadcast(g *ssaGraph, n *ssaNode, outS []int64, sd tpShardDim) ([]tpSlotDim, []uint32, error) {
@@ -1799,14 +1978,14 @@ func buildTPRankRequest(plan *tpGraphPlan, worldSize int, slotDim map[uint32]tpS
 			prov, outMeta := n.op.GetProvenanceId(), g.meta(n.outputs[0])
 			localMeta := proto.CloneOf(outMeta)
 			localMeta.Shape[1] /= int64(worldSize)
-			out := emit(cloneShardedOp(n, slotMap, slotDim, worldSize), localMeta)
+			out := emit(cloneShardedOp(g, n, slotMap, slotDim, worldSize), localMeta)
 			out = emit(&pb.FunctionOp{Op: TPAllGatherOp, Args: []*pb.OpArg{opSlotArg(out), intOpArg(-1)}, ProvenanceId: prov}, proto.CloneOf(outMeta))
 			slotMap[n.outputs[0]] = out
 			continue
 		}
 		if _, isRowMoE := plan.rowMoEs[i]; isRowMoE {
 			prov, outMeta := n.op.GetProvenanceId(), g.meta(n.outputs[0])
-			out := emit(cloneShardedOp(n, slotMap, slotDim, worldSize), proto.CloneOf(outMeta))
+			out := emit(cloneShardedOp(g, n, slotMap, slotDim, worldSize), proto.CloneOf(outMeta))
 			out = emit(&pb.FunctionOp{Op: TPAllReduceSumOp, Args: []*pb.OpArg{opSlotArg(out)}, ProvenanceId: prov}, proto.CloneOf(outMeta))
 			slotMap[n.outputs[0]] = out
 			continue
@@ -1823,7 +2002,7 @@ func buildTPRankRequest(plan *tpGraphPlan, worldSize int, slotDim map[uint32]tpS
 				return nil, err
 			}
 		} else {
-			op = cloneShardedOp(n, slotMap, slotDim, worldSize)
+			op = cloneShardedOp(g, n, slotMap, slotDim, worldSize)
 		}
 		start := emit(op, outs...)
 		for j, s := range n.outputs {
@@ -1868,10 +2047,15 @@ func buildTPWhileLoopOp(origOp *pb.FunctionOp, lp *tpLoopPlan, slotMap []uint32,
 	return cloned, nil
 }
 
-func cloneShardedOp(n *ssaNode, slotMap []uint32, slotDim map[uint32]tpShardDim, worldSize int) *pb.FunctionOp {
+func cloneShardedOp(g *ssaGraph, n *ssaNode, slotMap []uint32, slotDim map[uint32]tpShardDim, worldSize int) *pb.FunctionOp {
 	cloned := proto.CloneOf(n.op)
 	visitOpValueSlots(cloned, func(s *uint32) bool { *s = slotMap[*s]; return true })
-	if sd, ok := slotDim[n.outputs[0]]; ok && (tpViewOps[cloned.GetOp()] || cloned.GetOp() == "aten.expand.default") {
+	sd, ok := slotDim[n.outputs[0]]
+	if !ok {
+		return cloned
+	}
+	switch {
+	case tpViewOps[cloned.GetOp()] || cloned.GetOp() == "aten.expand.default":
 		var sizeArg *pb.OpArg
 		if len(cloned.GetArgs()) >= 2 {
 			sizeArg = cloned.GetArgs()[1]
@@ -1886,6 +2070,20 @@ func cloneShardedOp(n *ssaNode, slotMap []uint32, slotDim map[uint32]tpShardDim,
 		if items := sizeArg.GetSequenceVal().GetItems(); sd.dim < len(items) {
 			if iv, ok := argInt(items[sd.dim]); ok && iv > 0 {
 				items[sd.dim] = intOpArg(iv / int64(worldSize))
+			}
+		}
+	case cloned.GetOp() == "aten.split.Tensor":
+		b, ok := bindOp(cloned, "aten.split.Tensor", 2, "self", "split_size", "dim")
+		if !ok {
+			return cloned
+		}
+		m := g.meta(n.outputs[0])
+		if m == nil {
+			return cloned
+		}
+		if splitDim, okD := optNormDim(b[2], len(m.GetShape())); okD && splitDim == sd.dim {
+			if iv, okI := argInt(b[1]); okI && iv > 0 && iv%int64(worldSize) == 0 {
+				b[1].Kind = &pb.OpArg_IntVal{IntVal: iv / int64(worldSize)}
 			}
 		}
 	}

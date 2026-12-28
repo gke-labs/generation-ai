@@ -386,6 +386,21 @@ func evalTPMultiRank(t *testing.T, reqs []*pb.DefineFunctionRequest, rankInputs 
 				slots[r] = append(slots[r], a, b)
 				continue
 			}
+			if op.GetOp() == "aten.split.Tensor" {
+				b, ok := bindOp(op, "aten.split.Tensor", 2, "self", "split_size", "dim")
+				if !ok {
+					t.Fatalf("unexpected aten.split.Tensor op %+v", op)
+				}
+				src := slots[r][b[0].GetValueSlot()]
+				splitSize, okSz := argInt(b[1])
+				dim, okD := optNormDim(b[2], len(src.shape))
+				if !okSz || !okD || splitSize*2 != src.shape[dim] {
+					t.Fatalf("invalid aten.split.Tensor split_size=%d dim=%d for shape %v", splitSize, dim, src.shape)
+				}
+				a, bOut := evalChunk2(src, dim)
+				slots[r] = append(slots[r], a, bOut)
+				continue
+			}
 			if outs, ok := evalCSA2Op(t, op, slots[r]); ok {
 				slots[r] = append(slots[r], outs...)
 				continue
@@ -1023,6 +1038,234 @@ func TestShardDefineFunctionTP_MoEFP4(t *testing.T) {
 			t.Fatalf("ws=%d want %s immediately after fp4 down_proj; ops=%v", ws, TPAllReduceSumOp, ops)
 		}
 	}
+}
+
+func TestShardDefineFunctionTP_MoESplitTensor(t *testing.T) {
+	splitSizeOf := func(t *testing.T, op *pb.FunctionOp) int64 {
+		t.Helper()
+		b, ok := bindOp(op, "aten.split.Tensor", 2, "self", "split_size", "dim")
+		if !ok {
+			t.Fatalf("bind aten.split.Tensor failed: %+v", op)
+		}
+		v, ok := argInt(b[1])
+		if !ok {
+			t.Fatalf("missing split_size int in %+v", op)
+		}
+		return v
+	}
+
+	t.Run("fp4_indexed_matvec_deepseek_style", func(t *testing.T) {
+		dsl := strings.Replace(testTPMoEFP4DSL, "aten.chunk.default(%gu, 2, -1)", "aten.split.Tensor(%gu, 128, -1)", 1)
+		req := parseATenGraph(t, dsl)
+		inputs := makeMoEGraphInputs(req, 4)
+		for _, ws := range []int{2, 4} {
+			p := assertTPPlanEquiv(t, req, ws, inputs)
+			if p.ShardedBlocks != 1 {
+				t.Fatalf("ws=%d ShardedBlocks=%d, want 1", ws, p.ShardedBlocks)
+			}
+			wantSpecs := []struct {
+				dim   int
+				split bool
+				shape []int64
+			}{
+				{1, true, []int64{4, int64(256 / ws), 32}},
+				{1, true, []int64{4, int64(256 / ws), 2}},
+				{2, false, []int64{4, 64, int64(64 / ws)}},
+				{2, false, []int64{4, 64, int64(4 / ws)}},
+			}
+			for i, want := range wantSpecs {
+				got := p.WeightShards[i]
+				if !got.Sharded || got.Dim != want.dim || got.SplitHalves != want.split || !slices.Equal(got.RankShapes[0], want.shape) {
+					t.Fatalf("ws=%d weight[%d] = %+v, want dim=%d split=%v shape=%v", ws, i, got, want.dim, want.split, want.shape)
+				}
+			}
+			ops := opNamesOf(p.RankRequests[0])
+			splitIdx := slices.Index(ops, "aten.split.Tensor")
+			dnIdx := slices.Index(ops[1:], fp4IndexedMatvecWorkerOp) + 1
+			arIdx := slices.Index(ops, TPAllReduceSumOp)
+			if splitIdx < 0 || dnIdx <= splitIdx || arIdx != dnIdx+1 {
+				t.Fatalf("ws=%d unexpected op order %v", ws, ops)
+			}
+			if got := splitSizeOf(t, p.RankRequests[0].GetOps()[splitIdx]); got != int64(128/ws) {
+				t.Fatalf("ws=%d sharded split_size = %d, want %d", ws, got, 128/ws)
+			}
+		}
+	})
+
+	t.Run("kwargs_and_unsharded_non_sharded_dim_split_unchanged", func(t *testing.T) {
+		dsl := strings.Replace(testTPMoEFP4DSL, "aten.chunk.default(%gu, 2, -1)", "aten.split.Tensor(%gu, split_size=128, dim=-1)", 1)
+		dsl = strings.Replace(dsl, "return %out", `(%x0: bf16[1, 64], %x1: bf16[1, 64]) = aten.split.Tensor(%x, 1, 0)
+	%xcat: bf16[2, 64] = aten.cat.default([%x0, %x1], 0)
+	%res: bf16[2, 64] = aten.add.Tensor(%out, %xcat)
+	return %res`, 1)
+		req := parseATenGraph(t, dsl)
+		p := assertTPPlanEquiv(t, req, 4, makeMoEGraphInputs(req, 4))
+		var gotSizes []int64
+		for _, op := range p.RankRequests[0].GetOps() {
+			if op.GetOp() == "aten.split.Tensor" {
+				gotSizes = append(gotSizes, splitSizeOf(t, op))
+			}
+		}
+		if !slices.Equal(gotSizes, []int64{32, 1}) {
+			t.Fatalf("split_sizes = %v, want [32 1]", gotSizes)
+		}
+	})
+
+	t.Run("fail_closed", func(t *testing.T) {
+		bf16Split := func(guN, dnK int, body, ret string) *pb.DefineFunctionRequest {
+			return parseATenGraph(t, fmt.Sprintf(`%%x: bf16[2, 6]
+				%%idx: i64[2, 2]
+				bound %%w_gu: bf16[4, %d, 6]
+				bound %%w_dn: bf16[4, 6, %d]
+				%%gu_mv: bf16[2, 2, %d] = vxpu.bf16_indexed_matvec.default(%%x, %%w_gu, %%idx)
+				%%gu: bf16[4, %d] = aten.reshape.default(%%gu_mv, [4, %d])
+				%s
+				%%mid3: bf16[2, 2, %d] = aten.reshape.default(%%mid, [2, 2, %d])
+				%%out: bf16[2, 2, 6] = vxpu.bf16_indexed_matvec.default(%%mid3, %%w_dn, %%idx)
+				return %s`, guN, dnK, guN, guN, guN, body, dnK, dnK, ret))
+		}
+		cases := []struct {
+			name, wantErr string
+			ws            int
+			req           *pb.DefineFunctionRequest
+		}{
+			{"non_equal_split", "no shardable", 2, bf16Split(16, 12, `
+				(%gate: bf16[4, 12], %up: bf16[4, 4]) = aten.split.Tensor(%gu, 12, -1)
+				%mid: bf16[4, 12] = aten.silu.default(%gate)`, "%out")},
+			{"split_along_non_sharded_dim", "no shardable", 2, bf16Split(8, 8, `
+				(%a: bf16[2, 8], %b: bf16[2, 8]) = aten.split.Tensor(%gu, 2, 0)
+				%act: bf16[2, 8] = aten.silu.default(%a)
+				%mul: bf16[2, 8] = aten.mul.Tensor(%act, %b)
+				%mid: bf16[4, 8] = aten.cat.default([%mul, %b], 0)`, "%out")},
+			{"unsupported_unpack_outputs_3", "no shardable", 2, bf16Split(24, 8, `
+				(%a: bf16[4, 8], %b: bf16[4, 8], %c: bf16[4, 8]) = aten.split.Tensor(%gu, 8, -1)
+				%act: bf16[4, 8] = aten.silu.default(%a)
+				%mid: bf16[4, 8] = aten.mul.Tensor(%act, %b)`, "%out")},
+			{"unsupported_unpack_outputs_0", "no shardable", 2, bf16Split(16, 8, `
+				%mid: bf16[4, 8] = aten.split.Tensor(%gu, 8, -1)`, "%out")},
+			{"split_size_not_divisible_by_world_size", "not divisible", 4, bf16Split(12, 6, `
+				(%gate: bf16[4, 6], %up: bf16[4, 6]) = aten.split.Tensor(%gu, 6, -1)
+				%act: bf16[4, 6] = aten.silu.default(%gate)
+				%mid: bf16[4, 6] = aten.mul.Tensor(%act, %up)`, "%out")},
+			{"escaping_split_output", "no shardable", 2, bf16Split(16, 8, `
+				(%gate: bf16[4, 8], %up: bf16[4, 8]) = aten.split.Tensor(%gu, 8, -1)
+				%act: bf16[4, 8] = aten.silu.default(%gate)
+				%mid: bf16[4, 8] = aten.mul.Tensor(%act, %up)`, "%out, %gate")},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, ok := newSSAGraph(tc.req); !ok {
+					t.Fatalf("invalid test SSA graph")
+				}
+				if _, err := ShardDefineFunctionTP(tc.req, tc.ws); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("got err=%v, want substring %q", err, tc.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("while_loop_unsharded_outer_moe_preserves_other_blocks", func(t *testing.T) {
+		bodyBlock := parseATenGraph(t, `%x: bf16[2, 64]
+			%idx: i64[2, 3]
+			%w_tok: f32[6, 1]
+			bound %w_sg: bf16[16, 64]
+			bound %w_su: bf16[16, 64]
+			bound %w_sd: bf16[64, 16]
+			bound %w_gu: i8[4, 256, 32]
+			bound %s_gu: e8m0[4, 256, 2]
+			bound %w_dn: i8[4, 64, 64]
+			bound %s_dn: e8m0[4, 64, 4]
+			%w_sgt: bf16[64, 16] = aten.t.default(%w_sg)
+			%sg: bf16[2, 16] = aten.mm.default(%x, %w_sgt)
+			%w_sut: bf16[64, 16] = aten.t.default(%w_su)
+			%su: bf16[2, 16] = aten.mm.default(%x, %w_sut)
+			%sact: bf16[2, 16] = aten.silu.default(%sg)
+			%smid: bf16[2, 16] = aten.mul.Tensor(%sact, %su)
+			%w_sdt: bf16[16, 64] = aten.t.default(%w_sd)
+			%shared: bf16[2, 64] = aten.mm.default(%smid, %w_sdt)
+			%gu_mv: bf16[2, 3, 256] = vxpu.fp4_indexed_matvec.default(%x, %w_gu, %s_gu, %idx)
+			%gu: bf16[6, 256] = aten.reshape.default(%gu_mv, [6, 256])
+			(%gate: bf16[6, 128], %up: bf16[6, 128]) = aten.split.Tensor(%gu, 128, -1)
+			%gf0: f32[6, 128] = aten.to.dtype(%gate, f32)
+			%gf: f32[6, 128] = aten.clamp.default(%gf0, max=2.0)
+			%uf0: f32[6, 128] = aten.to.dtype(%up, f32)
+			%uf: f32[6, 128] = aten.clamp.default(%uf0, -2.0, 2.0)
+			%act: f32[6, 128] = aten.silu.default(%gf)
+			%midf: f32[6, 128] = aten.mul.Tensor(%act, %uf)
+			%midb: bf16[6, 128] = aten.to.dtype(%midf, bf16)
+			%midw0: f32[6, 128] = aten.to.dtype(%midb, f32)
+			%midw1: f32[6, 128] = aten.mul.Tensor(%midw0, %w_tok)
+			%midw: bf16[6, 128] = aten.to.dtype(%midw1, bf16)
+			%mid3: bf16[2, 3, 128] = aten.reshape.default(%midw, [2, 3, 128])
+			%dn: bf16[2, 3, 64] = vxpu.fp4_indexed_matvec.default(%mid3, %w_dn, %s_dn, %idx)
+			%routed: bf16[2, 64] = aten.sum.dim_IntList(%dn, [1])
+			%out: bf16[2, 64] = aten.add.Tensor(%shared, %routed)
+			return %out`)
+		req := wrapTPWhileLoop(bodyBlock, 2, false)
+		// Add an unsharded outer prefill op reading w_gu (slot 7) and s_gu (slot 8).
+		req.Ops = append(req.Ops, &pb.FunctionOp{
+			Op:   fp4IndexedMatvecWorkerOp,
+			Args: []*pb.OpArg{opSlotArg(1), opSlotArg(7), opSlotArg(8), opSlotArg(2)},
+		})
+		req.SlotMeta = append(req.SlotMeta, &pb.SlotMeta{Dtype: "bfloat16", Shape: []int64{2, 3, 256}})
+		inputs := makeMoEGraphInputs(req, 4)
+		inputs[0] = testTensor{data: []float64{0}}
+		p := assertTPPlanEquiv(t, req, 4, inputs)
+		if p.ShardedBlocks != 1 {
+			t.Fatalf("ShardedBlocks = %d, want 1 (shared MLP sharded, conflicting MoE skipped)", p.ShardedBlocks)
+		}
+		for i := range 3 {
+			if !p.WeightShards[i].Sharded {
+				t.Fatalf("shared MLP weight[%d] should be sharded: %+v", i, p.WeightShards[i])
+			}
+		}
+		for i := 3; i < 7; i++ {
+			if p.WeightShards[i].Sharded {
+				t.Fatalf("conflicting MoE weight[%d] should stay replicated: %+v", i, p.WeightShards[i])
+			}
+		}
+		bodyOps := p.RankRequests[0].GetOps()[0].GetWhileLoop().GetBody().GetOps()
+		arCount := 0
+		for _, op := range bodyOps {
+			if op.GetOp() == TPAllReduceSumOp {
+				arCount++
+			}
+			if op.GetOp() == "aten.split.Tensor" && splitSizeOf(t, op) != 128 {
+				t.Fatalf("unsharded MoE aten.split.Tensor split_size = %d, want 128", splitSizeOf(t, op))
+			}
+		}
+		if arCount != 1 {
+			t.Fatalf("body all-reduce count = %d, want 1", arCount)
+		}
+	})
+
+	t.Run("while_loop_conflicting_shard_dim_preserves_other_blocks", func(t *testing.T) {
+		twoMLP := parseATenGraph(t, `%x: f32[4, 8]
+			bound %wa1: f32[8, 8]
+			bound %wa2: f32[8, 8]
+			bound %wb1: f32[8, 8]
+			bound %wb2: f32[8, 8]
+			%wa1t: f32[8, 8] = aten.t.default(%wa1)
+			%ha: f32[4, 8] = aten.mm.default(%x, %wa1t)
+			%aa: f32[4, 8] = aten.silu.default(%ha)
+			%wa2t: f32[8, 8] = aten.t.default(%wa2)
+			%oa: f32[4, 8] = aten.mm.default(%aa, %wa2t)
+			%wb1t: f32[8, 8] = aten.t.default(%wb1)
+			%hb: f32[4, 8] = aten.mm.default(%x, %wb1t)
+			%ab: f32[4, 8] = aten.silu.default(%hb)
+			%wb2t: f32[8, 8] = aten.t.default(%wb2)
+			%ob: f32[4, 8] = aten.mm.default(%ab, %wb2t)
+			%out: f32[4, 8] = aten.add.Tensor(%oa, %ob)
+			return %out`)
+		req := wrapTPWhileLoop(twoMLP, 2, true)
+		wl := req.Ops[len(req.Ops)-1].WhileLoop
+		wl.InvariantSlots[2], wl.InvariantSlots[3] = wl.InvariantSlots[3], wl.InvariantSlots[2]
+		p := assertTPPlanEquiv(t, req, 2, makeWhileLoopInputs(req))
+		if p.ShardedBlocks != 2 || !p.WeightShards[0].Sharded || !p.WeightShards[1].Sharded ||
+			p.WeightShards[2].Sharded || p.WeightShards[3].Sharded {
+			t.Fatalf("unexpected plan for partial while_loop dim conflict: blocks=%d shards=%+v", p.ShardedBlocks, p.WeightShards)
+		}
+	})
 }
 
 func TestShardDefineFunctionTP_WhileLoopMoE(t *testing.T) {
