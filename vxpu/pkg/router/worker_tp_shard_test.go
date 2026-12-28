@@ -186,6 +186,26 @@ func evalFP8BlockGroupedMM(x, w, scale, offs testTensor, blockN, blockK int64) t
 	return testTensor{shape: []int64{m, n}, data: out}
 }
 
+func evalFP8BlockLinear(x, w, scale testTensor, bias *testTensor, blockN, blockK int64) testTensor {
+	n, k, sK := w.shape[0], w.shape[1], scale.shape[1]
+	rows, _ := shapeNumel(x.shape[:len(x.shape)-1])
+	out := make([]float64, rows*n)
+	for r := range rows {
+		xBase := r * k
+		for ni := range n {
+			wBase, sRow, acc := ni*k, (ni/blockN)*sK, 0.0
+			for ci := range k {
+				acc += x.data[xBase+ci] * w.data[wBase+ci] * scale.data[sRow+ci/blockK]
+			}
+			if bias != nil {
+				acc += bias.data[ni]
+			}
+			out[r*n+ni] = acc
+		}
+	}
+	return testTensor{shape: append(slices.Clone(x.shape[:len(x.shape)-1]), n), data: out}
+}
+
 func evalIndexSelectDim0(src, idx testTensor) testTensor {
 	rowLen, _ := shapeNumel(src.shape[1:])
 	shape := slices.Clone(src.shape)
@@ -358,6 +378,21 @@ func evalTPMultiRank(t *testing.T, reqs []*pb.DefineFunctionRequest, rankInputs 
 				bn, _ := argInt(b[4])
 				bk, _ := argInt(b[5])
 				out = evalFP8BlockGroupedMM(slots[r][b[0].GetValueSlot()], slots[r][b[1].GetValueSlot()], slots[r][b[2].GetValueSlot()], slots[r][b[3].GetValueSlot()], bn, bk)
+			case op.GetOp() == fp8BlockLinearWorkerOp:
+				b, _ := bindOp(op, fp8BlockLinearWorkerOp, 0, "x", "weight", "weight_scale_inv", "bias", "block_n", "block_k")
+				bn, bk := int64(128), int64(128)
+				if b[4] != nil && !isNoneArg(b[4]) {
+					bn, _ = argInt(b[4])
+				}
+				if b[5] != nil && !isNoneArg(b[5]) {
+					bk, _ = argInt(b[5])
+				}
+				var bias *testTensor
+				if b[3] != nil && !isNoneArg(b[3]) {
+					bv := slots[r][b[3].GetValueSlot()]
+					bias = &bv
+				}
+				out = evalFP8BlockLinear(slots[r][b[0].GetValueSlot()], slots[r][b[1].GetValueSlot()], slots[r][b[2].GetValueSlot()], bias, bn, bk)
 			case op.GetOp() == "aten.index_select.default":
 				out = evalIndexSelectDim0(slots[r][args[0].GetValueSlot()], slots[r][args[2].GetValueSlot()])
 			case op.GetOp() == "aten.clamp.default" || op.GetOp() == "aten.clamp_min.default" || op.GetOp() == "aten.clamp_max.default":
@@ -1390,6 +1425,96 @@ func TestShardDefineFunctionTP_MoEGroupedMMFailClosed(t *testing.T) {
 		}
 		if _, err := ShardDefineFunctionTP(tc.req, tc.ws); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 			t.Errorf("%s: got err=%v, want substring %q", tc.name, err, tc.wantErr)
+		}
+	}
+}
+
+func TestShardDefineFunctionTP_FP8BlockLinear(t *testing.T) {
+	req := parseATenGraph(t, `%x: bf16[4, 6]
+		bound %w1: fp8[16, 6]
+		bound %s1: f32[4, 2]
+		bound %b1: bf16[16]
+		bound %w3: fp8[16, 6]
+		bound %s3: f32[4, 2]
+		bound %w2: fp8[6, 16]
+		bound %s2: f32[2, 4]
+		bound %b2: bf16[6]
+		%gate: bf16[4, 16] = vxpu.fp8_block_linear.default(%x, %w1, %s1, %b1, 4, 4)
+		%up: bf16[4, 16] = vxpu.fp8_block_linear.default(%x, %w3, %s3, none, 4, 4)
+		%act: bf16[4, 16] = aten.silu.default(%gate)
+		%mid: bf16[4, 16] = aten.mul.Tensor(%act, %up)
+		%out: bf16[4, 6] = vxpu.fp8_block_linear.default(%mid, %w2, %s2, %b2, 4, 4)
+		return %out`)
+	inputs := makeGraphInputs(req)
+	wantOps := []string{fp8BlockLinearWorkerOp, fp8BlockLinearWorkerOp, "aten.silu.default", "aten.mul.Tensor", fp8BlockLinearWorkerOp, TPAllReduceSumOp, "aten.add.Tensor"}
+	for _, ws := range []int{2, 4} {
+		p := assertTPPlanEquiv(t, req, ws, inputs)
+		n, sn := int64(16/ws), int64(4/ws)
+		wantDims := []int{0, 0, 0, 0, 0, 1, 1, -1}
+		wantShapes := [][]int64{{n, 6}, {sn, 2}, {n}, {n, 6}, {sn, 2}, {6, n}, {2, sn}, {6}}
+		for i, wd := range wantDims {
+			got := p.WeightShards[i]
+			if got.Sharded != (wd >= 0) || (wd >= 0 && got.Dim != wd) || !slices.Equal(got.RankShapes[0], wantShapes[i]) {
+				t.Fatalf("ws=%d weight[%d] = %+v, want dim=%d shape=%v", ws, i, got, wd, wantShapes[i])
+			}
+		}
+		if p.ShardedBlocks != 1 || !slices.Equal(opNamesOf(p.RankRequests[0]), wantOps) {
+			t.Fatalf("ws=%d blocks=%d ops=%v, want %v", ws, p.ShardedBlocks, opNamesOf(p.RankRequests[0]), wantOps)
+		}
+	}
+
+	loopReq := wrapTPWhileLoop(req, 2, false)
+	if p := assertTPPlanEquiv(t, loopReq, 2, makeWhileLoopInputs(loopReq)); p.ShardedBlocks != 1 ||
+		!slices.Equal(p.WeightShards[1].RankShapes[0], []int64{2, 2}) || !slices.Equal(p.WeightShards[6].RankShapes[0], []int64{2, 2}) {
+		t.Fatalf("while_loop FP8 plan unexpected: blocks=%d shards=%+v", p.ShardedBlocks, p.WeightShards)
+	}
+
+	// The first block has local shard size 6 with block size 8, so the sharder skips it and shards only the second block.
+	mixed := parseATenGraph(t, `%x: bf16[2, 8]
+		bound %uw1: fp8[12, 8]
+		bound %us1: f32[2, 1]
+		bound %uw2: fp8[8, 12]
+		bound %us2: f32[1, 2]
+		bound %aw1: fp8[16, 8]
+		bound %as1: f32[4, 2]
+		bound %aw2: fp8[8, 16]
+		bound %as2: f32[2, 4]
+		%ug: bf16[2, 12] = vxpu.fp8_block_linear.default(%x, %uw1, %us1, none, 8, 8)
+		%ua: bf16[2, 12] = aten.silu.default(%ug)
+		%uo: bf16[2, 8] = vxpu.fp8_block_linear.default(%ua, %uw2, %us2, none, 8, 8)
+		%ag: bf16[2, 16] = vxpu.fp8_block_linear.default(%uo, %aw1, %as1, none, 4, 4)
+		%aa: bf16[2, 16] = aten.silu.default(%ag)
+		%out: bf16[2, 8] = vxpu.fp8_block_linear.default(%aa, %aw2, %as2, none, 4, 4)
+		return %out`)
+	mp := assertTPPlanEquiv(t, mixed, 2, makeGraphInputs(mixed))
+	if mp.ShardedBlocks != 1 {
+		t.Fatalf("mixed ShardedBlocks = %d, want 1", mp.ShardedBlocks)
+	}
+	for i, s := range mp.WeightShards {
+		if s.Sharded != (i >= 4) {
+			t.Fatalf("mixed weight[%d].Sharded = %v, want %v", i, s.Sharded, i >= 4)
+		}
+	}
+
+	for _, tc := range []struct {
+		bn1, bk2 int
+		wantErr  string
+	}{
+		{3, 8, "block_k=8"},
+		{8, 3, "block_n=8"},
+	} {
+		sN1, sK2 := (12-1)/tc.bn1+1, (12-1)/tc.bk2+1
+		bad := parseATenGraph(t, fmt.Sprintf(`%%x: bf16[2, 8]
+			bound %%w1: fp8[12, 8]
+			bound %%s1: f32[%d, 2]
+			bound %%w2: fp8[8, 12]
+			bound %%s2: f32[2, %d]
+			%%g: bf16[2, 12] = vxpu.fp8_block_linear.default(%%x, %%w1, %%s1, none, %d, 4)
+			%%a: bf16[2, 12] = aten.silu.default(%%g)
+			%%out: bf16[2, 8] = vxpu.fp8_block_linear.default(%%a, %%w2, %%s2, none, 4, %d)
+			return %%out`, sN1, sK2, tc.bn1, tc.bk2))
+		if _, err := ShardDefineFunctionTP(bad, 2); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("bn1=%d bk2=%d: got err=%v, want substring %q", tc.bn1, tc.bk2, err, tc.wantErr)
 		}
 	}
 }

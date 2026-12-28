@@ -93,10 +93,11 @@ type TPShardedPlan struct {
 }
 
 type tpLinear struct {
-	node, lhs, rhs, rawW, bias uint32
-	wChain                     []uint32
-	hasRawW, hasBias           bool
-	k                          int64
+	node, lhs, rhs, rawW, scale, bias uint32
+	wChain                            []uint32
+	hasRawW, hasBias, isFP8           bool
+	xDim                              int
+	n, k, blockN, blockK              int64
 }
 
 type tpMoEQuant uint8
@@ -148,11 +149,11 @@ type tpLoopPlan struct {
 }
 
 // ShardDefineFunctionTP partitions Megatron-style column-parallel to
-// row-parallel 2D linear, CSA2 head-parallel attention, MoE indexed_matvec,
-// and MoE grouped_mm blocks across worldSize ranks in the request and any
-// nested WhileLoopOp body subgraphs, inserts vxpu.tp_all_reduce_sum.default
-// after each row-parallel projection, and returns per-rank requests with a
-// bound-weight sharding manifest.
+// row-parallel dense and FP8 block-linear projections, CSA2 head-parallel
+// attention, MoE indexed_matvec, and MoE grouped_mm blocks across worldSize
+// ranks in the request and any nested WhileLoopOp body subgraphs, inserts
+// vxpu.tp_all_reduce_sum.default after each row-parallel projection, and
+// returns per-rank requests with a bound-weight sharding manifest.
 func ShardDefineFunctionTP(req *pb.DefineFunctionRequest, worldSize int) (*TPShardedPlan, error) {
 	if worldSize < 2 || req == nil {
 		return nil, fmt.Errorf("tp shard: requires world_size >= 2 and a non-nil request")
@@ -211,17 +212,19 @@ func analyzeTPGraph(req *pb.DefineFunctionRequest, boundInputs map[uint32]uint64
 			continue
 		}
 		if rl, ok := parseTPLinear(g, &g.nodes[i], hasLoop, outerBound); ok {
-			blockSlots, blockCols, err := traceTPBlock(g, linears, rl, worldSize, plan.slotDim, hasLoop, outerBound)
-			if err != nil {
-				plan.lastErr = err
-			}
-			if err == nil && len(blockCols) > 0 {
-				commitTPWeights(g, plan.slotDim, plan.weightUses, blockSlots, rl, blockCols)
-				plan.rowLinears[i], plan.blocks = rl, plan.blocks+1
-				for ci := range blockCols {
-					delete(linears, ci)
+			if len(linears) > 0 && g.producer(rl.lhs) != nil {
+				blockSlots, blockCols, err := traceTPBlock(g, linears, rl, worldSize, plan.slotDim, hasLoop, outerBound)
+				if err != nil {
+					plan.lastErr = err
 				}
-				continue
+				if err == nil && len(blockCols) > 0 {
+					commitTPWeights(g, plan.slotDim, plan.weightUses, blockSlots, rl, blockCols)
+					plan.rowLinears[i], plan.blocks = rl, plan.blocks+1
+					for ci := range blockCols {
+						delete(linears, ci)
+					}
+					continue
+				}
 			}
 			linears[i] = rl
 			continue
@@ -401,6 +404,9 @@ func isShardableBound(g *ssaGraph, s uint32, allowWhileLoopUses bool, outerBound
 }
 
 func parseTPLinear(g *ssaGraph, n *ssaNode, allowWhileLoopUses bool, outerBound *outerBoundProvenance) (tpLinear, bool) {
+	if n.op.GetOp() == fp8BlockLinearWorkerOp {
+		return parseFP8BlockLinear(g, n, allowWhileLoopUses, outerBound)
+	}
 	mem, _, k, _, ok := parseHorizontalMM(g, n)
 	if !ok {
 		return tpLinear{}, false
@@ -411,7 +417,7 @@ func parseTPLinear(g *ssaGraph, n *ssaNode, allowWhileLoopUses bool, outerBound 
 	} else {
 		lhs = n.op.GetArgs()[0].GetValueSlot()
 	}
-	lin := tpLinear{node: uint32(n.idx), lhs: lhs, rhs: mem.wSlot, bias: mem.biasSlot, hasBias: mem.hasBias, k: k}
+	lin := tpLinear{node: uint32(n.idx), lhs: lhs, rhs: mem.wSlot, bias: mem.biasSlot, hasBias: mem.hasBias, xDim: 1, n: mem.n, k: k}
 	if !mem.hasRawWeight {
 		return lin, lin.lhs != mem.wSlot && isShardableBound(g, mem.wSlot, allowWhileLoopUses, outerBound)
 	}
@@ -424,6 +430,64 @@ func parseTPLinear(g *ssaGraph, n *ssaNode, allowWhileLoopUses bool, outerBound 
 	}
 	lin.rawW, lin.hasRawW = mem.rawWeight, true
 	return lin, lin.lhs != mem.rawWeight && isShardableBound(g, mem.rawWeight, allowWhileLoopUses, outerBound)
+}
+
+func parseFP8BlockLinear(g *ssaGraph, n *ssaNode, allowWhileLoopUses bool, outerBound *outerBoundProvenance) (tpLinear, bool) {
+	if !n.pure || n.op.GetUnpackOutputs() != 0 || len(n.outputs) != 1 {
+		return tpLinear{}, false
+	}
+	b, ok := bindOp(n.op, fp8BlockLinearWorkerOp, 0, "x", "weight", "weight_scale_inv", "bias", "block_n", "block_k")
+	if !ok {
+		return tpLinear{}, false
+	}
+	x, okX := argSlot(b[0])
+	w, okW := argSlot(b[1])
+	s, okS := argSlot(b[2])
+	if !okX || !okW || !okS {
+		return tpLinear{}, false
+	}
+	var bias uint32
+	hasBias := b[3] != nil && !isNoneArg(b[3])
+	if hasBias {
+		var okB bool
+		if bias, okB = argSlot(b[3]); !okB {
+			return tpLinear{}, false
+		}
+	}
+	optBlock := func(a *pb.OpArg) (int64, bool) {
+		if a == nil || isNoneArg(a) {
+			return 128, true
+		}
+		return argInt(a)
+	}
+	blockN, okBN := optBlock(b[4])
+	blockK, okBK := optBlock(b[5])
+	xm, wm, sm, om := g.meta(x), g.meta(w), g.meta(s), g.meta(n.outputs[0])
+	if !okBN || !okBK || !validSlotMetaMin(xm, 1) || !validMeta(wm, 2) || !validMeta(sm, 2) || !validSlotMetaMin(om, 1) {
+		return tpLinear{}, false
+	}
+	xd, xs, ws, ss := xm.GetDtype(), xm.GetShape(), wm.GetShape(), sm.GetShape()
+	nDim, k, xDim := ws[0], ws[1], len(xs)-1
+	if !fusedAddRMSNormDtypes[xd] || om.GetDtype() != xd || wm.GetDtype() != fp8WeightDtype || sm.GetDtype() != fp8ScaleDtype ||
+		nDim <= 0 || k <= 0 || blockN <= 0 || blockK <= 0 || xs[xDim] != k ||
+		ss[0] != (nDim-1)/blockN+1 || ss[1] != (k-1)/blockK+1 ||
+		!slices.Equal(om.GetShape(), append(slices.Clone(xs[:xDim]), nDim)) {
+		return tpLinear{}, false
+	}
+	if hasBias {
+		if bm := g.meta(bias); !validMeta(bm, 1) || bm.GetDtype() != xd || bm.GetShape()[0] != nDim || bias == w || bias == s {
+			return tpLinear{}, false
+		}
+	}
+	if w == s || w == x || s == x ||
+		!isShardableBound(g, w, allowWhileLoopUses, outerBound) ||
+		!isShardableBound(g, s, allowWhileLoopUses, outerBound) {
+		return tpLinear{}, false
+	}
+	return tpLinear{
+		node: uint32(n.idx), lhs: x, rhs: w, scale: s, bias: bias,
+		hasBias: hasBias, isFP8: true, xDim: xDim, n: nDim, k: k, blockN: blockN, blockK: blockK,
+	}, true
 }
 
 func hasMatchingMoECol(projs map[int]tpMoEProj, isGrouped bool) bool {
@@ -720,15 +784,19 @@ func traceTPBackwardBFS(
 }
 
 func traceTPBlock(g *ssaGraph, linears map[int]tpLinear, rl tpLinear, worldSize int, globalSlots map[uint32]tpShardDim, allowWhileLoopUses bool, outerBound *outerBoundProvenance) (map[uint32]tpShardDim, map[int]tpLinear, error) {
-	if rl.k%int64(worldSize) != 0 {
+	ws := int64(worldSize)
+	if rl.k%ws != 0 {
 		return nil, nil, fmt.Errorf("tp shard: hidden dim %d not divisible by %d", rl.k, worldSize)
+	}
+	if rl.isFP8 && (rl.k/ws)%rl.blockK != 0 {
+		return nil, nil, fmt.Errorf("tp shard: fp8 scale blocks for dim %d (block_k=%d) not divisible by %d", rl.k, rl.blockK, worldSize)
 	}
 	var repInputs []uint32
 	if rl.hasBias {
 		repInputs = append(repInputs, rl.bias)
 	}
 	blockCols := map[int]tpLinear{}
-	blockSlots, err := traceTPBackwardBFS(g, tpSlotDim{rl.lhs, tpShardDim{dim: 1}}, int(rl.node), repInputs, worldSize, globalSlots, func(prod *ssaNode, cur tpSlotDim) (bool, []uint32, error) {
+	blockSlots, err := traceTPBackwardBFS(g, tpSlotDim{rl.lhs, tpShardDim{dim: rl.xDim}}, int(rl.node), repInputs, worldSize, globalSlots, func(prod *ssaNode, cur tpSlotDim) (bool, []uint32, error) {
 		if prod == nil {
 			if cur.sd.splitHalves || !isShardableBound(g, cur.slot, allowWhileLoopUses, outerBound) {
 				return false, nil, nil
@@ -739,8 +807,11 @@ func traceTPBlock(g *ssaGraph, linears map[int]tpLinear, rl tpLinear, worldSize 
 		if !ok {
 			return false, nil, nil
 		}
-		if cur.sd.dim != 1 || cur.sd.splitHalves || (cl.hasBias && (cl.lhs == cl.bias || !isShardableBound(g, cl.bias, allowWhileLoopUses, outerBound))) {
+		if cur.sd.dim != cl.xDim || cur.sd.splitHalves || (cl.hasBias && (cl.lhs == cl.bias || !isShardableBound(g, cl.bias, allowWhileLoopUses, outerBound))) {
 			return false, nil, nil
+		}
+		if cl.isFP8 && (cl.n/ws)%cl.blockN != 0 {
+			return false, nil, fmt.Errorf("tp shard: fp8 scale blocks for dim %d (block_n=%d) not divisible by %d", cl.n, cl.blockN, worldSize)
 		}
 		blockCols[prod.idx] = cl
 		return true, []uint32{cl.lhs}, nil
@@ -1307,6 +1378,13 @@ func commitTPWeights(g *ssaGraph, dst map[uint32]tpShardDim, uses map[uint32]map
 		uses[slot][nodeIdx] = true
 	}
 	assign := func(lin tpLinear, rawDim, rhsDim int) {
+		if lin.isFP8 {
+			dst[lin.rhs] = tpShardDim{dim: rawDim}
+			markUse(lin.rhs, int(lin.node))
+			dst[lin.scale] = tpShardDim{dim: rawDim}
+			markUse(lin.scale, int(lin.node))
+			return
+		}
 		if !lin.hasRawW {
 			dst[lin.rhs] = tpShardDim{dim: rhsDim}
 			markUse(lin.rhs, int(lin.node))
@@ -1414,7 +1492,17 @@ func buildTPRankRequest(plan *tpGraphPlan, worldSize int, slotDim map[uint32]tpS
 		n := &g.nodes[i]
 		if rl, isRow := plan.rowLinears[i]; isRow {
 			prov, outMeta := n.op.GetProvenanceId(), g.meta(n.outputs[0])
-			out := emit(&pb.FunctionOp{Op: "aten.mm.default", Args: []*pb.OpArg{opSlotArg(slotMap[rl.lhs]), opSlotArg(slotMap[rl.rhs])}, ProvenanceId: prov}, proto.CloneOf(outMeta))
+			var out uint32
+			if rl.isFP8 {
+				noneVal := &pb.OpArg{Kind: &pb.OpArg_NoneVal{NoneVal: true}}
+				out = emit(&pb.FunctionOp{
+					Op:           fp8BlockLinearWorkerOp,
+					Args:         []*pb.OpArg{opSlotArg(slotMap[rl.lhs]), opSlotArg(slotMap[rl.rhs]), opSlotArg(slotMap[rl.scale]), noneVal, intOpArg(rl.blockN), intOpArg(rl.blockK)},
+					ProvenanceId: prov,
+				}, proto.CloneOf(outMeta))
+			} else {
+				out = emit(&pb.FunctionOp{Op: "aten.mm.default", Args: []*pb.OpArg{opSlotArg(slotMap[rl.lhs]), opSlotArg(slotMap[rl.rhs])}, ProvenanceId: prov}, proto.CloneOf(outMeta))
+			}
 			out = emit(&pb.FunctionOp{Op: TPAllReduceSumOp, Args: []*pb.OpArg{opSlotArg(out)}, ProvenanceId: prov}, proto.CloneOf(outMeta))
 			if rl.hasBias {
 				out = emit(&pb.FunctionOp{Op: "aten.add.Tensor", Args: []*pb.OpArg{opSlotArg(out), opSlotArg(slotMap[rl.bias])}, ProvenanceId: prov}, proto.CloneOf(outMeta))

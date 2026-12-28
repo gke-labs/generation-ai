@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -1549,6 +1550,70 @@ func TestTPSessionGroup_MoEIndexedMatvecSlicingAndFusion(t *testing.T) {
 			// 4 uploaded originals + 4 final sharded weights = 8 live tensors (temp halves freed).
 			if len(m.tensors) != 8 {
 				t.Fatalf("rank %d live tensors = %d, want 8", r, len(m.tensors))
+			}
+		}
+	})
+
+	t.Run("raw_fp8_block_linear_fuses_before_tp_sharding", func(t *testing.T) {
+		fp8MM := func(pfx, x, w, s string, n, k, bn, bk int) string {
+			sn, sk := n/bn, k/bk
+			return fmt.Sprintf(`
+				%%%swf: bf16[%d, %d] = aten._to_copy.default(%s, dtype=bf16)
+				%%%sw4: bf16[%d, %d, %d, %d] = aten.reshape.default(%%%swf, [%d, %d, %d, %d])
+				%%%ssf: bf16[%d, %d] = aten._to_copy.default(%s, dtype=bf16)
+				%%%ss4: bf16[%d, 1, %d, 1] = aten.reshape.default(%%%ssf, [%d, 1, %d, 1])
+				%%%sm: bf16[%d, %d, %d, %d] = aten.mul.Tensor(%%%sw4, %%%ss4)
+				%%%sdq: bf16[%d, %d] = aten.reshape.default(%%%sm, [%d, %d])
+				%%%st: bf16[%d, %d] = aten.t.default(%%%sdq)
+				%%%sy: bf16[4, %d] = aten.mm.default(%s, %%%st)`,
+				pfx, n, k, w, pfx, sn, bn, sk, bk, pfx, sn, bn, sk, bk,
+				pfx, sn, sk, s, pfx, sn, sk, pfx, sn, sk,
+				pfx, sn, bn, sk, bk, pfx, pfx, pfx, n, k, pfx, n, k,
+				pfx, k, n, pfx, pfx, n, x, pfx)
+		}
+		g, ranks := newGroup("tp-fp8-linear", "cuda:0")
+		req := parseATenGraph(t, `%x: bf16[4, 64]
+			bound %w1: fp8[128, 64]
+			bound %s1: f32[4, 2]
+			bound %w3: fp8[128, 64]
+			bound %s3: f32[4, 2]
+			bound %w2: fp8[64, 128]
+			bound %s2: f32[2, 4]`+
+			fp8MM("g_", "%x", "%w1", "%s1", 128, 64, 32, 32)+
+			fp8MM("u_", "%x", "%w3", "%s3", 128, 64, 32, 32)+`
+			%act: bf16[4, 128] = aten.silu.default(%g_y)
+			%mid: bf16[4, 128] = aten.mul.Tensor(%act, %u_y)`+
+			fp8MM("d_", "%mid", "%w2", "%s2", 64, 128, 32, 32)+`
+			return %d_y`)
+		req.BoundInputHandles = []uint64{
+			put(g, 128, 64), put(g, 4, 2),
+			put(g, 128, 64), put(g, 4, 2),
+			put(g, 64, 128), put(g, 2, 4),
+		}
+
+		defResp, err := g.DefineFunction(ctx, req)
+		if err != nil {
+			t.Fatalf("DefineFunction(raw fp8 block linear): %v", err)
+		}
+		wantOps := []string{
+			fp8BlockLinearWorkerOp, fp8BlockLinearWorkerOp,
+			"aten.silu.default", "aten.mul.Tensor",
+			fp8BlockLinearWorkerOp, TPAllReduceSumOp,
+		}
+		wantShapes := [][]int64{{64, 64}, {2, 2}, {64, 64}, {2, 2}, {64, 64}, {2, 2}}
+		for r, m := range ranks {
+			defined := m.funcs[g.functions[defResp.GetHandle()].rankHandles[r]]
+			if ops := opNamesOf(defined); !slices.Equal(ops, wantOps) {
+				t.Fatalf("rank %d ops = %v, want %v", r, ops, wantOps)
+			}
+			for i, want := range wantShapes {
+				if got := m.tensors[defined.GetBoundInputHandles()[i]]; !slices.Equal(got, want) {
+					t.Fatalf("rank %d bound[%d] shape = %v, want %v", r, i, got, want)
+				}
+			}
+			// 6 uploaded originals + 6 sharded tensors (3 weights + 3 scales) = 12 live tensors.
+			if len(m.tensors) != 12 {
+				t.Fatalf("rank %d live tensors = %d, want 12", r, len(m.tensors))
 			}
 		}
 	})
