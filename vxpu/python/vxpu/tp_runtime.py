@@ -30,7 +30,7 @@ from . import plan
 
 _LOG = logging.getLogger(__name__)
 _SYMM_MEM_MAX_BYTES: int = 256 * 1024
-# PyTorch's CUDA one_shot_all_reduce kernel dispatches only bfloat16 and float32.
+# PyTorch's CUDA two_shot_all_reduce_ kernel dispatches only bfloat16 and float32.
 _SYMM_MEM_DTYPES: frozenset[torch.dtype] = frozenset({torch.bfloat16, torch.float32})
 
 _lock = threading.Lock()
@@ -40,6 +40,7 @@ _owns_group: bool = False
 _symm_mem_group: str | None = None
 _symm_mem_buf: torch.Tensor | None = None
 _symm_mem_handle: Any = None
+_symm_mem_stream: torch.cuda.Stream | None = None
 _symm_mem_unavailable: bool = False
 
 
@@ -155,16 +156,17 @@ def configure_from_metadata(rank: int, world_size: int) -> TPConfig | None:
 
 
 def _reset_symm_mem_locked() -> None:
-    global _symm_mem_group, _symm_mem_buf, _symm_mem_handle, _symm_mem_unavailable
+    global _symm_mem_group, _symm_mem_buf, _symm_mem_handle, _symm_mem_stream, _symm_mem_unavailable
     _symm_mem_group = None
     _symm_mem_buf = None
     _symm_mem_handle = None
+    _symm_mem_stream = None
     _symm_mem_unavailable = False
 
 
 def _log_symm_mem_fallback(group_name: str, exc: Exception) -> None:
     _LOG.warning(
-        "PyTorch symmetric-memory one_shot_all_reduce failed for TP group %s: %s. "
+        "PyTorch symmetric-memory two_shot_all_reduce_ failed for TP group %s: %s. "
         "Falling back to _c10d_functional.all_reduce. "
         "Symmetric memory requires distinct CUDA device indices per rank, such as "
         "--device=cuda:<rank> without per-process CUDA_VISIBLE_DEVICES masking.",
@@ -199,24 +201,33 @@ def _c10d_all_reduce_sum(x: torch.Tensor, group_name: str) -> torch.Tensor:
     return cast(torch.Tensor, c10d.wait_tensor(c10d.all_reduce(x.contiguous(), "sum", group_name)))
 
 
-def _symm_mem_one_shot_all_reduce(slot: torch.Tensor, group_name: str) -> torch.Tensor:
+def _symm_mem_two_shot_all_reduce_(slot: torch.Tensor, group_name: str) -> None:
     symm_ops: Any = getattr(torch.ops, "symm_mem")
-    return cast(torch.Tensor, symm_ops.one_shot_all_reduce(slot, "sum", group_name))
+    symm_ops.two_shot_all_reduce_(slot, "sum", group_name)
 
 
-def _cached_symm_mem_buffer(device: torch.device, group_name: str) -> tuple[bool, torch.Tensor | None]:
+def _record_stream(tensor: torch.Tensor, stream: torch.cuda.Stream) -> None:
+    tensor.record_stream(stream)
+
+
+def _cached_symm_mem_buffer(
+    device: torch.device, group_name: str
+) -> tuple[bool, tuple[torch.Tensor, torch.cuda.Stream] | None]:
     if _symm_mem_group != group_name:
         return False, None
     if _symm_mem_unavailable:
         return True, None
-    if _symm_mem_buf is not None:
-        return True, (_symm_mem_buf if _symm_mem_buf.device == device else None)
+    buf, stream = _symm_mem_buf, _symm_mem_stream
+    if buf is not None and stream is not None:
+        return True, ((buf, stream) if buf.device == device else None)
     return False, None
 
 
-def _get_symm_mem_buffer(device: torch.device, group_name: str) -> torch.Tensor | None:
-    """Lazily allocates and rendezvouses one symmetric uint8 scratch buffer per TP group."""
-    global _symm_mem_group, _symm_mem_buf, _symm_mem_handle, _symm_mem_unavailable
+def _get_symm_mem_buffer(
+    device: torch.device, group_name: str
+) -> tuple[torch.Tensor, torch.cuda.Stream] | None:
+    """Lazily allocates one symmetric uint8 scratch buffer and dedicated CUDA stream per TP group."""
+    global _symm_mem_group, _symm_mem_buf, _symm_mem_handle, _symm_mem_stream, _symm_mem_unavailable
     hit, cached = _cached_symm_mem_buffer(device, group_name)
     if hit:
         return cached
@@ -230,24 +241,26 @@ def _get_symm_mem_buffer(device: torch.device, group_name: str) -> torch.Tensor 
         _symm_mem_group = group_name
         try:
             symm_ops: Any = getattr(torch.ops, "symm_mem", None)
-            if symm_ops is None or not hasattr(symm_ops, "one_shot_all_reduce"):
+            if symm_ops is None or not hasattr(symm_ops, "two_shot_all_reduce_"):
                 _symm_mem_unavailable = True
                 return None
             from torch.distributed import _symmetric_memory as symm_mem
 
             buf = symm_mem.empty((_SYMM_MEM_MAX_BYTES,), dtype=torch.uint8, device=device)
             hdl: Any = symm_mem.rendezvous(buf, dist.GroupName(group_name))
+            stream = torch.cuda.Stream(device=device)
         except Exception as exc:
             _symm_mem_unavailable = True
             _log_symm_mem_fallback(group_name, exc)
             return None
-        _symm_mem_buf = buf
         _symm_mem_handle = hdl
-        return _symm_mem_buf
+        _symm_mem_stream = stream
+        _symm_mem_buf = buf
+        return buf, stream
 
 
 def _try_symm_mem_all_reduce_sum(x: torch.Tensor, group_name: str) -> torch.Tensor | None:
-    """Runs one_shot_all_reduce on the cached symmetric buffer for small CUDA tensors."""
+    """Runs two_shot_all_reduce_ on the cached symmetric buffer and dedicated CUDA stream."""
     if (
         not _is_cuda_tensor(x)
         or x.dtype not in _SYMM_MEM_DTYPES
@@ -256,14 +269,26 @@ def _try_symm_mem_all_reduce_sum(x: torch.Tensor, group_name: str) -> torch.Tens
         or not plan.env_flag("VXPU_TP_SYMM_MEM", True)[0]
     ):
         return None
-    buf = _get_symm_mem_buffer(x.device, group_name)
-    if buf is None:
+    cached = _get_symm_mem_buffer(x.device, group_name)
+    if cached is None:
         return None
+    buf, symm_stream = cached
     try:
-        with torch.no_grad():
-            slot = buf[: x.nbytes].view(x.dtype).view(x.shape)
-            slot.copy_(x)
-            return _symm_mem_one_shot_all_reduce(slot, group_name)
+        cur_stream = torch.cuda.current_stream(x.device)
+        if cur_stream != symm_stream:
+            symm_stream.wait_stream(cur_stream)
+        try:
+            with torch.no_grad(), torch.cuda.stream(symm_stream):
+                slot = buf[: x.nbytes].view(x.dtype).view(x.shape)
+                slot.copy_(x)
+                _symm_mem_two_shot_all_reduce_(slot, group_name)
+                out = slot.clone()
+        finally:
+            if cur_stream != symm_stream:
+                cur_stream.wait_stream(symm_stream)
+        if cur_stream != symm_stream:
+            _record_stream(out, cur_stream)
+        return out
     except Exception as exc:
         if _is_capturing_cuda():
             raise

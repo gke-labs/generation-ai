@@ -35,6 +35,52 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from . import ops, plan, tp_runtime, worker_pb2, worker_pb2_grpc, worker_server
 
 
+class _FakeCudaStream:
+    """Minimal CUDA stream stand-in recording fork/join wait_stream calls."""
+
+    def __init__(self, name: str, device: torch.device, log: list[tuple[Any, ...]]) -> None:
+        self.name, self.device, self._log = name, device, log
+
+    def wait_stream(self, other: _FakeCudaStream) -> None:
+        self._log.append(("wait", self.name, other.name))
+
+
+@contextlib.contextmanager
+def _fake_cuda_streams(
+    log: list[tuple[Any, ...]],
+) -> Generator[tuple[list[_FakeCudaStream], list[_FakeCudaStream]], None, None]:
+    created: list[_FakeCudaStream] = []
+    current: list[_FakeCudaStream] = [_FakeCudaStream("default", torch.device("cpu"), log)]
+
+    def make_stream(*, device: torch.device) -> _FakeCudaStream:
+        s = _FakeCudaStream(f"symm{len(created)}", device, log)
+        created.append(s)
+        return s
+
+    def cur_stream(device: torch.device | int | None = None) -> _FakeCudaStream:
+        del device
+        return current[0]
+
+    @contextlib.contextmanager
+    def use_stream(s: _FakeCudaStream) -> Generator[None, None, None]:
+        prev, current[0] = current[0], s
+        try:
+            yield
+        finally:
+            current[0] = prev
+
+    def record_stream(tensor: torch.Tensor, stream: _FakeCudaStream) -> None:
+        log.append(("record", tensor.data_ptr(), stream.name))
+
+    with (
+        mock.patch.object(torch.cuda, "Stream", side_effect=make_stream),
+        mock.patch.object(torch.cuda, "current_stream", side_effect=cur_stream),
+        mock.patch.object(torch.cuda, "stream", side_effect=use_stream),
+        mock.patch.object(tp_runtime, "_record_stream", side_effect=record_stream),
+    ):
+        yield created, current
+
+
 def _op(name: str, *slots: int) -> worker_pb2.FunctionOp:
     return worker_pb2.FunctionOp(op=name, args=[worker_pb2.OpArg(value_slot=s) for s in slots])
 
@@ -363,11 +409,12 @@ class TPRuntimeTest(unittest.TestCase):
             torch.testing.assert_close(got, ref_out, rtol=1e-5, atol=1e-5)
 
     def test_symm_mem_fast_path_reuse_fallbacks_and_compile(self) -> None:
-        """Verifies symm_mem buffer reuse, destroy cleanup, fallbacks, and clean compile graphs."""
+        """Verifies symm_mem buffer and stream reuse, serialization, destroy cleanup, fallbacks, and compile."""
         allocs: list[torch.Tensor] = []
         rendezvous_calls: list[tuple[int, str]] = []
-        one_shot_ptrs: list[int] = []
+        two_shot_ptrs: list[int] = []
         c10d_calls: list[tuple[tuple[int, ...], torch.dtype]] = []
+        stream_log: list[tuple[Any, ...]] = []
 
         def fake_empty(size: tuple[int, ...], *, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
             buf = torch.empty(size, dtype=dtype, device=device)
@@ -378,10 +425,11 @@ class TPRuntimeTest(unittest.TestCase):
             rendezvous_calls.append((buf.data_ptr(), group))
             return object()
 
-        def fake_one_shot(slot: torch.Tensor, group_name: str) -> torch.Tensor:
+        def fake_two_shot(slot: torch.Tensor, group_name: str) -> None:
             self.assertEqual(group_name, "tp0")
-            one_shot_ptrs.append(slot.data_ptr())
-            return slot * 2
+            two_shot_ptrs.append(slot.data_ptr())
+            stream_log.append(("two_shot", cast(_FakeCudaStream, torch.cuda.current_stream(slot.device)).name))
+            slot.mul_(2)
 
         def fake_c10d(x: torch.Tensor, group_name: str) -> torch.Tensor:
             self.assertEqual(group_name, "tp0")
@@ -389,34 +437,54 @@ class TPRuntimeTest(unittest.TestCase):
             return x * 3
 
         with (
+            _fake_cuda_streams(stream_log) as (streams, cur_stream),
             mock.patch.object(dist, "is_initialized", return_value=True),
             mock.patch.object(tp_runtime, "_group_name", "tp0"),
             mock.patch.object(symm_mem, "empty", side_effect=fake_empty),
             mock.patch.object(symm_mem, "rendezvous", side_effect=fake_rendezvous),
-            mock.patch.object(tp_runtime, "_symm_mem_one_shot_all_reduce", side_effect=fake_one_shot),
+            mock.patch.object(tp_runtime, "_symm_mem_two_shot_all_reduce_", side_effect=fake_two_shot),
             mock.patch.object(tp_runtime, "_c10d_all_reduce_sum", side_effect=fake_c10d),
         ):
             # Real CPU tensor bypasses symmetric memory completely.
             cpu_x = torch.randn(1, 16, dtype=torch.bfloat16)
             torch.testing.assert_close(tp_runtime.all_reduce_sum(cpu_x), cpu_x * 3)
-            self.assertEqual((len(allocs), len(one_shot_ptrs), len(c10d_calls)), (0, 0, 1))
+            self.assertEqual((len(allocs), len(streams), len(two_shot_ptrs), len(c10d_calls)), (0, 0, 0, 1))
 
             with mock.patch.object(tp_runtime, "_is_cuda_tensor", return_value=True):
-                # VXPU_TP_SYMM_MEM=0 skips allocation and rendezvous.
+                # VXPU_TP_SYMM_MEM=0 skips allocation, rendezvous, and stream creation.
                 with plan.override_env("VXPU_TP_SYMM_MEM", "0"):
                     torch.testing.assert_close(tp_runtime.all_reduce_sum(cpu_x), cpu_x * 3)
-                self.assertEqual((len(allocs), len(rendezvous_calls), len(c10d_calls)), (0, 0, 2))
+                self.assertEqual((len(allocs), len(rendezvous_calls), len(streams), len(c10d_calls)), (0, 0, 0, 2))
 
-                # Eligible small bf16 and non-contiguous fp32 reuse one scratch buffer and return unaliased output.
+                def expected_seq(symm: str, caller: str, out: torch.Tensor) -> list[tuple[Any, ...]]:
+                    return [("wait", symm, caller), ("two_shot", symm), ("wait", caller, symm), ("record", out.data_ptr(), caller)]
+
+                # Eligible calls serialize onto one dedicated stream via fork/join and record_stream.
                 x_bf16 = torch.randn(1, 5120, dtype=torch.bfloat16)
                 out1 = tp_runtime.all_reduce_sum(x_bf16)
                 torch.testing.assert_close(out1, x_bf16 * 2)
                 self.assertNotIn(out1.data_ptr(), (x_bf16.data_ptr(), allocs[0].data_ptr()))
+                self.assertEqual((len(streams), streams[0].device), (1, x_bf16.device))
+                self.assertEqual(stream_log, expected_seq("symm0", "default", out1))
 
+                # A different caller stream (e.g. CUDA-graph capture) reuses the same buffer and stream,
+                # and overwriting the scratch buffer leaves prior cloned output out1 untouched.
+                stream_log.clear()
+                cur_stream[0] = _FakeCudaStream("capture", x_bf16.device, stream_log)
                 x_fp32 = torch.randn(8, 4, dtype=torch.float32).t()
-                torch.testing.assert_close(tp_runtime.all_reduce_sum(x_fp32), x_fp32 * 2)
-                self.assertEqual((len(allocs), len(rendezvous_calls)), (1, 1))
-                self.assertEqual(one_shot_ptrs, [allocs[0].data_ptr(), allocs[0].data_ptr()])
+                out2 = tp_runtime.all_reduce_sum(x_fp32)
+                torch.testing.assert_close(out2, x_fp32 * 2)
+                torch.testing.assert_close(out1, x_bf16 * 2)
+                self.assertEqual((len(allocs), len(rendezvous_calls), len(streams)), (1, 1, 1))
+                self.assertEqual(two_shot_ptrs, [allocs[0].data_ptr(), allocs[0].data_ptr()])
+                self.assertEqual((cur_stream[0].name, stream_log), ("capture", expected_seq("symm0", "capture", out2)))
+
+                # Already executing on the dedicated stream skips redundant wait_stream and record_stream.
+                stream_log.clear()
+                cur_stream[0] = streams[0]
+                torch.testing.assert_close(tp_runtime.all_reduce_sum(x_bf16), x_bf16 * 2)
+                self.assertEqual(stream_log, [("two_shot", "symm0")])
+                cur_stream[0] = _FakeCudaStream("default", x_bf16.device, stream_log)
 
                 # Oversized, unsupported dtype, and unaligned size fall back to c10d without disabling symm_mem.
                 for fallback_x in (
@@ -427,7 +495,7 @@ class TPRuntimeTest(unittest.TestCase):
                     torch.testing.assert_close(tp_runtime.all_reduce_sum(fallback_x), fallback_x * 3)
                 self.assertEqual(len(c10d_calls), 5)
 
-                # torch.compile lowers to a single vxpu.tp_all_reduce_sum node and reuses the cached buffer.
+                # torch.compile lowers to a single vxpu.tp_all_reduce_sum node and reuses buffer and stream.
                 ops_ns: Any = getattr(torch.ops, "vxpu")
                 captured_targets: list[Any] = []
 
@@ -445,18 +513,22 @@ class TPRuntimeTest(unittest.TestCase):
                     torch.testing.assert_close(inductor_fn(x_bf16), x_bf16 * 2)
                     torch.testing.assert_close(inductor_fn(x_bf16), x_bf16 * 2)
                 self.assertEqual(captured_targets, [ops_ns.tp_all_reduce_sum.default])
-                self.assertEqual((len(allocs), len(rendezvous_calls), len(one_shot_ptrs)), (1, 1, 5))
+                self.assertEqual((len(allocs), len(rendezvous_calls), len(streams), len(two_shot_ptrs)), (1, 1, 1, 6))
 
-                # destroy() releases the cached buffer so the next active group allocates a fresh one.
+                # destroy() releases buffer and stream so the next active group creates fresh ones.
+                stream_log.clear()
                 tp_runtime.destroy()
                 with mock.patch.object(tp_runtime, "_group_name", "tp0"):
-                    torch.testing.assert_close(tp_runtime.all_reduce_sum(x_bf16), x_bf16 * 2)
-                self.assertEqual((len(allocs), len(rendezvous_calls)), (2, 2))
+                    out3 = tp_runtime.all_reduce_sum(x_bf16)
+                torch.testing.assert_close(out3, x_bf16 * 2)
+                self.assertEqual((len(allocs), len(rendezvous_calls), len(streams)), (2, 2, 2))
+                self.assertEqual(stream_log, expected_seq("symm1", "default", out3))
 
     def test_symm_mem_rendezvous_failure_is_sticky_until_destroy(self) -> None:
         """Verifies rendezvous failure warns once, falls back to c10d, and resets on destroy."""
         rendezvous_attempts = 0
         c10d_calls = 0
+        stream_log: list[tuple[Any, ...]] = []
 
         def fake_empty(size: tuple[int, ...], *, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
             return torch.empty(size, dtype=dtype, device=device)
@@ -475,6 +547,7 @@ class TPRuntimeTest(unittest.TestCase):
 
         x = torch.randn(1, 16, dtype=torch.bfloat16)
         with (
+            _fake_cuda_streams(stream_log) as (streams, _),
             mock.patch.object(dist, "is_initialized", return_value=True),
             mock.patch.object(tp_runtime, "_group_name", "tp0"),
             mock.patch.object(tp_runtime, "_is_cuda_tensor", return_value=True),
@@ -486,11 +559,12 @@ class TPRuntimeTest(unittest.TestCase):
                 torch.testing.assert_close(tp_runtime.all_reduce_sum(x), x + 1)
                 torch.testing.assert_close(tp_runtime.all_reduce_sum(x), x + 1)
             self.assertEqual(len(logs.output), 1)
+            self.assertIn("two_shot_all_reduce_", logs.output[0])
             self.assertIn("overlapping devices from different ranks", logs.output[0])
             self.assertIn("CUDA_VISIBLE_DEVICES", logs.output[0])
             self.assertIn("--device=cuda:<rank>", logs.output[0])
             self.assertIn("_c10d_functional.all_reduce", logs.output[0])
-            self.assertEqual((rendezvous_attempts, c10d_calls), (1, 2))
+            self.assertEqual((rendezvous_attempts, c10d_calls, len(streams)), (1, 2, 0))
             tp_runtime.destroy()
             with (
                 mock.patch.object(tp_runtime, "_group_name", "tp0"),
@@ -498,28 +572,29 @@ class TPRuntimeTest(unittest.TestCase):
             ):
                 torch.testing.assert_close(tp_runtime.all_reduce_sum(x), x + 1)
             self.assertEqual(len(after_destroy_logs.output), 1)
-            self.assertEqual((rendezvous_attempts, c10d_calls), (2, 3))
+            self.assertEqual((rendezvous_attempts, c10d_calls, len(streams)), (2, 3, 0))
 
             tp_runtime.destroy()
-            one_shot_attempts = 0
+            two_shot_attempts = 0
 
-            def failing_one_shot(slot: torch.Tensor, group_name: str) -> torch.Tensor:
+            def failing_two_shot(slot: torch.Tensor, group_name: str) -> None:
                 del slot, group_name
-                nonlocal one_shot_attempts
-                one_shot_attempts += 1
-                raise RuntimeError("one_shot unsupported")
+                nonlocal two_shot_attempts
+                two_shot_attempts += 1
+                raise RuntimeError("two_shot unsupported")
 
             with (
                 mock.patch.object(tp_runtime, "_group_name", "tp0"),
                 mock.patch.object(symm_mem, "rendezvous", return_value=object()),
-                mock.patch.object(tp_runtime, "_symm_mem_one_shot_all_reduce", side_effect=failing_one_shot),
-                self.assertLogs(tp_runtime.__name__, level="WARNING") as one_shot_logs,
+                mock.patch.object(tp_runtime, "_symm_mem_two_shot_all_reduce_", side_effect=failing_two_shot),
+                self.assertLogs(tp_runtime.__name__, level="WARNING") as two_shot_logs,
             ):
                 torch.testing.assert_close(tp_runtime.all_reduce_sum(x), x + 1)
                 torch.testing.assert_close(tp_runtime.all_reduce_sum(x), x + 1)
-            self.assertEqual((one_shot_attempts, len(one_shot_logs.output)), (1, 1))
-            self.assertIn("one_shot unsupported", one_shot_logs.output[0])
-            self.assertIn("CUDA_VISIBLE_DEVICES", one_shot_logs.output[0])
+            self.assertEqual((two_shot_attempts, len(two_shot_logs.output), len(streams)), (1, 1, 1))
+            self.assertEqual(stream_log, [("wait", "symm0", "default"), ("wait", "default", "symm0")])
+            self.assertIn("two_shot unsupported", two_shot_logs.output[0])
+            self.assertIn("CUDA_VISIBLE_DEVICES", two_shot_logs.output[0])
 
     def test_two_rank_gloo_all_gather(self) -> None:
         """Verifies 2-rank CPU Gloo all_gather parity across dims, compile, and DefineFunction projection."""
