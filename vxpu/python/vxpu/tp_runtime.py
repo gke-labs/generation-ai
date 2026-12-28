@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import math
 import threading
 from typing import Any, cast
@@ -27,6 +28,7 @@ import torch.distributed as dist
 
 from . import plan
 
+_LOG = logging.getLogger(__name__)
 _SYMM_MEM_MAX_BYTES: int = 256 * 1024
 # PyTorch's CUDA one_shot_all_reduce kernel dispatches only bfloat16 and float32.
 _SYMM_MEM_DTYPES: frozenset[torch.dtype] = frozenset({torch.bfloat16, torch.float32})
@@ -160,13 +162,28 @@ def _reset_symm_mem_locked() -> None:
     _symm_mem_unavailable = False
 
 
-def _mark_symm_mem_unavailable(group_name: str) -> None:
+def _log_symm_mem_fallback(group_name: str, exc: Exception) -> None:
+    _LOG.warning(
+        "PyTorch symmetric-memory one_shot_all_reduce failed for TP group %s: %s. "
+        "Falling back to _c10d_functional.all_reduce. "
+        "Symmetric memory requires distinct CUDA device indices per rank, such as "
+        "--device=cuda:<rank> without per-process CUDA_VISIBLE_DEVICES masking.",
+        group_name,
+        exc,
+    )
+
+
+def _mark_symm_mem_unavailable(group_name: str) -> bool:
     global _symm_mem_group, _symm_mem_unavailable
     with _lock:
+        if _symm_mem_group == group_name and _symm_mem_unavailable:
+            return False
         if _symm_mem_group in (None, group_name):
             _reset_symm_mem_locked()
             _symm_mem_group = group_name
             _symm_mem_unavailable = True
+            return True
+    return False
 
 
 def _is_cuda_tensor(x: torch.Tensor) -> bool:
@@ -220,8 +237,9 @@ def _get_symm_mem_buffer(device: torch.device, group_name: str) -> torch.Tensor 
 
             buf = symm_mem.empty((_SYMM_MEM_MAX_BYTES,), dtype=torch.uint8, device=device)
             hdl: Any = symm_mem.rendezvous(buf, dist.GroupName(group_name))
-        except Exception:
+        except Exception as exc:
             _symm_mem_unavailable = True
+            _log_symm_mem_fallback(group_name, exc)
             return None
         _symm_mem_buf = buf
         _symm_mem_handle = hdl
@@ -246,10 +264,11 @@ def _try_symm_mem_all_reduce_sum(x: torch.Tensor, group_name: str) -> torch.Tens
             slot = buf[: x.nbytes].view(x.dtype).view(x.shape)
             slot.copy_(x)
             return _symm_mem_one_shot_all_reduce(slot, group_name)
-    except Exception:
+    except Exception as exc:
         if _is_capturing_cuda():
             raise
-        _mark_symm_mem_unavailable(group_name)
+        if _mark_symm_mem_unavailable(group_name):
+            _log_symm_mem_fallback(group_name, exc)
         return None
 
 
