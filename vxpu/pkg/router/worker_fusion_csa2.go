@@ -402,7 +402,7 @@ func (c *csa2Matcher) matchMatmul(slot uint32, b, s, m, k, n int64, transB bool)
 	if prod := c.prod(base); prod != nil && prod.op.GetOp() == "aten.einsum.default" {
 		return c.matchEinsum(prod, lhsShape, rhsShape, transB)
 	}
-	bmmOut, okV := c.peelView(base, peelCopies, []int64{b * s, m, n}, "float32")
+	bmmOut, okV := c.peelBMMOutput(base, b, s, m, n)
 	if !okV {
 		return 0, 0, false
 	}
@@ -424,6 +424,58 @@ func (c *csa2Matcher) matchMatmul(slot uint32, b, s, m, k, n int64, transB bool)
 	lhs, okLH := c.tracePermChain(lhsPre, lhsShape, false)
 	rhs, okRH := c.tracePermChain(rhsPre, rhsShape, transB)
 	return lhs, rhs, okLH && okRH
+}
+
+// peelBMMOutput peels either a direct view or a view-permute-view wrapper back
+// to the [b*s, m, n] bmm output. It verifies that any intermediate permute
+// preserves the relative order of non-unit axes.
+func (c *csa2Matcher) peelBMMOutput(slot uint32, b, s, m, n int64) (uint32, bool) {
+	saved, bmmShape := len(c.nodes), []int64{b * s, m, n}
+	outerSrc, ok := c.peelView(slot, peelCopies, nil, "")
+	if !ok {
+		c.nodes = c.nodes[:saved]
+		return 0, false
+	}
+	if metaMatches(c.g.meta(outerSrc), bmmShape, "float32") {
+		return outerSrc, true
+	}
+	var chain []*ssaNode
+	for cur, step := outerSrc, 0; step < 8; step++ {
+		cur = c.strip(cur, peelCopies)
+		if vm := c.g.meta(cur); vm != nil && canonicalDtype(vm.GetDtype()) == "float32" && len(vm.GetShape()) > 0 &&
+			!slices.ContainsFunc(vm.GetShape(), func(d int64) bool { return d < 0 }) {
+			if len(chain) > 0 && metaMatches(vm, bmmShape, "float32") && verifyCSA2Perm(chain, vm.GetShape(), false) {
+				c.nodes = append(c.nodes, chain...)
+				return cur, true
+			}
+			if bmmOut, okV := c.peelView(cur, peelCopies, bmmShape, "float32"); okV {
+				if verifyCSA2Perm(chain, vm.GetShape(), false) {
+					c.nodes = append(c.nodes, chain...)
+					return bmmOut, true
+				}
+				break
+			}
+		}
+		p, src, okP := c.stepPermProd(cur)
+		if !okP {
+			break
+		}
+		chain, cur = append(chain, p), src
+	}
+	c.nodes = c.nodes[:saved]
+	return 0, false
+}
+
+func (c *csa2Matcher) stepPermProd(cur uint32) (*ssaNode, uint32, bool) {
+	p := c.prod(cur)
+	if p == nil || p.op.GetUnpackOutputs() != 0 {
+		return nil, 0, false
+	}
+	if op := p.op.GetOp(); op != "aten.permute.default" && op != "aten.transpose.int" && op != "aten.unsqueeze.default" {
+		return nil, 0, false
+	}
+	src, ok := firstSlotArg(p.op)
+	return p, src, ok
 }
 
 func (c *csa2Matcher) matchEinsum(prod *ssaNode, lhsShape, rhsShape []int64, transB bool) (uint32, uint32, bool) {
@@ -457,24 +509,17 @@ func (c *csa2Matcher) matchEinsum(prod *ssaNode, lhsShape, rhsShape []int64, tra
 }
 
 // tracePermChain walks back through permute, transpose, unsqueeze, and copy
-// ops to a 4D float32 tensor with srcShape whose forward axis order equals
-// [0, 1, 2, 3] (or [0, 1, 3, 2] when transLast is true).
+// ops to a 4D float32 tensor with srcShape. It verifies that non-unit axes
+// preserve the forward order [0, 1, 2, 3], or [0, 1, 3, 2] when transLast is true.
 func (c *csa2Matcher) tracePermChain(slot uint32, srcShape []int64, transLast bool) (uint32, bool) {
 	var chain []*ssaNode
 	for cur, step := slot, 0; step < 8; step++ {
 		cur = c.strip(cur, peelCopies)
-		if metaMatches(c.g.meta(cur), srcShape, "float32") && verifyCSA2Perm(chain, transLast) {
+		if metaMatches(c.g.meta(cur), srcShape, "float32") && verifyCSA2Perm(chain, srcShape, transLast) {
 			c.nodes = append(c.nodes, chain...)
 			return cur, true
 		}
-		p := c.prod(cur)
-		if p == nil || p.op.GetUnpackOutputs() != 0 {
-			return 0, false
-		}
-		if op := p.op.GetOp(); op != "aten.permute.default" && op != "aten.transpose.int" && op != "aten.unsqueeze.default" {
-			return 0, false
-		}
-		src, ok := firstSlotArg(p.op)
+		p, src, ok := c.stepPermProd(cur)
 		if !ok {
 			return 0, false
 		}
@@ -483,19 +528,26 @@ func (c *csa2Matcher) tracePermChain(slot uint32, srcShape []int64, transLast bo
 	return 0, false
 }
 
-func verifyCSA2Perm(chain []*ssaNode, transLast bool) bool {
-	axes := []int{0, 1, 2, 3}
+func verifyCSA2Perm(chain []*ssaNode, srcShape []int64, transLast bool) bool {
+	n := len(srcShape)
+	if n == 0 || (transLast && n < 2) {
+		return false
+	}
+	axes, want := make([]int, n), make([]int, n)
+	for i := range n {
+		axes[i], want[i] = i, i
+	}
+	if transLast {
+		want[n-2], want[n-1] = n-1, n-2
+	}
 	for i := len(chain) - 1; i >= 0; i-- {
 		var ok bool
 		if axes, ok = stepCSA2Perm(chain[i].op, axes); !ok {
 			return false
 		}
 	}
-	flat := slices.DeleteFunc(axes, func(a int) bool { return a < 0 })
-	if transLast {
-		return slices.Equal(flat, []int{0, 1, 3, 2})
-	}
-	return slices.Equal(flat, []int{0, 1, 2, 3})
+	isUnit := func(a int) bool { return a < 0 || srcShape[a] == 1 }
+	return slices.Equal(slices.DeleteFunc(axes, isUnit), slices.DeleteFunc(want, isUnit))
 }
 
 func stepCSA2Perm(op *pb.FunctionOp, axes []int) ([]int, bool) {

@@ -312,3 +312,93 @@ func TestRewriteCSA2Attention_NegativeGuards(t *testing.T) {
 		}
 	})
 }
+
+func TestRewriteCSA2Attention_EinsumDecodeViewPermuteView(t *testing.T) {
+	// Exact PyTorch b=1, s=1 torch.einsum lowering from DeepSeekV41Attention.
+	decodeDSL := `
+		%q: bf16[1, 1, 8, 64]
+		%rows: bf16[1, 1, 16, 64]
+		%valid: bool[1, 1, 16]
+		bound %attn_sink: f32[8]
+		%rows_f: f32[1, 1, 16, 64] = aten._to_copy.default(%rows, dtype=f32)
+		%q_f: f32[1, 1, 8, 64] = aten._to_copy.default(%q, dtype=f32)
+		%q_u: f32[1, 1, 8, 64, 1] = aten.unsqueeze.default(%q_f, 4)
+		%q_p1: f32[1, 1, 8, 1, 64] = aten.permute.default(%q_u, [0, 1, 2, 4, 3])
+		%q_p2: f32[8, 64, 1, 1, 1] = aten.permute.default(%q_p1, [2, 4, 0, 1, 3])
+		%q_3d: f32[1, 8, 64] = aten.view.default(%q_p2, [1, 8, 64])
+		%rk_u: f32[1, 1, 1, 16, 64] = aten.unsqueeze.default(%rows_f, 2)
+		%rk_p: f32[64, 16, 1, 1, 1] = aten.permute.default(%rk_u, [4, 3, 0, 1, 2])
+		%rk_c: f32[64, 16, 1, 1, 1] = aten.clone.default(%rk_p, memory_format="contiguous_format")
+		%rk_3d: f32[1, 64, 16] = aten._unsafe_view.default(%rk_c, [1, 64, 16])
+		%sc_3d: f32[1, 8, 16] = aten.bmm.default(%q_3d, %rk_3d)
+		%sc_v1: f32[8, 1, 1, 1, 16] = aten.view.default(%sc_3d, [8, 1, 1, 1, 16])
+		%sc_p: f32[1, 1, 8, 16, 1] = aten.permute.default(%sc_v1, [2, 3, 0, 4, 1])
+		%sc_raw: f32[1, 1, 8, 16] = aten.view.default(%sc_p, [1, 1, 8, 16])
+		%sc_scaled: f32[1, 1, 8, 16] = aten.mul.Scalar(%sc_raw, 0.125)
+		%valid_u: bool[1, 1, 1, 16] = aten.unsqueeze.default(%valid, 2)
+		%inv_mask: bool[1, 1, 1, 16] = aten.bitwise_not.default(%valid_u)
+		%scores: f32[1, 1, 8, 16] = aten.masked_fill.Scalar(%sc_scaled, %inv_mask, -inf)
+		%sink_f: f32[8] = aten._to_copy.default(%attn_sink, dtype=f32)
+		%sink: f32[1, 1, 8, 1] = aten.view.default(%sink_f, [1, 1, 8, 1])
+		%s_amax: f32[1, 1, 8, 1] = aten.amax.default(%scores, [-1], true)
+		%smax: f32[1, 1, 8, 1] = aten.maximum.default(%s_amax, %sink)
+		%s_shift: f32[1, 1, 8, 16] = aten.sub.Tensor(%scores, %smax)
+		%p: f32[1, 1, 8, 16] = aten.exp.default(%s_shift)
+		%p_sum: f32[1, 1, 8, 1] = aten.sum.dim_IntList(%p, [-1], true)
+		%sink_shift: f32[1, 1, 8, 1] = aten.sub.Tensor(%sink, %smax)
+		%sink_exp: f32[1, 1, 8, 1] = aten.exp.default(%sink_shift)
+		%denom: f32[1, 1, 8, 1] = aten.add.Tensor(%p_sum, %sink_exp)
+		%p_u: f32[1, 1, 8, 16, 1] = aten.unsqueeze.default(%p, 4)
+		%p_p1: f32[1, 1, 8, 1, 16] = aten.permute.default(%p_u, [0, 1, 2, 4, 3])
+		%p_p2: f32[8, 16, 1, 1, 1] = aten.permute.default(%p_p1, [2, 4, 0, 1, 3])
+		%p_3d: f32[1, 8, 16] = aten.view.default(%p_p2, [1, 8, 16])
+		%rv_u: f32[1, 1, 1, 16, 64] = aten.unsqueeze.default(%rows_f, 2)
+		%rv_p: f32[16, 64, 1, 1, 1] = aten.permute.default(%rv_u, [3, 4, 0, 1, 2])
+		%rv_3d: f32[1, 16, 64] = aten.view.default(%rv_p, [1, 16, 64])
+		%pv_3d: f32[1, 8, 64] = aten.bmm.default(%p_3d, %rv_3d)
+		%pv_v1: f32[8, 1, 1, 1, 64] = aten.view.default(%pv_3d, [8, 1, 1, 1, 64])
+		%pv_p: f32[1, 1, 8, 64, 1] = aten.permute.default(%pv_v1, [2, 3, 0, 4, 1])
+		%pv: f32[1, 1, 8, 64] = aten.view.default(%pv_p, [1, 1, 8, 64])
+		%o_f: f32[1, 1, 8, 64] = aten.div.Tensor(%pv, %denom)
+		%o: bf16[1, 1, 8, 64] = aten._to_copy.default(%o_f, dtype=bf16)
+		return %o`
+
+	t.Run("fuses_b1_s1_einsum_lowering", func(t *testing.T) {
+		req := parseATenGraph(t, decodeDSL)
+		got, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+		if len(summary) != 1 || summary[0].GetRule() != csa2AttentionRuleName || summary[0].GetAppliedCount() != 1 ||
+			!slices.Equal(opNamesOf(got), []string{csa2AttentionWorkerOp}) ||
+			!metaMatches(got.GetSlotMeta()[got.GetOutputSlots()[0]], []int64{1, 1, 8, 64}, "bfloat16") {
+			t.Fatalf("b=1 s=1 decode rewrite mismatch: summary=%v ops=%v", summary, opNamesOf(got))
+		}
+	})
+
+	b2Header := "%q: {QD}[{B}, {S}, {H}, {D}]\n%rows: {RD}[{B}, {S}, {T}, {D}]\n%valid: bool[{B}, {S}, {T}]\nbound %attn_sink: f32[{H}]\n"
+	b2Base := formatCSA2Core(2, 1, 8, 64, 16, "bf16", "bf16", "bf16", "aten.mul.Scalar", "aten.bitwise_not.default", "-inf", "", b2Header, "return %o")
+	unitSeqMoved := strings.Replace(b2Base,
+		"%q_p: f32[2, 1, 8, 64, 1] = aten.permute.default(%q_u, [0, 1, 2, 4, 3])",
+		"%q_p: f32[2, 8, 64, 1, 1] = aten.permute.default(%q_u, [0, 2, 4, 1, 3])", 1)
+	if got, sum := rewriteDefineFunctionForDevice(parseATenGraph(t, unitSeqMoved), "cuda:0"); len(sum) != 1 || !slices.Equal(opNamesOf(got), []string{csa2AttentionWorkerOp}) {
+		t.Fatalf("moving size-1 seq axis failed to fuse: summary=%v ops=%v", sum, opNamesOf(got))
+	}
+
+	negCases := []struct{ name, dsl string }{
+		{"post_bmm_transpose", strings.Replace(decodeDSL,
+			"%sc_p: f32[1, 1, 8, 16, 1] = aten.permute.default(%sc_v1, [2, 3, 0, 4, 1])",
+			"%sc_p: f32[1, 1, 16, 8, 1] = aten.permute.default(%sc_v1, [2, 3, 4, 0, 1])", 1)},
+		{"pre_bmm_transpose", strings.Replace(decodeDSL,
+			"%q_p2: f32[8, 64, 1, 1, 1] = aten.permute.default(%q_p1, [2, 4, 0, 1, 3])",
+			"%q_p2: f32[64, 8, 1, 1, 1] = aten.permute.default(%q_p1, [4, 2, 0, 1, 3])", 1)},
+		{"non_unit_batch_reorder", strings.Replace(b2Base,
+			"%q_p: f32[2, 1, 8, 64, 1] = aten.permute.default(%q_u, [0, 1, 2, 4, 3])",
+			"%q_p: f32[8, 64, 2, 1, 1] = aten.permute.default(%q_u, [2, 4, 0, 1, 3])", 1)},
+	}
+	for _, tc := range negCases {
+		t.Run("rejects_"+tc.name, func(t *testing.T) {
+			req := parseATenGraph(t, tc.dsl)
+			if got, sum := rewriteDefineFunctionForDevice(req, "cuda:0"); got != req || len(sum) != 0 {
+				t.Fatalf("%s unexpectedly fused: summary=%v ops=%v", tc.name, sum, opNamesOf(got))
+			}
+		})
+	}
+}
