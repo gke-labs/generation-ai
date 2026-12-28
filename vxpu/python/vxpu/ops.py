@@ -41,6 +41,7 @@ import torch
 from torch.library import custom_op
 
 from . import experts_cpu, kernels, tp_runtime, triton_ops
+from .kernels.csa2_attention import validate_csa2_attention_args
 from .kernels.fp8_block_indexed_matvec import validate_fp8_block_indexed_matvec_args
 from .kernels.fp8_block_linear import (
     DEFAULT_BLOCK_K as _FP8_BLOCK_K,
@@ -1776,6 +1777,61 @@ def _(
 
 
 # ---------------------------------------------------------------------------
+# csa2_attention: DeepSeek-V4.1 sink-augmented CSA2 attention core
+
+
+@custom_op("vxpu::csa2_attention", mutates_args=())  # pure tensor work on every device: capturable
+def csa2_attention(
+    q: torch.Tensor, rows: torch.Tensor, valid: torch.Tensor, attn_sink: torch.Tensor, scale: float,
+) -> torch.Tensor:
+    """Computes sink-augmented CSA2 attention over shared single-head KV rows."""
+    validate_csa2_attention_args(q, rows, valid, attn_sink, scale)
+    if q.is_meta:
+        return q.new_empty(q.shape)
+    return select("vxpu::csa2_attention", q, rows, valid, attn_sink, scale).fn(q, rows, valid, attn_sink, scale)
+
+
+def _csa2_attention_context(
+    q: torch.Tensor, rows: torch.Tensor, valid: torch.Tensor, attn_sink: torch.Tensor, scale: float,
+) -> tuple[str, str, dict[str, Any]]:
+    bsz, seq_len, num_heads, head_dim = q.shape
+    ctx: dict[str, Any] = {"head_dim": int(head_dim)}
+    if type(bsz) is int and type(seq_len) is int:
+        ctx["rows"] = bsz * seq_len
+    return q.device.type, f"{bsz}x{seq_len} h={num_heads} t={rows.shape[2]} d={head_dim}", ctx
+
+
+@implementation(
+    "vxpu::csa2_attention",
+    "reference",
+    when="computes float32 sink-augmented attention over shared KV rows matching DeepSeekV41Attention",
+    reference=True,
+)
+def _csa2_attention_reference(
+    q: torch.Tensor, rows: torch.Tensor, valid: torch.Tensor, attn_sink: torch.Tensor, scale: float,
+) -> torch.Tensor:
+    bsz, seq_len, num_heads, t_len, _ = validate_csa2_attention_args(q, rows, valid, attn_sink, scale)
+    if (type(bsz) is int and bsz == 0) or (type(seq_len) is int and seq_len == 0):
+        return q.new_empty(q.shape)
+    if type(t_len) is int and t_len == 0:
+        return torch.zeros_like(q)
+    rows_f = rows.float()
+    scores = torch.einsum("bmhd,bmtd->bmht", q.float(), rows_f) * scale
+    scores = scores.masked_fill(~valid.unsqueeze(2), float("-inf"))
+    sink = attn_sink.float().view(1, 1, num_heads, 1)
+    smax = torch.maximum(scores.amax(dim=-1, keepdim=True), sink)
+    p = torch.exp(scores - smax)
+    denom = p.sum(dim=-1, keepdim=True) + torch.exp(sink - smax)
+    return (torch.einsum("bmht,bmtd->bmhd", p, rows_f) / denom).to(q.dtype)
+
+
+@csa2_attention.register_fake
+def _(q: torch.Tensor, rows: torch.Tensor, valid: torch.Tensor, attn_sink: torch.Tensor, scale: float) -> torch.Tensor:
+    validate_csa2_attention_args(q, rows, valid, attn_sink, scale)
+    return q.new_empty(q.shape)
+
+
+# ---------------------------------------------------------------------------
 # paged_kv_write: scatter new K/V tokens into physical KV page pools
 
 
@@ -2124,6 +2180,7 @@ SELECTION: dict[str, Callable[..., tuple[str, str, dict[str, Any]]]] = {
     "vxpu::fp8_block_indexed_matvec": _fp8_block_indexed_matvec_context,
     "vxpu::fused_qk_norm_rope": _fused_qk_norm_rope_context,
     "vxpu::gqa_attention": _gqa_attention_context,
+    "vxpu::csa2_attention": _csa2_attention_context,
     "vxpu::paged_kv_write": _paged_kv_write_context,
     "vxpu::paged_gqa_attention": _paged_gqa_attention_context,
     "vxpu::hc_sinkhorn": _sinkhorn_context,
