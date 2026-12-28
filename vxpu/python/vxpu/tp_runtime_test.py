@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for vxpu::tp_all_reduce_sum and the lazy TP process-group runtime."""
+"""Unit tests for vxpu TP collective ops and the lazy TP process-group runtime."""
 
 from __future__ import annotations
 
@@ -59,10 +59,15 @@ def _swiglu_ops(*, sharded: bool) -> tuple[list[worker_pb2.FunctionOp], int]:
     return graph_ops, 12
 
 
-def _run_swiglu_worker(
-    tensors: list[torch.Tensor], *, sharded: bool, tp_config: tp_runtime.TPConfig | None
+def _run_define_function_worker(
+    tensors: list[torch.Tensor],
+    graph_ops: list[worker_pb2.FunctionOp],
+    out_slot: int,
+    *,
+    name: str,
+    tp_config: tp_runtime.TPConfig | None,
 ) -> tuple[torch.Tensor, bool]:
-    """Runs a compiled SwiGLU DefineFunction on TensorWorker and returns (output, pg_alive_after_close)."""
+    """Runs a compiled DefineFunction on TensorWorker and returns (output, pg_alive_after_close)."""
     server, servicer = worker_server.create_server(max_workers=2, device="cpu", keep_alive_s=0, tp_config=tp_config)
     port = server.add_insecure_port("127.0.0.1:0")
     server.start()
@@ -81,11 +86,10 @@ def _run_swiglu_worker(
             ).tensor.handle
             for t in tensors
         ]
-        graph_ops, out_slot = _swiglu_ops(sharded=sharded)
         fn = stub.DefineFunction(
             worker_pb2.DefineFunctionRequest(
                 session_id=sid,
-                name="tp_swiglu" if sharded else "ref_swiglu",
+                name=name,
                 num_inputs=1,
                 bound_input_handles=handles[1:],
                 ops=graph_ops,
@@ -109,14 +113,63 @@ def _gloo_rank_main(
     try:
         tensors = [worker_server.bytes_to_tensor(d, s, "float32", torch.device("cpu")) for d, s in payload]
         cfg = tp_runtime.TPConfig(rank=rank, world_size=world_size, master_addr="127.0.0.1", master_port=master_port)
-        out, pg_alive = _run_swiglu_worker(tensors, sharded=True, tp_config=cfg)
+        graph_ops, out_slot = _swiglu_ops(sharded=True)
+        out, pg_alive = _run_define_function_worker(tensors, graph_ops, out_slot, name="tp_swiglu", tp_config=cfg)
         result_queue.put((rank, worker_server.tensor_to_bytes(out), list(out.shape), pg_alive, ""))
     except Exception as exc:
         result_queue.put((rank, b"", [], True, f"{type(exc).__name__}: {exc}"))
 
 
+def _gloo_all_gather_rank_main(
+    rank: int,
+    direct_port: int,
+    worker_port: int,
+    cases: list[tuple[str, bytes, list[int], int]],
+    proj_payload: list[tuple[bytes, list[int]]],
+    result_queue: Queue[Any],
+) -> None:
+    try:
+        tp_runtime.configure(tp_runtime.TPConfig(rank=rank, world_size=2, master_addr="127.0.0.1", master_port=direct_port))
+        ops_ns: Any = getattr(torch.ops, "vxpu")
+        outputs: dict[str, tuple[bytes, list[int]]] = {}
+        try:
+            for label, raw, shape, dim in cases:
+                shard = worker_server.bytes_to_tensor(raw, shape, "float32", torch.device("cpu"))
+                got = cast(torch.Tensor, ops_ns.tp_all_gather.default(shard, dim))
+                outputs[label] = (worker_server.tensor_to_bytes(got), list(got.shape))
+
+            def _compiled_gather(t: torch.Tensor) -> torch.Tensor:
+                return cast(torch.Tensor, ops_ns.tp_all_gather.default(t, -2))
+
+            compiled = torch.compile(_compiled_gather, backend="inductor", fullgraph=True)
+            _, raw_3d, shape_3d, _ = cases[-1]
+            shard_3d = worker_server.bytes_to_tensor(raw_3d, shape_3d, "float32", torch.device("cpu"))
+            with torch.no_grad():
+                compiled_out = compiled(shard_3d)
+            outputs["compiled_neg2"] = (worker_server.tensor_to_bytes(compiled_out), list(compiled_out.shape))
+        finally:
+            tp_runtime.destroy()
+
+        worker_cfg = tp_runtime.TPConfig(rank=rank, world_size=2, master_addr="127.0.0.1", master_port=worker_port)
+        proj_tensors = [worker_server.bytes_to_tensor(d, s, "float32", torch.device("cpu")) for d, s in proj_payload]
+        proj_ops = [
+            _op("aten.t.default", 1),
+            _op("aten.mm.default", 0, 2),
+            worker_pb2.FunctionOp(
+                op="vxpu.tp_all_gather.default",
+                args=[worker_pb2.OpArg(value_slot=3), worker_pb2.OpArg(int_val=-1)],
+            ),
+        ]
+        proj_out, pg_alive = _run_define_function_worker(proj_tensors, proj_ops, 4, name="tp_lm_head", tp_config=worker_cfg)
+        outputs["define_fn_lm_head"] = (worker_server.tensor_to_bytes(proj_out), list(proj_out.shape))
+        result_queue.put((rank, outputs, pg_alive, ""))
+    except Exception as exc:
+        tp_runtime.destroy()
+        result_queue.put((rank, {}, True, f"{type(exc).__name__}: {exc}"))
+
+
 class TPRuntimeTest(unittest.TestCase):
-    """Verifies vxpu::tp_all_reduce_sum single-rank, FakeTensor, Inductor, and 2-rank Gloo execution."""
+    """Verifies vxpu TP collective ops across single-rank, FakeTensor, Inductor, and 2-rank Gloo."""
 
     def tearDown(self) -> None:
         tp_runtime.destroy()
@@ -148,13 +201,58 @@ class TPRuntimeTest(unittest.TestCase):
         with plan.override_env("VXPU_TP_WORLD_SIZE", "2"), plan.override_env("VXPU_TP_RANK", "1"):
             self.assertEqual(tp_runtime.config_from_env(), tp_runtime.TPConfig(rank=1, world_size=2))
 
+    def test_all_gather_single_rank_fake_meta_empty_and_compile(self) -> None:
+        """Verifies tp_all_gather single-rank clone, dim normalization, empty/meta/FakeTensor shapes, and compile."""
+        x = torch.randn(3, 8, dtype=torch.float32)
+        ops_ns: Any = getattr(torch.ops, "vxpu")
+        for out in (
+            cast(torch.Tensor, ops_ns.tp_all_gather.default(x)),
+            cast(torch.Tensor, ops_ns.tp_all_gather.default(x, -2)),
+            cast(torch.Tensor, ops.tp_all_gather(x, dim=0)),
+        ):
+            torch.testing.assert_close(out, x)
+            self.assertNotEqual(out.data_ptr(), x.data_ptr())
+
+        with self.assertRaises(IndexError):
+            ops_ns.tp_all_gather.default(x, 2)
+        with self.assertRaises(IndexError):
+            ops_ns.tp_all_gather.default(x, -3)
+        with self.assertRaises(ValueError):
+            ops_ns.tp_all_gather.default(torch.tensor(1.0), 0)
+
+        self.assertEqual(tuple(cast(torch.Tensor, ops_ns.tp_all_gather.default(torch.empty(0, 4))).shape), (0, 4))
+        meta_out = cast(torch.Tensor, ops_ns.tp_all_gather.default(torch.empty((1, 8), device="meta")))
+        self.assertEqual((tuple(meta_out.shape), meta_out.device.type), ((1, 8), "meta"))
+
+        with FakeTensorMode():
+            fake_in = torch.empty((1, 3, 16), dtype=torch.bfloat16)
+            fake_out = cast(torch.Tensor, ops_ns.tp_all_gather.default(fake_in))
+            self.assertEqual((tuple(fake_out.shape), fake_out.dtype, fake_out.device), ((1, 3, 16), torch.bfloat16, fake_in.device))
+
+        tp_runtime.configure(tp_runtime.TPConfig(rank=0, world_size=4))
+        self.assertEqual(tuple(cast(torch.Tensor, ops_ns.tp_all_gather.default(torch.empty(0, 4), -1)).shape), (0, 16))
+        self.assertEqual(tuple(cast(torch.Tensor, ops_ns.tp_all_gather.default(torch.empty((1, 8), device="meta"), -1)).shape), (1, 32))
+        with FakeTensorMode():
+            self.assertEqual(tuple(cast(torch.Tensor, ops_ns.tp_all_gather.default(torch.empty(1, 8))).shape), (1, 32))
+            self.assertEqual(tuple(cast(torch.Tensor, ops_ns.tp_all_gather.default(torch.empty(2, 3, 4), 1)).shape), (2, 12, 4))
+            self.assertEqual(tuple(cast(torch.Tensor, ops_ns.tp_all_gather.default(torch.empty(2, 3, 4), -3)).shape), (8, 3, 4))
+        tp_runtime.destroy()
+
+        def _ag(t: torch.Tensor) -> torch.Tensor:
+            return cast(torch.Tensor, ops_ns.tp_all_gather.default(t, -1))
+
+        compiled = torch.compile(_ag, backend="inductor", fullgraph=True)
+        with torch.no_grad():
+            torch.testing.assert_close(compiled(x), x)
+
     def test_two_rank_gloo_swiglu_define_function(self) -> None:
         """Executes a 2-rank sharded SwiGLU MLP DefineFunction over CPU Gloo and matches unsharded output."""
         gen = torch.Generator().manual_seed(2026)
         x = torch.randn(4, 16, generator=gen)
         w_gate, w_up = torch.randn(32, 16, generator=gen), torch.randn(32, 16, generator=gen)
         w_down, b_down = torch.randn(16, 32, generator=gen), torch.randn(16, generator=gen)
-        ref_out, ref_pg_alive = _run_swiglu_worker([x, w_gate, w_up, w_down, b_down], sharded=False, tp_config=None)
+        ref_ops, ref_slot = _swiglu_ops(sharded=False)
+        ref_out, ref_pg_alive = _run_define_function_worker([x, w_gate, w_up, w_down, b_down], ref_ops, ref_slot, name="ref_swiglu", tp_config=None)
         self.assertFalse(ref_pg_alive)
 
         with socket.socket() as sock:
@@ -310,6 +408,54 @@ class TPRuntimeTest(unittest.TestCase):
             with mock.patch.object(tp_runtime, "_group_name", "tp0"):
                 torch.testing.assert_close(tp_runtime.all_reduce_sum(x), x + 1)
             self.assertEqual((rendezvous_attempts, c10d_calls), (2, 3))
+
+    def test_two_rank_gloo_all_gather(self) -> None:
+        """Verifies 2-rank CPU Gloo all_gather parity across dims, compile, and DefineFunction projection."""
+        gen = torch.Generator().manual_seed(2027)
+        expected: dict[str, torch.Tensor] = {
+            "decode_neg1": torch.randn(1, 16, generator=gen),
+            "multirow_neg1": torch.randn(3, 16, generator=gen),
+            "dim0": torch.randn(4, 3, 4, generator=gen),
+            "dim1": torch.randn(2, 6, 4, generator=gen),
+            "empty_neg1": torch.empty(0, 8, dtype=torch.float32),
+            "neg2": torch.randn(2, 6, 4, generator=gen),
+        }
+        dims = {"decode_neg1": -1, "multirow_neg1": -1, "dim0": 0, "dim1": 1, "empty_neg1": -1, "neg2": -2}
+        x_lm, w_lm = torch.randn(2, 12, generator=gen), torch.randn(16, 12, generator=gen)
+        expected["compiled_neg2"] = expected["neg2"]
+        expected["define_fn_lm_head"] = torch.mm(x_lm, w_lm.t())
+
+        with socket.socket() as s1, socket.socket() as s2:
+            s1.bind(("127.0.0.1", 0))
+            s2.bind(("127.0.0.1", 0))
+            direct_port, worker_port = int(s1.getsockname()[1]), int(s2.getsockname()[1])
+
+        ctx = mp.get_context("spawn")
+        q: Queue[Any] = ctx.Queue()
+        procs: list[Any] = []
+        for rank in range(2):
+            rank_cases: list[tuple[str, bytes, list[int], int]] = [
+                (label, worker_server.tensor_to_bytes(shard), list(shard.shape), dim)
+                for label, dim in dims.items()
+                for shard in (expected[label].chunk(2, dim=dim)[rank].contiguous(),)
+            ]
+            w_shard = w_lm.chunk(2, dim=0)[rank].contiguous()
+            proj_payload = [(worker_server.tensor_to_bytes(t), list(t.shape)) for t in (x_lm, w_shard)]
+            proc = ctx.Process(target=_gloo_all_gather_rank_main, args=(rank, direct_port, worker_port, rank_cases, proj_payload, q))
+            proc.start()
+            procs.append(proc)
+
+        for proc in procs:
+            proc.join(timeout=60)
+            self.assertEqual(proc.exitcode, 0)
+        for rank, outputs, pg_alive, err in sorted((q.get(timeout=10) for _ in range(2)), key=lambda r: r[0]):
+            self.assertEqual(err, "", f"rank {rank} failed: {err}")
+            self.assertFalse(pg_alive, f"rank {rank} leaked distributed process group on close")
+            for label, want in expected.items():
+                raw, shape = outputs[label]
+                got = worker_server.bytes_to_tensor(raw, shape, "float32", torch.device("cpu"))
+                self.assertEqual(tuple(got.shape), tuple(want.shape), f"rank {rank} {label} shape mismatch")
+                torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":

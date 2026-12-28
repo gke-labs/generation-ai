@@ -955,6 +955,21 @@ def _(x: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(x)
 
 
+@custom_op("vxpu::tp_all_gather", mutates_args=())  # functional collective: capturable
+def tp_all_gather(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    """Gathers x across all active tensor-parallel worker ranks along dim.
+
+    Returns an unaliased copy of x when world_size == 1 or no tensor-parallel
+    process group is active.
+    """
+    return tp_runtime.all_gather(x, dim)
+
+
+@tp_all_gather.register_fake
+def _(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    return x.new_empty(tp_runtime.all_gather_shape(x, dim))
+
+
 # ---------------------------------------------------------------------------
 # int4_linear: packed 4-bit quantized linear projection (group-wise affine)
 
