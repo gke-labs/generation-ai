@@ -5210,7 +5210,10 @@ def _decode_literal_arg(kind: str | None, arg: worker_pb2.OpArg, device: torch.d
     if kind == "dtype_val":
         return resolve_dtype(arg.dtype_val)
     if kind == "device_val":
-        return device if not arg.device_val else resolve_device(arg.device_val)
+        if not arg.device_val:
+            return device
+        resolved = resolve_device(arg.device_val)
+        return device if resolved.type == device.type else resolved
     if kind == "memory_format_val":
         return _lookup(_MEMORY_FORMATS, "memory_format", arg.memory_format_val)
     if kind == "layout_val":
@@ -8635,6 +8638,28 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             return "tpu"
         return "cpu"
 
+    def _target_device_spec_locked(self, requested: str) -> str:
+        """Resolves a session device spec, preserving the default index for bare types."""
+        default_spec = self._default_device_spec_locked()
+        if not requested:
+            return default_spec
+        req = requested.strip()
+        if req and ":" not in req:
+            default_type, sep, default_idx = default_spec.strip().partition(":")
+            if sep and default_idx:
+                if (
+                    not torchtpu_runtime.should_use_torch_tpu(req)
+                    and not torchtpu_runtime.should_use_torch_tpu(default_spec)
+                ):
+                    same_type = xla_runtime.normalize_device_type(req) == xla_runtime.normalize_device_type(
+                        default_type
+                    )
+                else:
+                    same_type = req.lower() == default_type.lower()
+                if same_type:
+                    return default_spec
+        return requested
+
     def _resolve_default_device_locked(self) -> torch.device:
         if self._default_device_resolved is not None:
             return self._default_device_resolved
@@ -8874,7 +8899,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         spmd: xla_runtime.SPMDMesh | None = None
         with self._lock:
-            target_spec = request.device or self._default_device_spec_locked()
+            target_spec = self._target_device_spec_locked(request.device)
             if request.HasField("mesh"):
                 if torchtpu_runtime.should_use_torch_tpu(target_spec):
                     context.abort(
@@ -8949,7 +8974,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                 _configure_xla_cache(self._xla_cache_dir)
             try:
                 if request.device:
-                    device = resolve_device(request.device)
+                    device = resolve_device(target_spec)
                 elif spmd is not None:
                     device = resolve_device(target_spec)
                     self._default_device_resolved = device
@@ -9688,7 +9713,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
     ) -> tuple[str, torch.device]:
         """Creates a live worker session in-process and returns (session_id, device)."""
         with self._lock:
-            target_spec = device or self._default_device_spec_locked()
+            target_spec = self._target_device_spec_locked(device)
             if spmd is not None:
                 if torchtpu_runtime.should_use_torch_tpu(target_spec):
                     raise RuntimeError(
@@ -9714,10 +9739,8 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                             f"active session mesh {list(active.spmd.mesh_shape)}/{list(active.spmd.mesh_axes)}"
                         )
                 _configure_xla_cache(self._xla_cache_dir)
-                if device:
-                    dev = resolve_device(device)
-                else:
-                    dev = resolve_device(target_spec)
+                dev = resolve_device(target_spec)
+                if not device:
                     self._default_device_resolved = dev
                 self._xla_mode = "spmd"
                 self._active_spmd = spmd
@@ -9731,7 +9754,7 @@ class TensorWorkerServicer(worker_pb2_grpc.TensorWorkerServicer):
                             "cannot open a non-SPMD XLA session after XLA SPMD mode is enabled"
                         )
                     _configure_xla_cache(self._xla_cache_dir)
-                dev = resolve_device(device) if device else self._resolve_default_device_locked()
+                dev = resolve_device(target_spec) if device else self._resolve_default_device_locked()
                 if dev.type == "xla" and self._xla_mode is None:
                     self._xla_mode = "non_spmd"
             session_id = uuid.uuid4().hex
