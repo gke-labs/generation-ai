@@ -373,7 +373,20 @@ func selfSlotArg(op *pb.FunctionOp) (uint32, bool) {
 	return found, seen
 }
 
+type whileLoopSubgraphs struct {
+	// cond holds the parsed SSA graph for WhileLoopOp.Cond, or nil for a valid zero-op subgraph.
+	cond *ssaGraph
+	// body holds the parsed SSA graph for WhileLoopOp.Body, or nil for a valid zero-op subgraph.
+	body *ssaGraph
+	// ok reports whether both subgraphs are structurally valid and analyzable.
+	ok bool
+}
+
 func isMutatedPath(g *ssaGraph, roots []uint32) bool {
+	return isMutatedPathAtDepth(g, roots, 0, false)
+}
+
+func isMutatedPathAtDepth(g *ssaGraph, roots []uint32, depth int, forbidOutputs bool) bool {
 	seen, queue := make(map[uint32]bool, len(roots)*2), make([]uint32, 0, len(roots)*2)
 	push := func(s uint32) {
 		if !seen[s] {
@@ -386,6 +399,9 @@ func isMutatedPath(g *ssaGraph, roots []uint32) bool {
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
+		if forbidOutputs && g.isGraphOutput(cur) {
+			return true
+		}
 		if p := g.producer(cur); p != nil {
 			if !p.pure {
 				return true
@@ -400,7 +416,10 @@ func isMutatedPath(g *ssaGraph, roots []uint32) bool {
 		}
 		for _, u := range g.uses(cur) {
 			if !u.pure {
-				return true
+				if u.op.GetWhileLoop() == nil || whileLoopMutatesSlot(g, u, cur, depth) {
+					return true
+				}
+				continue
 			}
 			if !isMayAliasOp(u.op) {
 				continue
@@ -424,6 +443,67 @@ func isMutatedPath(g *ssaGraph, roots []uint32) bool {
 		}
 	}
 	return false
+}
+
+func whileLoopMutatesSlot(g *ssaGraph, u *ssaNode, slot uint32, depth int) bool {
+	wl := u.op.GetWhileLoop()
+	if wl == nil || depth >= maxSubgraphDepth || slices.Contains(wl.GetCarriedSlots(), slot) {
+		return true
+	}
+	nCarried := len(wl.GetCarriedSlots())
+	var invRoots []uint32
+	for j, inv := range wl.GetInvariantSlots() {
+		if inv == slot {
+			invRoots = append(invRoots, uint32(nCarried+j))
+		}
+	}
+	subs := whileLoopGraphsFor(g, u)
+	if len(invRoots) == 0 || !subs.ok {
+		return true
+	}
+	if subs.cond != nil && isMutatedPathAtDepth(subs.cond, invRoots, depth+1, false) {
+		return true
+	}
+	if subs.body == nil {
+		return slices.ContainsFunc(wl.GetBody().GetOutputSlots(), func(out uint32) bool { return slices.Contains(invRoots, out) })
+	}
+	return isMutatedPathAtDepth(subs.body, invRoots, depth+1, true)
+}
+
+func whileLoopGraphsFor(g *ssaGraph, node *ssaNode) whileLoopSubgraphs {
+	if entry, ok := g.whileLoopGraphs[node.idx]; ok {
+		return entry
+	}
+	wl := node.op.GetWhileLoop()
+	nCarried := len(wl.GetCarriedSlots())
+	expected := int64(nCarried) + int64(len(wl.GetInvariantSlots()))
+	var entry whileLoopSubgraphs
+	if wl != nil && wl.GetSpeculation() == nil && nCarried > 0 && expected <= math.MaxUint32 {
+		condG, okC := buildSubgraphSSA(wl.GetCond(), uint32(expected), 1, g.req.GetProvenance())
+		bodyG, okB := buildSubgraphSSA(wl.GetBody(), uint32(expected), nCarried, g.req.GetProvenance())
+		if okC && okB {
+			entry = whileLoopSubgraphs{cond: condG, body: bodyG, ok: true}
+		}
+	}
+	if g.whileLoopGraphs == nil {
+		g.whileLoopGraphs = make(map[int]whileLoopSubgraphs)
+	}
+	g.whileLoopGraphs[node.idx] = entry
+	return entry
+}
+
+func buildSubgraphSSA(sub *pb.FunctionSubgraph, expectedInputs uint32, expectedOutputs int, prov *pb.FunctionProvenance) (*ssaGraph, bool) {
+	if sub == nil || sub.GetNumInputs() != expectedInputs || len(sub.GetOutputSlots()) != expectedOutputs {
+		return nil, false
+	}
+	if len(sub.GetOps()) == 0 {
+		return nil, len(sub.GetSlotMeta()) == int(expectedInputs) &&
+			!slices.ContainsFunc(sub.GetOutputSlots(), func(s uint32) bool { return s >= expectedInputs })
+	}
+	return newSSAGraph(&pb.DefineFunctionRequest{
+		NumInputs: sub.GetNumInputs(), Ops: sub.GetOps(),
+		OutputSlots: sub.GetOutputSlots(), SlotMeta: sub.GetSlotMeta(), Provenance: prov,
+	})
 }
 
 // sharedSplitOutputSafe checks that an M == 1 dim-1 split view (contiguous,
