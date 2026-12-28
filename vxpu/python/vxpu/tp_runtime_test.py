@@ -373,7 +373,7 @@ class TPRuntimeTest(unittest.TestCase):
                 self.assertEqual((len(allocs), len(rendezvous_calls)), (2, 2))
 
     def test_symm_mem_rendezvous_failure_is_sticky_until_destroy(self) -> None:
-        """Verifies rendezvous failure falls back to c10d and is not retried on subsequent calls."""
+        """Verifies rendezvous failure warns once, falls back to c10d, and resets on destroy."""
         rendezvous_attempts = 0
         c10d_calls = 0
 
@@ -384,7 +384,7 @@ class TPRuntimeTest(unittest.TestCase):
             del buf, group
             nonlocal rendezvous_attempts
             rendezvous_attempts += 1
-            raise RuntimeError("P2P unavailable")
+            raise RuntimeError("detected allocations from overlapping devices from different ranks")
 
         def fake_c10d(x: torch.Tensor, group_name: str) -> torch.Tensor:
             del group_name
@@ -401,13 +401,44 @@ class TPRuntimeTest(unittest.TestCase):
             mock.patch.object(symm_mem, "rendezvous", side_effect=failing_rendezvous),
             mock.patch.object(tp_runtime, "_c10d_all_reduce_sum", side_effect=fake_c10d),
         ):
-            torch.testing.assert_close(tp_runtime.all_reduce_sum(x), x + 1)
-            torch.testing.assert_close(tp_runtime.all_reduce_sum(x), x + 1)
+            with self.assertLogs(tp_runtime.__name__, level="WARNING") as logs:
+                torch.testing.assert_close(tp_runtime.all_reduce_sum(x), x + 1)
+                torch.testing.assert_close(tp_runtime.all_reduce_sum(x), x + 1)
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn("overlapping devices from different ranks", logs.output[0])
+            self.assertIn("CUDA_VISIBLE_DEVICES", logs.output[0])
+            self.assertIn("--device=cuda:<rank>", logs.output[0])
+            self.assertIn("_c10d_functional.all_reduce", logs.output[0])
             self.assertEqual((rendezvous_attempts, c10d_calls), (1, 2))
             tp_runtime.destroy()
-            with mock.patch.object(tp_runtime, "_group_name", "tp0"):
+            with (
+                mock.patch.object(tp_runtime, "_group_name", "tp0"),
+                self.assertLogs(tp_runtime.__name__, level="WARNING") as after_destroy_logs,
+            ):
                 torch.testing.assert_close(tp_runtime.all_reduce_sum(x), x + 1)
+            self.assertEqual(len(after_destroy_logs.output), 1)
             self.assertEqual((rendezvous_attempts, c10d_calls), (2, 3))
+
+            tp_runtime.destroy()
+            one_shot_attempts = 0
+
+            def failing_one_shot(slot: torch.Tensor, group_name: str) -> torch.Tensor:
+                del slot, group_name
+                nonlocal one_shot_attempts
+                one_shot_attempts += 1
+                raise RuntimeError("one_shot unsupported")
+
+            with (
+                mock.patch.object(tp_runtime, "_group_name", "tp0"),
+                mock.patch.object(symm_mem, "rendezvous", return_value=object()),
+                mock.patch.object(tp_runtime, "_symm_mem_one_shot_all_reduce", side_effect=failing_one_shot),
+                self.assertLogs(tp_runtime.__name__, level="WARNING") as one_shot_logs,
+            ):
+                torch.testing.assert_close(tp_runtime.all_reduce_sum(x), x + 1)
+                torch.testing.assert_close(tp_runtime.all_reduce_sum(x), x + 1)
+            self.assertEqual((one_shot_attempts, len(one_shot_logs.output)), (1, 1))
+            self.assertIn("one_shot unsupported", one_shot_logs.output[0])
+            self.assertIn("CUDA_VISIBLE_DEVICES", one_shot_logs.output[0])
 
     def test_two_rank_gloo_all_gather(self) -> None:
         """Verifies 2-rank CPU Gloo all_gather parity across dims, compile, and DefineFunction projection."""
