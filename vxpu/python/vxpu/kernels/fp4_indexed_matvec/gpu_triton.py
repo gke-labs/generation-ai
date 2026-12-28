@@ -34,18 +34,46 @@ from . import validate_fp4_indexed_matvec_args
 _kernel: Any = load_triton_kernel(__package__, "fp4_indexed_matvec_kernel")
 
 
-def _select_tiles(K: int, block_size: int) -> tuple[int, int, int, int]:
-    """Chooses (BN, BK, num_warps, scale_mode) for the Triton FP4 indexed matvec kernel."""
-    bn = 8
-    bk = min(512, next_pow2(K, minimum=16))
-    num_warps = 4 if bk >= 128 else 2
+def _select_tiles(N: int, K: int, block_size: int, top_k: int) -> tuple[int, int, int, int, int]:
+    """Chooses (BN, BK, BK_TAIL, num_warps, scale_mode) for the Triton FP4 indexed matvec kernel."""
+    if K >= 512:
+        bk = 512
+    else:
+        p2 = 1 << (K.bit_length() - 1) if K > 0 else 16
+        if (
+            K >= 32
+            and (K & (K - 1)) != 0
+            and p2 >= block_size
+            and p2 % block_size == 0
+            and block_size % 2 == 0
+            and (K - p2) <= p2 // 2
+        ):
+            bk = p2
+        else:
+            bk = min(512, next_pow2(K, minimum=16))
+
     if block_size % bk == 0:
         scale_mode = 1
     elif bk % block_size == 0 and block_size % 2 == 0:
         scale_mode = 0
     else:
         scale_mode = 2
-    return bn, bk, num_warps, scale_mode
+
+    rem = K % bk
+    bk_tail = 0
+    if scale_mode == 0 and 0 < rem <= bk // 2:
+        cand = next_pow2(rem, minimum=max(16, block_size))
+        if cand < bk and cand % block_size == 0:
+            bk_tail = cand
+
+    if scale_mode in (0, 1) and N >= 2048 and ((N + 15) // 16) * top_k >= 1024 and K <= 2304:
+        bn = 16
+        num_warps = 2
+    else:
+        bn = 8
+        num_warps = 4 if bk >= 128 else 2
+
+    return bn, bk, bk_tail, num_warps, scale_mode
 
 
 def _run_fp4_indexed_matvec(
@@ -78,7 +106,8 @@ def _run_fp4_indexed_matvec(
     stride_xr = x_c.stride(1) if x_c.ndim == 3 else 0
 
     block_size = K // num_blocks
-    bn, bk, num_warps, scale_mode = _select_tiles(K, block_size)
+    bn, bk, bk_tail, num_warps, scale_mode = _select_tiles(N, K, block_size, top_k)
+    rem = K % bk
     n_blocks = (N + bn - 1) // bn
     kern: Any = wrap_triton(_kernel, traced=traced)
     with launch_device_context(x.device, traced=traced):
@@ -102,8 +131,12 @@ def _run_fp4_indexed_matvec(
             BLOCK_SIZE=block_size,
             BN=bn,
             BK=bk,
+            BK_TAIL=bk_tail,
             IS_E8M0=is_e8m0,
             SCALE_MODE=scale_mode,
+            EVEN_K=(rem == 0),
+            EVEN_TAIL=(bk_tail > 0 and rem == bk_tail),
+            EVEN_N=(N % bn == 0),
             num_warps=num_warps,
             num_stages=2,
         )
