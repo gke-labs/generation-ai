@@ -6057,6 +6057,176 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         self.assertEqual(observed_w_views[0][1], sess.get_tensor(h_w).data_ptr())
         torch.testing.assert_close(sess.get_tensor(h_mut), 4.0 * w.t())
 
+    def test_define_function_while_loop_aoti_cudagraph_reuses_fresh_bound_weight_views(self) -> None:
+        from torch.utils import _pytree as pytree
+
+        arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
+        res = worker_memory.ResidentTensor
+        # Dynamic: 0=step, 1=acc, 2=ro_w. Bound: 3=w.
+        # Pre-loop: 4=t(w), 5=transpose(w), 6=clone(w) -> > _MAX_FOLD_SOURCE_MULTIPLICITY so unfolded.
+        # Body inputs: 0=step, 1=acc, 2=t(w), 3=transpose(w), 4=clone(w), 5=ro_w.
+        cond = worker_pb2.FunctionSubgraph(
+            num_inputs=6,
+            ops=[op(op="aten.lt.Scalar", args=[arg(value_slot=0), arg(int_val=2)])],
+            output_slots=[6],
+        )
+        body = worker_pb2.FunctionSubgraph(
+            num_inputs=6,
+            ops=[
+                op(op="aten.add.Tensor", args=[arg(value_slot=1), arg(value_slot=2)]),
+                op(op="aten.add.Tensor", args=[arg(value_slot=6), arg(value_slot=3)]),
+                op(op="aten.add.Tensor", args=[arg(value_slot=7), arg(value_slot=4)]),
+                op(op="aten.add.Tensor", args=[arg(value_slot=8), arg(value_slot=5)]),
+                op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+            ],
+            output_slots=[10, 9],
+        )
+        req = worker_pb2.DefineFunctionRequest(
+            name="aoti_licm_views_while",
+            num_inputs=3,
+            bound_input_handles=[101],
+            compile=True,
+            compile_mode="reduce-overhead",
+            ops=[
+                op(op="aten.t.default", args=[arg(value_slot=3)]),
+                op(op="aten.transpose.int", args=[arg(value_slot=3), arg(int_val=0), arg(int_val=1)]),
+                op(op="aten.clone.default", args=[arg(value_slot=3)]),
+                op(
+                    while_loop=worker_pb2.WhileLoopOp(
+                        cond=cond,
+                        body=body,
+                        carried_slots=[0, 1],
+                        invariant_slots=[4, 5, 6, 2],
+                    ),
+                    unpack_outputs=2,
+                ),
+            ],
+            output_slots=[7, 8],
+        )
+
+        captures, replays, syncs = 0, 0, 0
+        capturing: list[object | None] = [None]
+
+        class _FakeCUDAGraph:
+            def __init__(self) -> None:
+                self.fn: Callable[[], None] | None = None
+
+            def replay(self) -> None:
+                nonlocal replays
+                replays += 1
+                assert self.fn is not None
+                self.fn()
+
+        @contextlib.contextmanager
+        def _fake_graph(g: _FakeCUDAGraph) -> Generator[None, None, None]:
+            nonlocal captures
+            captures += 1
+            capturing[0] = g
+            try:
+                yield
+            finally:
+                capturing[0] = None
+
+        def _count_sync(*_a: object, **_kw: object) -> None:
+            nonlocal syncs
+            syncs += 1
+
+        class _FakeBodyLoader:
+            def get_call_spec(self) -> Sequence[str]:
+                return ()
+
+            def run(self, inputs: list[torch.Tensor]) -> list[object]:
+                step_t, acc_t, wt_t, tr_t, cl_t, ro_t = inputs
+                if isinstance(g := capturing[0], _FakeCUDAGraph):
+                    step_buf, acc_buf = torch.empty_like(step_t), torch.empty_like(acc_t)
+                    # Capture views' underlying addresses via storage + layout (as real CUDA graphs do).
+                    wt_snap = wt_t.clone()
+                    tr_snap = tr_t.clone()
+                    ro_ref = weakref.ref(ro_t)
+
+                    def _replay() -> None:
+                        ro_live = ro_ref()
+                        assert ro_live is not None
+                        step_buf.copy_(step_t + 1)
+                        acc_buf.copy_(acc_t + wt_snap + tr_snap + cl_t + ro_live)
+
+                    g.fn = _replay
+                    return [step_buf, acc_buf]
+                return [step_t + 1, acc_t + wt_t + tr_t + cl_t + ro_t]
+
+        class _FakeCondLoader:
+            def get_call_spec(self) -> Sequence[str]:
+                return ()
+
+            def run(self, inputs: list[torch.Tensor]) -> list[object]:
+                return [inputs[0] < 2]
+
+        body_pkg = worker_server._AOTIPackageFunction(  # pyright: ignore[reportPrivateUsage]
+            name="aoti_licm_body",
+            num_inputs=6,
+            num_outputs=2,
+            mutated_inputs=frozenset(),
+            _loader=_FakeBodyLoader(),
+            _out_spec=pytree.tree_flatten((torch.empty(0), torch.empty(0)))[1],
+        )
+        cond_pkg = worker_server._AOTIPackageFunction(  # pyright: ignore[reportPrivateUsage]
+            name="aoti_licm_cond",
+            num_inputs=6,
+            num_outputs=1,
+            mutated_inputs=frozenset(),
+            _loader=_FakeCondLoader(),
+            _out_spec=pytree.tree_flatten((torch.empty(0),))[1],
+        )
+
+        def _fake_load(
+            sub_fn: worker_server._CompiledFunction,  # pyright: ignore[reportPrivateUsage]
+            *_args: object,
+            **_kwargs: object,
+        ) -> worker_server._AOTIPackageFunction:  # pyright: ignore[reportPrivateUsage]
+            return cond_pkg if sub_fn.num_outputs == 1 else body_pkg
+
+        w1 = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+        w2 = torch.tensor([[10.0, 20.0], [30.0, 40.0]])
+        ro = torch.tensor([[0.5, 0.5], [0.5, 0.5]])
+
+        with tempfile.TemporaryDirectory(prefix="vxpu-aoti-wl-views-") as td:
+            fn = worker_server.compile_function(req, torch.device("cuda:0"), define_aoti_dir=td)
+            self.assertIsNone(fn.fold_plan)
+            wl = fn.ops[-1].while_loop
+            assert wl is not None
+            self.assertEqual(wl.body.static_input_slots, frozenset({2, 3}))
+
+            with (
+                mock.patch.object(aoti, "target_device", return_value="cuda:mock"),
+                mock.patch.object(worker_server, "_load_or_compile_define_aoti_package", side_effect=_fake_load),
+                mock.patch.object(torch.cuda, "CUDAGraph", _FakeCUDAGraph),
+                mock.patch.object(torch.cuda, "graph", _fake_graph),
+                mock.patch.object(torch.cuda, "synchronize", _count_sync),
+            ):
+                # Call #1: iter 0 warms eagerly, iter 1 captures once and replays once.
+                out1 = fn.execute([res(torch.tensor(0)), res(torch.zeros((2, 2))), res(ro, read_only=True), res(w1)])
+                self.assertEqual((captures, replays, syncs), (1, 1, 1))
+                torch.testing.assert_close(out1[1].tensor, 2.0 * (2.0 * w1.t() + w1 + ro))
+                st = next(iter(wl.body._aoti_cudagraphs._states.values()))  # pyright: ignore[reportPrivateUsage]
+                refs_by_slot = {s.slot: s.ref for s in st.static_inputs}
+                self.assertEqual(set(refs_by_slot), {2, 3, 5})
+                self.assertIsNone(refs_by_slot[2])
+                self.assertIsNone(refs_by_slot[3])
+                self.assertIsNotNone(refs_by_slot[5])  # Non-bound read_only keeps ABA weakref guard.
+                del st, refs_by_slot
+                gc.collect()
+
+                # Call #2: fresh aten.t/transpose views of w1 hit the cached graph with zero recaptures.
+                out2 = fn.execute([res(torch.tensor(0)), res(torch.ones((2, 2))), res(ro, read_only=True), res(w1)])
+                self.assertEqual((captures, replays, syncs), (1, 3, 1))
+                torch.testing.assert_close(out2[1].tensor, torch.ones((2, 2)) + 2.0 * (2.0 * w1.t() + w1 + ro))
+
+                # Call #3: swapping bound weight to a different address misses and recaptures cleanly.
+                out3 = fn.execute([res(torch.tensor(0)), res(torch.zeros((2, 2))), res(ro, read_only=True), res(w2)])
+                self.assertEqual((captures, replays, syncs), (2, 5, 2))
+                torch.testing.assert_close(out3[1].tensor, 2.0 * (2.0 * w2.t() + w2 + ro))
+            fn.close()
+
     def test_persistent_xla_hlo_cache(self) -> None:
         events: list[tuple[object, ...]] = []
         init_calls: list[tuple[str, bool]] = []

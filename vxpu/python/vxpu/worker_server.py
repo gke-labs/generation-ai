@@ -2644,6 +2644,7 @@ class _CompiledFunction:
                     inputs,
                     static_mask,
                     allow_capture=allow_capture,
+                    address_static_slots=self.static_input_slots,
                 )
                 if update_cudagraph_snapshot:
                     self._prev_cudagraph_inputs = _snapshot_input_refs(inputs[: self.num_inputs])
@@ -3322,8 +3323,9 @@ def _nonempty_storage_key(t: torch.Tensor) -> tuple[torch.device, int] | None:
 
 class _CudagraphStaticInput(NamedTuple):
     slot: int
-    ref: weakref.ref[torch.Tensor]
+    ref: weakref.ref[torch.Tensor] | None
     data_ptr: int
+    storage_ptr: int
     layout: _StaticLayout
 
 
@@ -3392,7 +3394,12 @@ def _matches_cudagraph(
         return False
     for spec in state.static_inputs:
         t = inputs[spec.slot].tensor
-        if spec.ref() is not t or t.data_ptr() != spec.data_ptr or _static_layout(t) != spec.layout:
+        if (
+            (spec.ref is not None and spec.ref() is not t)
+            or t.data_ptr() != spec.data_ptr
+            or t.untyped_storage().data_ptr() != spec.storage_ptr
+            or _static_layout(t) != spec.layout
+        ):
             return False
     return all(_dynamic_layout(inputs[db.slot].tensor) == db.layout for db in state.dynamic_buffers)
 
@@ -3496,6 +3503,7 @@ class _AOTICudagraphCache:
         cuda_dev: torch.device | None,
         inputs: Sequence[worker_memory.ResidentTensor],
         static_mask: tuple[bool, ...],
+        address_static_slots: frozenset[int],
     ) -> _AOTICudagraphState | None:
         try:
             graph_inputs: list[torch.Tensor] = []
@@ -3505,7 +3513,14 @@ class _AOTICudagraphCache:
                 t = entry.tensor
                 if is_static:
                     graph_inputs.append(t)
-                    static_specs.append(_CudagraphStaticInput(idx, weakref.ref(t), t.data_ptr(), _static_layout(t)))
+                    # Slots in address_static_slots have storage pinned by the function's bound
+                    # inputs, so fresh pre-loop views match by address and layout without wrapper identity.
+                    ref = None if idx in address_static_slots else weakref.ref(t)
+                    static_specs.append(
+                        _CudagraphStaticInput(
+                            idx, ref, t.data_ptr(), t.untyped_storage().data_ptr(), _static_layout(t)
+                        )
+                    )
                 else:
                     db = _alloc_dynamic_input_buffer(idx, t)
                     if db is None:
@@ -3540,6 +3555,7 @@ class _AOTICudagraphCache:
         static_mask: tuple[bool, ...],
         *,
         allow_capture: bool = True,
+        address_static_slots: frozenset[int] = frozenset(),
     ) -> list[worker_memory.ResidentTensor]:
         """Executes pkg in a per-function CUDA graph, warming eagerly on first call."""
         loader = pkg.require_loader(inputs)
@@ -3563,7 +3579,15 @@ class _AOTICudagraphCache:
                         # Drop both cache and local refs so the old graph pool frees first.
                         self._states.pop(package_key, None)
                         state = None
-                        new_state = self._capture(package_key, pkg, loader, cuda_dev, inputs, static_mask)
+                        new_state = self._capture(
+                            package_key,
+                            pkg,
+                            loader,
+                            cuda_dev,
+                            inputs,
+                            static_mask,
+                            address_static_slots,
+                        )
                         if new_state is None:
                             raw_outputs = loader.run([e.tensor for e in inputs])
                         else:
