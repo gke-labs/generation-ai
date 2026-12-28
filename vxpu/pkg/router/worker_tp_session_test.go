@@ -129,6 +129,16 @@ func (m *mockTPRank) RunOps(_ context.Context, req *pb.RunOpsRequest, _ ...grpc.
 				}
 				shape = slices.Clone(src)
 				shape[op.GetArgs()[1].GetIntVal()] = op.GetArgs()[3].GetIntVal()
+			case "aten.clone.default":
+				if err, ok := m.failErr["RunOps:clone"]; ok {
+					delete(m.failErr, "RunOps:clone")
+					return nil, err
+				}
+				src, ok := m.tensors[op.GetArgs()[0].GetTensorHandle()]
+				if !ok {
+					return nil, status.Errorf(codes.NotFound, "clone handle %d not found", op.GetArgs()[0].GetTensorHandle())
+				}
+				shape = slices.Clone(src)
 			case "aten.cat.default":
 				if err, ok := m.failErr["RunOps:cat"]; ok {
 					delete(m.failErr, "RunOps:cat")
@@ -249,6 +259,15 @@ func (m *mockTPRank) CloseSession(_ context.Context, req *pb.CloseSessionRequest
 	return mockRPC(m, "CloseSession", req.GetSessionId(), func() (*pb.CloseSessionResponse, error) { m.closed = true; return &pb.CloseSessionResponse{}, nil })
 }
 
+func isContiguousCloneOp(op *pb.BatchOp) bool {
+	return op.GetOp() == "aten.clone.default" &&
+		len(op.GetArgs()) == 1 &&
+		op.GetArgs()[0].GetTensorHandle() != 0 &&
+		len(op.GetKwargs()) == 1 &&
+		op.GetKwargs()[0].GetName() == "memory_format" &&
+		op.GetKwargs()[0].GetValue().GetMemoryFormatVal() == "contiguous_format"
+}
+
 func testTPMLPGraph(t *testing.T, bound []uint64) *pb.DefineFunctionRequest {
 	t.Helper()
 	req := parseATenGraph(t, `%x: f32[4, 6]
@@ -297,14 +316,28 @@ func TestTPSessionGroup_ShardedDefineParallelCallAndCleanup(t *testing.T) {
 		t.Fatalf("DefineFunction: %v", err)
 	}
 	for rankIdx, m := range []*mockTPRank{r0, r1} {
-		if len(m.sliceOps) != 2 {
-			t.Fatalf("rank %d: got %d slice ops, want 2", rankIdx, len(m.sliceOps))
+		if len(m.sliceOps) != 4 {
+			t.Fatalf("rank %d: got %d slice ops, want 4 (2 narrow + 2 clone)", rankIdx, len(m.sliceOps))
 		}
 		for i, want := range [][3]int64{{0, int64(rankIdx * 4), 4}, {1, int64(rankIdx * 4), 4}} {
 			got := [3]int64{m.sliceOps[i].GetArgs()[1].GetIntVal(), m.sliceOps[i].GetArgs()[2].GetIntVal(), m.sliceOps[i].GetArgs()[3].GetIntVal()}
-			if got != want {
-				t.Fatalf("rank %d slice[%d] = %v, want %v", rankIdx, i, got, want)
+			if m.sliceOps[i].GetOp() != "aten.narrow.default" || got != want {
+				t.Fatalf("rank %d slice[%d] = %s %v, want aten.narrow.default %v", rankIdx, i, m.sliceOps[i].GetOp(), got, want)
 			}
+		}
+		for i := 2; i < 4; i++ {
+			op := m.sliceOps[i]
+			if !isContiguousCloneOp(op) {
+				t.Fatalf("rank %d slice[%d] = %v, want aten.clone.default(..., memory_format=contiguous_format)", rankIdx, i, op)
+			}
+			narrowH := op.GetArgs()[0].GetTensorHandle()
+			if _, alive := m.tensors[narrowH]; alive {
+				t.Fatalf("rank %d temporary narrow handle %d was not freed", rankIdx, narrowH)
+			}
+		}
+		// 3 uploaded weights + hX + 2 materialized shards = 6 live tensors (2 temp narrow handles freed).
+		if len(m.tensors) != 6 || len(m.freedT) != 2 {
+			t.Fatalf("rank %d after DefineFunction: live=%d freedT=%v, want live=6 freed=2", rankIdx, len(m.tensors), m.freedT)
 		}
 		var defined *pb.DefineFunctionRequest
 		for _, req := range m.funcs {
@@ -348,7 +381,7 @@ func TestTPSessionGroup_ShardedDefineParallelCallAndCleanup(t *testing.T) {
 		t.Fatalf("FreeFunctions: %v", err)
 	}
 	for rankIdx, m := range []*mockTPRank{r0, r1} {
-		if len(m.funcs) != 0 || len(m.freedT) != 2 {
+		if len(m.funcs) != 0 || len(m.freedT) != 4 {
 			t.Fatalf("rank %d after FreeFunctions: funcs=%d freedT=%v", rankIdx, len(m.funcs), m.freedT)
 		}
 	}
@@ -364,7 +397,7 @@ func TestTPSessionGroup_ShardedDefineParallelCallAndCleanup(t *testing.T) {
 		t.Fatalf("CloseSession: %v", err)
 	}
 	for rankIdx, m := range []*mockTPRank{r0, r1} {
-		if !m.closed || len(m.freedT) != 5 {
+		if !m.closed || len(m.freedT) != 9 {
 			t.Fatalf("rank %d after CloseSession: closed=%v freedT=%v", rankIdx, m.closed, m.freedT)
 		}
 	}
@@ -459,8 +492,11 @@ func TestTPSessionGroup_FallbackHandleIsolationAndRollback(t *testing.T) {
 	if _, err := flex.DefineFunction(ctx, testTPMLPGraph(t, []uint64{hWU, hWD, hBD})); status.Code(err) != codes.ResourceExhausted {
 		t.Fatalf("DefineFunction failure err=%v, want ResourceExhausted", err)
 	}
-	if len(r0.freedF) != 1 || len(r0.freedT) != 8 || len(r1.freedT) != 5 {
+	if len(r0.freedF) != 1 || len(r0.freedT) != 10 || len(r1.freedT) != 7 {
 		t.Fatalf("rollback counts mismatch: r0 freedF=%v freedT=%v, r1 freedT=%v", r0.freedF, r0.freedT, r1.freedT)
+	}
+	if len(r0.tensors) != 3 || len(r1.tensors) != 3 {
+		t.Fatalf("rollback leaked handles: r0 live=%d r1 live=%d, want 3 originals each", len(r0.tensors), len(r1.tensors))
 	}
 }
 
@@ -893,7 +929,7 @@ func TestCreateSessionTP(t *testing.T) {
 	defReq := testTPMLPGraph(t, []uint64{hWU, hWD, hBD})
 	defReq.SessionId = sid
 	defResp, err := client.DefineFunction(ctx, defReq)
-	if err != nil || len(r0.rank.sliceOps) != 2 || len(r1.rank.sliceOps) != 2 {
+	if err != nil || len(r0.rank.sliceOps) != 4 || len(r1.rank.sliceOps) != 4 {
 		t.Fatalf("DefineFunction err=%v slices=(%d,%d)", err, len(r0.rank.sliceOps), len(r1.rank.sliceOps))
 	}
 	if _, err := client.CallFunction(ctx, &pb.CallFunctionRequest{SessionId: sid, Handle: defResp.GetHandle(), InputHandles: []uint64{hX}}); err != nil {
@@ -1370,12 +1406,12 @@ func TestTPSessionGroup_MoEIndexedMatvecSlicingAndFusion(t *testing.T) {
 		}
 		wantShapes := [][]int64{{4, 128, 32}, {4, 128, 2}, {4, 64, 32}, {4, 64, 2}}
 		for r, m := range ranks {
-			// 4 original uploaded weights + 4 final sharded weights = 8 live tensors (all 4 temp narrow halves freed).
+			// 4 original uploaded weights + 4 final sharded weights = 8 live tensors (all 6 temp narrow handles freed).
 			if len(m.tensors) != 8 {
-				t.Fatalf("rank %d live tensors = %d, want 8 (no leaked temp halves)", r, len(m.tensors))
+				t.Fatalf("rank %d live tensors = %d, want 8 (no leaked temp handles)", r, len(m.tensors))
 			}
-			if len(m.sliceOps) != 8 {
-				t.Fatalf("rank %d sliceOps = %d, want 6 narrow + 2 cat", r, len(m.sliceOps))
+			if len(m.sliceOps) != 10 {
+				t.Fatalf("rank %d sliceOps = %d, want 6 narrow + 2 cat + 2 clone", r, len(m.sliceOps))
 			}
 			for j, wantStart := range wantNarrowStarts[r] {
 				op := m.sliceOps[j]
@@ -1386,6 +1422,15 @@ func TestTPSessionGroup_MoEIndexedMatvecSlicingAndFusion(t *testing.T) {
 			for j := 6; j < 8; j++ {
 				if op := m.sliceOps[j]; op.GetOp() != "aten.cat.default" || op.GetArgs()[1].GetIntVal() != 1 {
 					t.Fatalf("rank %d cat[%d] = %v, want aten.cat.default dim=1", r, j, op)
+				}
+			}
+			for j := 8; j < 10; j++ {
+				op := m.sliceOps[j]
+				if !isContiguousCloneOp(op) {
+					t.Fatalf("rank %d clone[%d] = %v, want aten.clone.default(..., memory_format=contiguous_format)", r, j, op)
+				}
+				if _, alive := m.tensors[op.GetArgs()[0].GetTensorHandle()]; alive {
+					t.Fatalf("rank %d temporary narrow handle %d was not freed", r, op.GetArgs()[0].GetTensorHandle())
 				}
 			}
 			defined := m.funcs[g.functions[defResp.GetHandle()].rankHandles[r]]
@@ -1419,6 +1464,21 @@ func TestTPSessionGroup_MoEIndexedMatvecSlicingAndFusion(t *testing.T) {
 		for r, m := range ranks {
 			if len(m.tensors) != 4 {
 				t.Fatalf("rank %d leaked handles after cat failure: live=%d want 4 originals", r, len(m.tensors))
+			}
+		}
+	})
+
+	t.Run("clone_failure_rolls_back_all_narrow_and_materialized_handles", func(t *testing.T) {
+		g, ranks := newGroup("tp-clone-fail", "cuda:0")
+		hWU, hWD, hBD := put(g, 8, 6), put(g, 6, 8), put(g, 6)
+		ranks[1].failErr["RunOps:clone"] = status.Error(codes.ResourceExhausted, "clone oom")
+
+		if _, err := g.DefineFunction(ctx, testTPMLPGraph(t, []uint64{hWU, hWD, hBD})); err == nil || !strings.Contains(err.Error(), "clone oom") {
+			t.Fatalf("DefineFunction(clone fail) err = %v, want clone oom", err)
+		}
+		for r, m := range ranks {
+			if len(m.tensors) != 3 {
+				t.Fatalf("rank %d leaked handles after clone failure: live=%d want 3 originals", r, len(m.tensors))
 			}
 		}
 	})
