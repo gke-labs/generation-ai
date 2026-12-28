@@ -22,8 +22,9 @@ import torch
 from .. import variant
 from .._triton_util import (
     launch_device_context,
-    load_triton_kernel,
+    load_triton_kernels,
     make_triton_applies,
+    next_pow2,
     register_triton_op,
     require_cuda_triton,
     wrap_triton,
@@ -31,9 +32,12 @@ from .._triton_util import (
 from . import DEFAULT_BLOCK_K, DEFAULT_BLOCK_N, validate_fp8_block_linear_args
 
 _MIN_FP8_CAPABILITY: tuple[int, int] = (8, 9)
+_MATVEC_MAX_ROWS: int = 4
 
-_gemm_kernel: Any = load_triton_kernel(__package__, "fp8_block_gemm_kernel")
-_base_triton_applies = make_triton_applies(_gemm_kernel)
+_matvec_kernel, _gemm_kernel = load_triton_kernels(
+    __package__, "fp8_block_matvec_kernel", "fp8_block_gemm_kernel"
+)
+_base_triton_applies = make_triton_applies(_matvec_kernel, _gemm_kernel)
 
 
 def _applies(plan: Any, **ctx: Any) -> bool:
@@ -42,6 +46,45 @@ def _applies(plan: Any, **ctx: Any) -> bool:
         return False
     major, minor = torch.cuda.get_device_capability()
     return (major, minor) >= _MIN_FP8_CAPABILITY
+
+
+def _select_matvec_tiles(
+    N: int, K: int, block_n: int, block_k: int
+) -> tuple[int, int, int, int, int]:
+    """Selects (BN, BK, BK_TAIL, num_warps, scale_mode) for coalesced FP8 matvec."""
+    if K >= 512:
+        bk = 512
+    else:
+        p2 = 1 << (K.bit_length() - 1) if K > 0 else 16
+        if (
+            K >= 32
+            and (K & (K - 1)) != 0
+            and p2 >= block_k
+            and p2 % block_k == 0
+            and block_k >= 16
+            and (K - p2) <= p2 // 2
+        ):
+            bk = p2
+        else:
+            bk = min(512, next_pow2(K, minimum=16))
+
+    if block_k % bk == 0:
+        scale_mode = 1
+    elif block_k >= 16 and bk % block_k == 0:
+        scale_mode = 0
+    else:
+        scale_mode = 2
+
+    rem = K % bk
+    bk_tail = 0
+    if scale_mode == 0 and 0 < rem <= bk // 2:
+        cand = next_pow2(rem, minimum=max(16, block_k))
+        if cand < bk and cand % block_k == 0:
+            bk_tail = cand
+
+    bn = 4 if (N <= 1536 or (block_n % 8 != 0 and block_n % 4 == 0)) else 8
+    num_warps = 2 if scale_mode != 2 else 4
+    return bn, bk, bk_tail, num_warps, scale_mode
 
 
 def _select_gemm_blocks(
@@ -90,11 +133,24 @@ def _launch_fp8_block_linear(
     *,
     traced: bool,
 ) -> None:
-    """Launches the fused block-scaled FP8 GEMM Triton kernel."""
+    """Launches coalesced matvec for small static M and tiled GEMM otherwise."""
     has_bias = bias_c is not None
     # Pass a read-only input tensor as dummy pointer when HAS_BIAS is False so
     # wrap_triton never sees None or an aliased output buffer.
     bias_arg = bias_c if bias_c is not None else sc_c
+
+    if type(M) is int and M <= _MATVEC_MAX_ROWS:
+        matvec_kernel: Any = wrap_triton(_matvec_kernel, traced=traced)
+        bn, bk, bk_tail, num_warps, scale_mode = _select_matvec_tiles(N, K, block_n, block_k)
+        rem = K % bk
+        matvec_kernel[(((N + bn - 1) // bn) * M,)](
+            x2, w_c, sc_c, bias_arg, y, M, N, K, sk,
+            BLOCK_N_SCALE=block_n, BLOCK_K_SCALE=block_k, BN=bn, BK=bk, BK_TAIL=bk_tail,
+            SCALE_MODE=scale_mode, UNIFORM_N_SCALE=(block_n % bn == 0),
+            EVEN_K=(rem == 0), EVEN_TAIL=(bk_tail > 0 and rem == bk_tail),
+            EVEN_N=(N % bn == 0), HAS_BIAS=has_bias, num_warps=num_warps, num_stages=2,
+        )
+        return
 
     gemm_kernel: Any = wrap_triton(_gemm_kernel, traced=traced)
     is_fp32 = x2.dtype == torch.float32
@@ -135,7 +191,7 @@ def _run_fp8_block_linear(
     traced: bool = False,
 ) -> torch.Tensor:
     """Validates inputs and executes block-scaled FP8 linear eagerly or through wrap_triton."""
-    require_cuda_triton(x, _gemm_kernel)
+    require_cuda_triton(x, _matvec_kernel, _gemm_kernel)
 
     K, N = validate_fp8_block_linear_args(x, weight, weight_scale_inv, bias, block_n, block_k)
     is_2d = x.ndim == 2
