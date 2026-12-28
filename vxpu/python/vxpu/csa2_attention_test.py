@@ -59,11 +59,12 @@ class CSA2AttentionTest(unittest.TestCase):
                 self.assertEqual(got.dtype, dtype)
                 torch.testing.assert_close(got, want, atol=0.0, rtol=0.0)
 
-        # All-masked rows stay finite (zero) because attn_sink keeps denom > 0.
+        # All-masked rows stay finite (zero) for both finite and -inf attn_sink.
         q, rows, valid, sink, scale = csa2_mod.inputs("1x2 h=16 t=32 d=128 float32", "cpu", seed=7)
-        out = ops.csa2_attention(q, rows, torch.zeros_like(valid), sink, scale)
-        self.assertTrue(torch.isfinite(out).all().item())
-        torch.testing.assert_close(out, torch.zeros_like(q), atol=0.0, rtol=0.0)
+        for test_sink in (sink, torch.full_like(sink, float("-inf"))):
+            out = ops.csa2_attention(q, rows, torch.zeros_like(valid), test_sink, scale)
+            self.assertTrue(torch.isfinite(out).all().item())
+            torch.testing.assert_close(out, torch.zeros_like(q), atol=0.0, rtol=0.0)
 
     def test_fake_meta_validation_and_kernel_check(self) -> None:
         with FakeTensorMode():
@@ -114,12 +115,17 @@ class CSA2AttentionCudaTest(unittest.TestCase):
                     torch.testing.assert_close(got, want, atol=atol, rtol=rtol)
 
     def test_all_masked_and_broadcast_valid(self) -> None:
+        ref_impl = plan.reference_of("vxpu::csa2_attention")
+        assert ref_impl is not None
         q, rows, valid, sink, scale = csa2_mod.inputs("2x3 h=16 t=128 d=128 bfloat16", "cuda", seed=11)
         # All-masked row + broadcast valid (stride(0) == 0, matching DeepSeekV41Attention).
         v_zero = torch.zeros(1, 3, 128, dtype=torch.bool, device="cuda").expand(2, 3, 128)
-        out = ops.csa2_attention(q, rows, v_zero, sink, scale)
-        self.assertTrue(torch.isfinite(out).all().item())
-        torch.testing.assert_close(out, torch.zeros_like(q), atol=0.0, rtol=0.0)
+        for test_sink in (sink, torch.full_like(sink, float("-inf"))):
+            out = ops.csa2_attention(q, rows, v_zero, test_sink, scale)
+            ref = cast(torch.Tensor, ref_impl.fn(q, rows, v_zero, test_sink, scale))
+            self.assertTrue(torch.isfinite(out).all().item())
+            torch.testing.assert_close(out, torch.zeros_like(q), atol=0.0, rtol=0.0)
+            torch.testing.assert_close(out, ref, atol=0.0, rtol=0.0)
 
         v_bcast = valid[:1].expand(2, 3, 128)
         got = ops.csa2_attention(q, rows, v_bcast, sink, scale)

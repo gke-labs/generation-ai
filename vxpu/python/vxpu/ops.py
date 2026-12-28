@@ -1820,9 +1820,12 @@ def _csa2_attention_reference(
     scores = scores.masked_fill(~valid.unsqueeze(2), float("-inf"))
     sink = attn_sink.float().view(1, 1, num_heads, 1)
     smax = torch.maximum(scores.amax(dim=-1, keepdim=True), sink)
-    p = torch.exp(scores - smax)
-    denom = p.sum(dim=-1, keepdim=True) + torch.exp(sink - smax)
-    return (torch.einsum("bmht,bmtd->bmhd", p, rows_f) / denom).to(q.dtype)
+    safe_smax = torch.where(torch.isneginf(smax), 0.0, smax)
+    p = torch.exp(scores - safe_smax)
+    denom = p.sum(dim=-1, keepdim=True) + torch.exp(sink - safe_smax)
+    safe_denom = torch.where(denom > 0.0, denom, 1.0)
+    num = torch.einsum("bmht,bmtd->bmhd", p, rows_f)
+    return torch.where(denom > 0.0, num / safe_denom, 0.0).to(q.dtype)
 
 
 @csa2_attention.register_fake
