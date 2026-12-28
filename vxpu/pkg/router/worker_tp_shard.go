@@ -30,6 +30,15 @@ import (
 // after each row-parallel matmul.
 const TPAllReduceSumOp = "vxpu.tp_all_reduce_sum.default"
 
+// TPAllGatherOp is the logical tensor-parallel gather collective op emitted
+// after a column-parallel output projection such as lm_head.
+const TPAllGatherOp = "vxpu.tp_all_gather.default"
+
+// tpMinVocabGatherOutFeatures is the minimum output feature dimension for
+// sharding a standalone column-parallel output linear projection with
+// TPAllGatherOp so small projections such as router gates stay replicated.
+const tpMinVocabGatherOutFeatures = 4096
+
 var (
 	tpUnaryOps = map[string]bool{
 		"aten.silu.default":       true,
@@ -88,7 +97,8 @@ type TPShardedPlan struct {
 	// WeightShards describes how each bound input handle is replicated or sharded,
 	// aligned with DefineFunctionRequest.BoundInputHandles.
 	WeightShards []WeightShardSpec
-	// ShardedBlocks is the number of Megatron-style column-to-row blocks sharded.
+	// ShardedBlocks is the number of Megatron-style column-to-row blocks and
+	// vocabulary-parallel output projections sharded.
 	ShardedBlocks int
 }
 
@@ -133,14 +143,16 @@ type tpSlotDim struct {
 }
 
 type tpGraphPlan struct {
-	g          *ssaGraph
-	slotDim    map[uint32]tpShardDim
-	rowLinears map[int]tpLinear
-	rowMoEs    map[int]tpMoEProj
-	loopPlans  map[int]*tpLoopPlan
-	weightUses map[uint32]map[int]bool
-	blocks     int
-	lastErr    error
+	g               *ssaGraph
+	slotDim         map[uint32]tpShardDim
+	rowLinears      map[int]tpLinear
+	gatherLinears   map[int]tpLinear
+	vocabCandidates []tpLinear
+	rowMoEs         map[int]tpMoEProj
+	loopPlans       map[int]*tpLoopPlan
+	weightUses      map[uint32]map[int]bool
+	blocks          int
+	lastErr         error
 }
 
 type tpLoopPlan struct {
@@ -150,10 +162,12 @@ type tpLoopPlan struct {
 
 // ShardDefineFunctionTP partitions Megatron-style column-parallel to
 // row-parallel dense and FP8 block-linear projections, CSA2 head-parallel
-// attention, MoE indexed_matvec, and MoE grouped_mm blocks across worldSize
-// ranks in the request and any nested WhileLoopOp body subgraphs, inserts
-// vxpu.tp_all_reduce_sum.default after each row-parallel projection, and
-// returns per-rank requests with a bound-weight sharding manifest.
+// attention, MoE indexed_matvec, MoE grouped_mm blocks, and standalone
+// vocabulary-parallel output linear projections across worldSize ranks in the
+// request and any nested WhileLoopOp body subgraphs, inserts
+// vxpu.tp_all_reduce_sum.default after each row-parallel projection and
+// vxpu.tp_all_gather.default after each vocabulary-parallel output projection,
+// and returns per-rank requests with a bound-weight sharding manifest.
 func ShardDefineFunctionTP(req *pb.DefineFunctionRequest, worldSize int) (*TPShardedPlan, error) {
 	if worldSize < 2 || req == nil {
 		return nil, fmt.Errorf("tp shard: requires world_size >= 2 and a non-nil request")
@@ -162,6 +176,7 @@ func ShardDefineFunctionTP(req *pb.DefineFunctionRequest, worldSize int) (*TPSha
 	if err != nil {
 		return nil, err
 	}
+	commitTPVocabOutputs(plan, worldSize)
 	if plan.blocks == 0 {
 		if plan.lastErr != nil {
 			return nil, plan.lastErr
@@ -202,8 +217,8 @@ func analyzeTPGraph(req *pb.DefineFunctionRequest, boundInputs map[uint32]uint64
 		}
 	}
 	plan := &tpGraphPlan{
-		g: g, slotDim: map[uint32]tpShardDim{}, rowLinears: map[int]tpLinear{}, rowMoEs: map[int]tpMoEProj{},
-		loopPlans: map[int]*tpLoopPlan{}, weightUses: map[uint32]map[int]bool{},
+		g: g, slotDim: map[uint32]tpShardDim{}, rowLinears: map[int]tpLinear{}, gatherLinears: map[int]tpLinear{},
+		rowMoEs: map[int]tpMoEProj{}, loopPlans: map[int]*tpLoopPlan{}, weightUses: map[uint32]map[int]bool{},
 	}
 	linears := map[int]tpLinear{}
 	moeProjs := map[int]tpMoEProj{}
@@ -249,6 +264,7 @@ func analyzeTPGraph(req *pb.DefineFunctionRequest, boundInputs map[uint32]uint64
 		}
 		moeProjs[i] = rm
 	}
+	collectTPVocabCandidates(plan, linears, worldSize, hasLoop, outerBound)
 	if !hasLoop {
 		return plan, nil
 	}
@@ -1370,48 +1386,317 @@ func viewShardDim(inShape, outShape []int64, outDim, worldSize int) (int, bool) 
 	return -1, false
 }
 
+func markTPWeightUse(uses map[uint32]map[int]bool, slot uint32, nodeIdx int) {
+	if uses[slot] == nil {
+		uses[slot] = map[int]bool{}
+	}
+	uses[slot][nodeIdx] = true
+}
+
+func assignTPLinearWeight(g *ssaGraph, dst map[uint32]tpShardDim, uses map[uint32]map[int]bool, lin tpLinear, rawDim, rhsDim int) {
+	if lin.isFP8 {
+		dst[lin.rhs] = tpShardDim{dim: rawDim}
+		markTPWeightUse(uses, lin.rhs, int(lin.node))
+		dst[lin.scale] = tpShardDim{dim: rawDim}
+		markTPWeightUse(uses, lin.scale, int(lin.node))
+		return
+	}
+	if !lin.hasRawW {
+		dst[lin.rhs] = tpShardDim{dim: rhsDim}
+		markTPWeightUse(uses, lin.rhs, int(lin.node))
+		return
+	}
+	dst[lin.rawW] = tpShardDim{dim: rawDim}
+	markTPWeightUse(uses, lin.rawW, g.producer(lin.wChain[len(lin.wChain)-1]).idx)
+	for _, s := range lin.wChain {
+		dst[s] = tpShardDim{dim: rhsDim}
+	}
+}
+
+type tpVocabCandidate struct {
+	plan *tpGraphPlan
+	cl   tpLinear
+}
+
+type tpHandleUseMap map[*tpGraphPlan]map[uint32]map[int]bool
+
+func collectTPVocabCandidates(plan *tpGraphPlan, linears map[int]tpLinear, worldSize int, allowWhileLoopUses bool, outerBound *outerBoundProvenance) {
+	g := plan.g
+	for i := range g.nodes {
+		cl, ok := linears[i]
+		if !ok || cl.isFP8 {
+			continue
+		}
+		outSlot := g.nodes[i].outputs[0]
+		outFeatures := g.meta(outSlot).GetShape()[1]
+		if outFeatures < tpMinVocabGatherOutFeatures || !isVocabOutputLinear(g, outSlot, outFeatures) {
+			continue
+		}
+		if cl.hasBias && (cl.lhs == cl.bias || cl.rhs == cl.bias || (cl.hasRawW && cl.rawW == cl.bias) ||
+			!isShardableBound(g, cl.bias, allowWhileLoopUses, outerBound)) {
+			continue
+		}
+		if outFeatures%int64(worldSize) != 0 {
+			plan.lastErr = fmt.Errorf("tp shard: vocab dim %d not divisible by %d", outFeatures, worldSize)
+			continue
+		}
+		plan.vocabCandidates = append(plan.vocabCandidates, cl)
+	}
+}
+
+func tpLinearWeightSlot(g *ssaGraph, cl tpLinear) (uint32, tpShardDim, int) {
+	if cl.hasRawW {
+		return cl.rawW, tpShardDim{dim: 0}, g.producer(cl.wChain[len(cl.wChain)-1]).idx
+	}
+	return cl.rhs, tpShardDim{dim: 1}, int(cl.node)
+}
+
+func collectAllVocabCandidates(p *tpGraphPlan, out *[]tpVocabCandidate) {
+	for _, cl := range p.vocabCandidates {
+		*out = append(*out, tpVocabCandidate{plan: p, cl: cl})
+	}
+	for i := range p.g.nodes {
+		if lp := p.loopPlans[i]; lp != nil {
+			collectAllVocabCandidates(lp.body, out)
+		}
+	}
+}
+
+func commitTPVocabOutputs(root *tpGraphPlan, worldSize int) {
+	var all []tpVocabCandidate
+	collectAllVocabCandidates(root, &all)
+	groups := map[uint64][]tpVocabCandidate{}
+	var order []uint64
+	for _, c := range all {
+		wSlot, _, _ := tpLinearWeightSlot(c.plan.g, c.cl)
+		h := c.plan.g.boundInputs[wSlot]
+		if h == 0 {
+			continue
+		}
+		if _, seen := groups[h]; !seen {
+			order = append(order, h)
+		}
+		groups[h] = append(groups[h], c)
+	}
+	addUse := func(uses map[uint64]tpHandleUseMap, h uint64, p *tpGraphPlan, slot uint32, nodeIdx int) {
+		if uses[h] == nil {
+			uses[h] = tpHandleUseMap{}
+		}
+		if uses[h][p] == nil {
+			uses[h][p] = map[uint32]map[int]bool{}
+		}
+		markTPWeightUse(uses[h][p], slot, nodeIdx)
+	}
+	for _, wHandle := range order {
+		group := groups[wHandle]
+		handleDims, handleUses := map[uint64]tpShardDim{}, map[uint64]tpHandleUseMap{}
+		ok := true
+		for _, c := range group {
+			p, cl := c.plan, c.cl
+			outSlot := p.g.nodes[cl.node].outputs[0]
+			wSlot, wSD, wUseIdx := tpLinearWeightSlot(p.g, cl)
+			if slices.ContainsFunc(append([]uint32{cl.lhs, outSlot}, cl.wChain...), func(s uint32) bool { _, taken := p.slotDim[s]; return taken }) {
+				ok = false
+				break
+			}
+			if prev, exists := handleDims[wHandle]; exists && prev != wSD {
+				ok = false
+				break
+			}
+			handleDims[wHandle] = wSD
+			addUse(handleUses, wHandle, p, wSlot, wUseIdx)
+			if cl.hasBias {
+				bHandle := p.g.boundInputs[cl.bias]
+				if bHandle == 0 || bHandle == wHandle {
+					ok = false
+					break
+				}
+				handleDims[bHandle] = tpShardDim{dim: 0}
+				addUse(handleUses, bHandle, p, cl.bias, int(cl.node))
+			}
+		}
+		for h, sd := range handleDims {
+			if ok && !canShardBoundHandle(root, h, sd, handleUses[h], worldSize) {
+				ok = false
+			}
+		}
+		if !ok {
+			continue
+		}
+		for h, sd := range handleDims {
+			propagateBoundHandleDim(root, h, sd)
+		}
+		for _, c := range group {
+			p, cl := c.plan, c.cl
+			assignTPLinearWeight(p.g, p.slotDim, p.weightUses, cl, 0, 1)
+			if cl.hasBias {
+				p.slotDim[cl.bias] = tpShardDim{dim: 0}
+				markTPWeightUse(p.weightUses, cl.bias, int(cl.node))
+			}
+			p.gatherLinears[int(cl.node)] = cl
+			root.blocks++
+		}
+	}
+}
+
+func canShardBoundHandle(root *tpGraphPlan, h uint64, sd tpShardDim, usesForH tpHandleUseMap, worldSize int) bool {
+	found := false
+	for s, bh := range root.g.boundInputs {
+		if bh != h {
+			continue
+		}
+		found = true
+		m := root.g.meta(s)
+		if m == nil || sd.dim >= len(m.GetShape()) || m.GetShape()[sd.dim] <= 0 || m.GetShape()[sd.dim]%int64(worldSize) != 0 ||
+			!canShardHandleSlot(root, s, sd, usesForH) {
+			return false
+		}
+	}
+	return found
+}
+
+func canShardHandleSlot(p *tpGraphPlan, s uint32, sd tpShardDim, usesForH tpHandleUseMap) bool {
+	if p.g.isGraphOutput(s) {
+		return false
+	}
+	if prev, ok := p.slotDim[s]; ok && prev != sd {
+		return false
+	}
+	for _, u := range p.g.uses(s) {
+		wl := u.op.GetWhileLoop()
+		if wl == nil {
+			if !p.weightUses[s][u.idx] && !usesForH[p][s][u.idx] {
+				return false
+			}
+			continue
+		}
+		if slices.Contains(wl.GetCarriedSlots(), s) {
+			return false
+		}
+		lp, nCarried := p.loopPlans[u.idx], len(wl.GetCarriedSlots())
+		for j, inv := range wl.GetInvariantSlots() {
+			if inv != s {
+				continue
+			}
+			loc := uint32(nCarried + j)
+			if lp.condUsed[loc] ||
+				!sameValidShape(p.g.meta(s), lp.body.g.meta(loc), true) ||
+				(len(wl.GetCond().GetSlotMeta()) > 0 && !sameValidShape(p.g.meta(s), wl.GetCond().GetSlotMeta()[loc], true)) ||
+				!canShardHandleSlot(lp.body, loc, sd, usesForH) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func propagateBoundHandleDim(root *tpGraphPlan, h uint64, sd tpShardDim) {
+	var prop func(p *tpGraphPlan, s uint32)
+	prop = func(p *tpGraphPlan, s uint32) {
+		p.slotDim[s] = sd
+		for _, u := range p.g.uses(s) {
+			wl := u.op.GetWhileLoop()
+			if wl == nil {
+				continue
+			}
+			lp, nCarried := p.loopPlans[u.idx], len(wl.GetCarriedSlots())
+			for j, inv := range wl.GetInvariantSlots() {
+				if inv == s {
+					prop(lp.body, uint32(nCarried+j))
+				}
+			}
+		}
+	}
+	for s, bh := range root.g.boundInputs {
+		if bh == h {
+			prop(root, s)
+		}
+	}
+}
+
+func isVocabOutputLinear(g *ssaGraph, startSlot uint32, vocab int64) bool {
+	for cur, step := startSlot, 0; step < maxFusionArgDepth; step++ {
+		if g.isGraphOutput(cur) {
+			return true
+		}
+		curRank, uses := len(g.meta(cur).GetShape()), g.uses(cur)
+		if slices.ContainsFunc(uses, func(u *ssaNode) bool { return isLastDimArgmax(u.op, cur, curRank) }) {
+			return true
+		}
+		if len(uses) != 1 {
+			return false
+		}
+		u := uses[0]
+		if !u.pure || u.op.GetUnpackOutputs() != 0 || len(u.outputs) != 1 {
+			return false
+		}
+		next := u.outputs[0]
+		if nm := g.meta(next); nm == nil || len(nm.GetShape()) == 0 || nm.GetShape()[len(nm.GetShape())-1] != vocab || !isVocabPassthroughOp(u, cur, curRank) {
+			return false
+		}
+		cur = next
+	}
+	return false
+}
+
+func isVocabPassthroughOp(u *ssaNode, cur uint32, curRank int) bool {
+	op := u.op.GetOp()
+	switch {
+	case tpViewOps[op] || tpShapePassOps[op] || op == "aten.contiguous.default" || op == "aten.clone.default" || op == "aten.alias.default" || op == "aten.detach.default":
+		src, ok := firstSlotArg(u.op)
+		return ok && src == cur && len(u.inputs) == 1
+	case op == "aten.to.dtype" || op == "aten._to_copy.default" || op == "aten.to.dtype_layout":
+		src, ok := parsePureCast(u.op)
+		return ok && src == cur && len(u.inputs) == 1
+	case op == "aten.select.int" || op == "aten.slice.Tensor":
+		names := []string{"self", "dim", "index"}
+		if op == "aten.slice.Tensor" {
+			names = []string{"self", "dim", "start", "end", "step"}
+		}
+		b, ok := bindOp(u.op, op, 0, names...)
+		if !ok {
+			return false
+		}
+		src, okS := argSlot(b[0])
+		d, okD := optNormDim(b[1], curRank)
+		return okS && src == cur && okD && d != curRank-1
+	default:
+		return false
+	}
+}
+
+func isLastDimArgmax(op *pb.FunctionOp, slot uint32, rank int) bool {
+	b, ok := bindOp(op, "aten.argmax.default", 0, "self", "dim", "keepdim")
+	if !ok {
+		return false
+	}
+	if src, okS := argSlot(b[0]); !okS || src != slot {
+		return false
+	}
+	if b[1] == nil || isNoneArg(b[1]) {
+		return rank == 1
+	}
+	d, okD := argNormDim(b[1], rank)
+	return okD && d == rank-1
+}
+
 func commitTPWeights(g *ssaGraph, dst map[uint32]tpShardDim, uses map[uint32]map[int]bool, blockSlots map[uint32]tpShardDim, rl tpLinear, cols map[int]tpLinear) {
-	markUse := func(slot uint32, nodeIdx int) {
-		if uses[slot] == nil {
-			uses[slot] = map[int]bool{}
-		}
-		uses[slot][nodeIdx] = true
-	}
-	assign := func(lin tpLinear, rawDim, rhsDim int) {
-		if lin.isFP8 {
-			dst[lin.rhs] = tpShardDim{dim: rawDim}
-			markUse(lin.rhs, int(lin.node))
-			dst[lin.scale] = tpShardDim{dim: rawDim}
-			markUse(lin.scale, int(lin.node))
-			return
-		}
-		if !lin.hasRawW {
-			dst[lin.rhs] = tpShardDim{dim: rhsDim}
-			markUse(lin.rhs, int(lin.node))
-			return
-		}
-		dst[lin.rawW] = tpShardDim{dim: rawDim}
-		markUse(lin.rawW, g.producer(lin.wChain[len(lin.wChain)-1]).idx)
-		for _, s := range lin.wChain {
-			dst[s] = tpShardDim{dim: rhsDim}
-		}
-	}
 	maps.Copy(dst, blockSlots)
 	for s := range blockSlots {
 		if s < g.numInputs {
 			for _, u := range g.uses(s) {
 				if u.op.GetWhileLoop() == nil {
-					markUse(s, u.idx)
+					markTPWeightUse(uses, s, u.idx)
 				}
 			}
 		}
 	}
-	assign(rl, 1, 0)
+	assignTPLinearWeight(g, dst, uses, rl, 1, 0)
 	for _, cl := range cols {
-		assign(cl, 0, 1)
+		assignTPLinearWeight(g, dst, uses, cl, 0, 1)
 		if cl.hasBias {
 			dst[cl.bias] = tpShardDim{dim: 0}
-			markUse(cl.bias, int(cl.node))
+			markTPWeightUse(uses, cl.bias, int(cl.node))
 		}
 	}
 }
@@ -1470,7 +1755,7 @@ func buildWeightShardSpecs(g *ssaGraph, worldSize int, slotDim map[uint32]tpShar
 func buildTPRankRequest(plan *tpGraphPlan, worldSize int, slotDim map[uint32]tpShardDim) (*pb.DefineFunctionRequest, error) {
 	g := plan.g
 	outReq, slotMap := proto.CloneOf(g.req), make([]uint32, len(g.slots))
-	extra := len(plan.rowLinears)*2 + len(plan.rowMoEs)
+	extra := len(plan.rowLinears)*2 + len(plan.rowMoEs) + len(plan.gatherLinears)
 	outReq.Ops = make([]*pb.FunctionOp, 0, len(g.nodes)+extra)
 	outReq.SlotMeta = make([]*pb.SlotMeta, 0, len(g.slots)+extra)
 	shardedMeta := func(slot uint32) *pb.SlotMeta {
@@ -1507,6 +1792,15 @@ func buildTPRankRequest(plan *tpGraphPlan, worldSize int, slotDim map[uint32]tpS
 			if rl.hasBias {
 				out = emit(&pb.FunctionOp{Op: "aten.add.Tensor", Args: []*pb.OpArg{opSlotArg(out), opSlotArg(slotMap[rl.bias])}, ProvenanceId: prov}, proto.CloneOf(outMeta))
 			}
+			slotMap[n.outputs[0]] = out
+			continue
+		}
+		if _, isGather := plan.gatherLinears[i]; isGather {
+			prov, outMeta := n.op.GetProvenanceId(), g.meta(n.outputs[0])
+			localMeta := proto.CloneOf(outMeta)
+			localMeta.Shape[1] /= int64(worldSize)
+			out := emit(cloneShardedOp(n, slotMap, slotDim, worldSize), localMeta)
+			out = emit(&pb.FunctionOp{Op: TPAllGatherOp, Args: []*pb.OpArg{opSlotArg(out), intOpArg(-1)}, ProvenanceId: prov}, proto.CloneOf(outMeta))
 			slotMap[n.outputs[0]] = out
 			continue
 		}
