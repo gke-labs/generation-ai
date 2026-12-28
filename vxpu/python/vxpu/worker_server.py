@@ -1280,6 +1280,66 @@ _VALID_WHILE_LOOP_LOWERINGS: frozenset[int] = frozenset(
 )
 
 
+_MAX_CARRY_BUFFERS_PER_SLOT = 8
+
+
+def _alloc_carry_buffer(tensor: torch.Tensor) -> torch.Tensor | None:
+    """Allocates a non-overlapping buffer matching tensor's shape and strides, or None."""
+    if tensor.device.type not in ("cpu", "cuda") or tensor.numel() == 0:
+        return None
+    if tensor.is_contiguous():
+        return torch.empty(tensor.shape, dtype=tensor.dtype, device=tensor.device)
+    strides = tensor.stride()
+    if any(st < 0 or (sz > 1 and st == 0) for sz, st in zip(tensor.shape, strides, strict=True)):
+        return None
+    max_off = 0
+    for st, sz in sorted((st, sz) for st, sz in zip(strides, tensor.shape, strict=True) if sz > 1):
+        if st <= max_off:
+            return None
+        max_off += (sz - 1) * st
+    return torch.empty_strided(tensor.shape, strides, dtype=tensor.dtype, device=tensor.device)
+
+
+class _WhileLoopCarryBufferPool:
+    """Stores persistent static carry buffers per slot across WhileLoopOp iterations and calls."""
+
+    def __init__(self, max_per_slot: int = _MAX_CARRY_BUFFERS_PER_SLOT) -> None:
+        self._lock = threading.Lock()
+        self._in_use = False
+        self._max_per_slot = max_per_slot
+        self._buffers: dict[int, OrderedDict[_DynamicLayout, torch.Tensor]] = {}
+
+    def try_acquire(self) -> bool:
+        with self._lock:
+            if self._in_use:
+                return False
+            self._in_use = True
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            self._in_use = False
+
+    def get_or_alloc(self, slot_idx: int, tensor: torch.Tensor) -> torch.Tensor | None:
+        layout = _dynamic_layout(tensor)
+        with self._lock:
+            per_slot = self._buffers.setdefault(slot_idx, OrderedDict())
+            if (buf := per_slot.get(layout)) is not None:
+                per_slot.move_to_end(layout)
+                return buf
+            if (buf := _alloc_carry_buffer(tensor)) is None:
+                return None
+            _mark_unguarded_static(buf)
+            per_slot[layout] = buf
+            while len(per_slot) > self._max_per_slot:
+                per_slot.popitem(last=False)
+            return buf
+
+    def clear(self) -> None:
+        with self._lock:
+            self._buffers.clear()
+
+
 @dataclass(frozen=True)
 class _CompiledWhileLoop:
     cond: _CompiledFunction
@@ -1290,6 +1350,10 @@ class _CompiledWhileLoop:
     fixed_iterations: int = 0
     lowering: int = worker_pb2.WHILE_LOOP_LOWERING_UNSPECIFIED
     speculation: speculative_loop.CompiledWhileLoopSpeculation[_DeferredCudagraphSnapshots] | None = None
+    static_carry_slots: frozenset[int] = frozenset()
+    carry_buffers: _WhileLoopCarryBufferPool = field(
+        default_factory=_WhileLoopCarryBufferPool, init=False, repr=False, compare=False
+    )
 
     @property
     def uses_fixed_host_loop(self) -> bool:
@@ -1310,6 +1374,11 @@ class _CompiledWhileLoop:
         ):
             return (*base, self.speculation.verify_body)
         return base
+
+    @property
+    def has_cudagraph_host_subgraph(self) -> bool:
+        """Reports whether any host-executed subgraph currently runs with CUDA graphs."""
+        return any(sub.uses_active_cudagraphs for sub in self.host_subgraphs)
 
 
 @dataclass(frozen=True)
@@ -2001,6 +2070,12 @@ class _CompiledFunction:
         return len(self.output_slots)
 
     @property
+    def uses_active_cudagraphs(self) -> bool:
+        """Reports whether this function has an active compiled entry using CUDA graphs."""
+        entry = self._compiled_entry
+        return entry is not None and entry.is_active and entry.use_cudagraphs
+
+    @property
     def compile_outcome(self) -> worker_stats.CompileOutcome:
         if self.fold_plan is not None:
             return self.fold_plan.residual_fn.compile_outcome
@@ -2122,14 +2197,13 @@ class _CompiledFunction:
             tensor = inp.tensor
             if (
                 idx in mutated_slots
-                or inp.read_only
                 or idx >= self.num_inputs
                 or idx in self.static_input_slots
             ):
                 static_mask.append(True)
             elif idx in self.dynamic_input_slots:
                 static_mask.append(False)
-            elif getattr(tensor, "_dynamo_static_input_type", None) is not None:
+            elif inp.read_only or getattr(tensor, "_dynamo_static_input_type", None) is not None:
                 static_mask.append(True)
             elif prev_inputs is not None and idx < len(prev_inputs):
                 prev_ref, prev_ptr = prev_inputs[idx]
@@ -2992,6 +3066,7 @@ class _CompiledFunction:
             self.fold_plan.close()
         for op in self.ops:
             if op.while_loop is not None:
+                op.while_loop.carry_buffers.clear()
                 op.while_loop.cond.close()
                 op.while_loop.body.close()
                 if op.while_loop.speculation is not None:
@@ -5775,6 +5850,7 @@ def _compile_while_loop_op(
             markov=markov_drafter,
         )
 
+    static_carry_slots = _compute_static_carry_slots(num_carried, body_fn, compiled_spec)
     return _CompiledOp(
         op_name="",
         fn=None,
@@ -5792,7 +5868,56 @@ def _compile_while_loop_op(
             fixed_iterations=fixed_iterations,
             lowering=lowering,
             speculation=compiled_spec,
+            static_carry_slots=static_carry_slots,
         ),
+    )
+
+
+def _is_isolated_io_slot(fn: _CompiledFunction, in_idx: int, out_idx: int, out_count: int) -> bool:
+    if any(in_idx in group for group in fn.input_alias_groups):
+        return False
+    if any(s != in_idx for s in fn.output_input_aliases[out_idx]):
+        return False
+    return not any(
+        in_idx in fn.output_input_aliases[j] or (fn.output_origins[out_idx] & fn.output_origins[j])
+        for j in range(out_count)
+        if j != out_idx
+    )
+
+
+def _compute_static_carry_slots(
+    num_carried: int,
+    body_fn: _CompiledFunction,
+    spec: speculative_loop.CompiledWhileLoopSpeculation[_DeferredCudagraphSnapshots] | None,
+) -> frozenset[int]:
+    """Returns alias-isolated mutated carried slots eligible for persistent static buffers."""
+    mutated = {s for s in body_fn.mutates_input_slots if s < num_carried}
+    blocked: set[int] = set()
+    if spec is not None:
+        blocked.update((spec.step_idx, spec.tok_idx))
+        if spec.has_done:
+            blocked.add(spec.done_idx)
+        if spec.output_tokens_inplace:
+            mutated.add(spec.out_tokens_idx)
+        else:
+            blocked.add(spec.out_tokens_idx)
+        if isinstance(spec.verify_body, _CompiledFunction):
+            vfn = spec.verify_body
+            for v_off, c_idx in enumerate(spec.verify_carried_indices):
+                v_in, v_out = 2 + v_off, 1 + v_off
+                if v_in in vfn.mutates_input_slots:
+                    mutated.add(c_idx)
+                if (
+                    not _is_isolated_io_slot(vfn, v_in, v_out, len(vfn.output_origins))
+                    or vfn.output_input_aliases[v_out] != frozenset({v_in})
+                ):
+                    blocked.add(c_idx)
+    return frozenset(
+        k
+        for k in mutated
+        if k not in blocked
+        and _is_isolated_io_slot(body_fn, k, k, num_carried)
+        and (spec is None or body_fn.output_input_aliases[k] == frozenset({k}))
     )
 
 
@@ -7819,6 +7944,109 @@ def _validate_cond_output(
     return bool(cond_tensor.item())
 
 
+@dataclass
+class _BufferedCarrySlot:
+    buf: torch.Tensor
+    entry: worker_memory.ResidentTensor
+    ptr: int
+    layout: _DynamicLayout
+    orig: worker_memory.ResidentTensor
+    tracks_orig: bool = True
+
+
+class _WhileLoopCarrySession:
+    """Stabilizes mutated carried tensor addresses across CUDA-graphed WhileLoopOp steps."""
+
+    def __init__(
+        self,
+        wl: _CompiledWhileLoop,
+        carried: Sequence[worker_memory.ResidentTensor],
+        invariants: Sequence[worker_memory.ResidentTensor],
+    ) -> None:
+        self._wl = wl
+        self._carried = carried
+        self._invariants = invariants
+        self._acquired = bool(
+            wl.static_carry_slots and wl.has_cudagraph_host_subgraph and wl.carry_buffers.try_acquire()
+        )
+        self._prepared = False
+        self._slots: dict[int, _BufferedCarrySlot] = {}
+
+    def prepare(self, cur: list[worker_memory.ResidentTensor]) -> list[worker_memory.ResidentTensor]:
+        if not self._acquired or self._prepared:
+            return cur
+        self._prepared = True
+        counts: dict[tuple[torch.device, int], int] = {}
+        for entry in itertools.chain(self._carried, self._invariants):
+            if (skey := _nonempty_storage_key(entry.tensor)) is not None:
+                counts[skey] = counts.get(skey, 0) + 1
+        out = list(cur)
+        with torch.no_grad():
+            for k in self._wl.static_carry_slots:
+                entry = out[k]
+                t = entry.tensor
+                skey = _nonempty_storage_key(t)
+                if entry.read_only or entry.shared_weight_ids or skey is None or counts.get(skey, 0) > 1:
+                    continue
+                if (buf := self._wl.carry_buffers.get_or_alloc(k, t)) is None:
+                    continue
+                buf.copy_(t)
+                buf_entry = worker_memory.ResidentTensor(tensor=buf)
+                self._slots[k] = _BufferedCarrySlot(buf, buf_entry, buf.data_ptr(), _dynamic_layout(buf), entry)
+                out[k] = buf_entry
+        return out
+
+    def sync_after_step(self, next_carried: list[worker_memory.ResidentTensor]) -> list[worker_memory.ResidentTensor]:
+        if not self._slots:
+            return next_carried
+        out = list(next_carried)
+        with torch.no_grad():
+            for k in list(self._slots):
+                slot = self._slots[k]
+                next_t, next_layout = out[k].tensor, _dynamic_layout(out[k].tensor)
+                if next_layout == slot.layout and next_t.data_ptr() == slot.ptr:
+                    out[k] = slot.entry
+                    continue
+                if slot.tracks_orig:
+                    slot.orig.tensor.copy_(slot.buf)
+                    slot.tracks_orig = False
+                buf = slot.buf if next_layout == slot.layout else self._wl.carry_buffers.get_or_alloc(k, next_t)
+                if buf is None:
+                    del self._slots[k]
+                    continue
+                buf.copy_(next_t)
+                if buf is not slot.buf:
+                    slot.buf, slot.entry = buf, worker_memory.ResidentTensor(tensor=buf)
+                    slot.ptr, slot.layout = buf.data_ptr(), _dynamic_layout(buf)
+                out[k] = slot.entry
+        return out
+
+    def finalize(self, final_carried: list[worker_memory.ResidentTensor]) -> list[worker_memory.ResidentTensor]:
+        if not self._slots:
+            return final_carried
+        out = list(final_carried)
+        with torch.no_grad():
+            for k, slot in self._slots.items():
+                t = out[k].tensor
+                same_buf = _dynamic_layout(t) == slot.layout and t.data_ptr() == slot.ptr
+                if slot.tracks_orig:
+                    slot.orig.tensor.copy_(slot.buf)
+                    if same_buf:
+                        out[k] = slot.orig
+                        continue
+                if same_buf or (
+                    (buf_skey := _nonempty_storage_key(slot.buf)) is not None
+                    and _nonempty_storage_key(t) == buf_skey
+                ):
+                    out[k] = worker_memory.ResidentTensor(tensor=(slot.buf if same_buf else t).clone())
+        return out
+
+    def release(self) -> None:
+        if self._acquired:
+            self._acquired = False
+            self._wl.carry_buffers.release()
+
+
 def _run_while_loop_op(
     wl: _CompiledWhileLoop,
     op_idx: int,
@@ -7838,11 +8066,14 @@ def _run_while_loop_op(
         _slot_to_resident(s, slots[s], f"op[{op_idx}] (while_loop) invariant")
         for s in wl.invariant_slots
     ]
+    carry_session = _WhileLoopCarrySession(wl, carried, invariants)
+
     def _run_unspeculated() -> list[worker_memory.ResidentTensor]:
         cur_carried = list(carried)
         iterations = 0
         last_body_inputs: list[worker_memory.ResidentTensor] | None = None
         if wl.uses_fixed_host_loop:
+            cur_carried = carry_session.prepare(cur_carried)
             for _ in range(wl.fixed_iterations):
                 loop_inputs = [*cur_carried, *invariants]
                 last_body_inputs = loop_inputs
@@ -7853,7 +8084,7 @@ def _run_while_loop_op(
                 )
                 if body_cold and compiled_flag is not None:
                     compiled_flag[0] = True
-                cur_carried = next_carried
+                cur_carried = carry_session.sync_after_step(next_carried)
         else:
             while True:
                 if wl.max_iterations > 0 and iterations >= wl.max_iterations:
@@ -7868,6 +8099,9 @@ def _run_while_loop_op(
                     compiled_flag[0] = True
                 if not _validate_cond_output(cond_out, op_idx):
                     break
+                if iterations == 0:
+                    cur_carried = carry_session.prepare(cur_carried)
+                    loop_inputs = [*cur_carried, *invariants]
                 last_body_inputs = loop_inputs
                 next_carried, body_cold = wl.body.execute_with_compile_info(
                     loop_inputs,
@@ -7876,7 +8110,7 @@ def _run_while_loop_op(
                 )
                 if body_cold and compiled_flag is not None:
                     compiled_flag[0] = True
-                cur_carried = next_carried
+                cur_carried = carry_session.sync_after_step(next_carried)
                 iterations += 1
         if last_body_inputs is not None and deferred_snapshots is not None:
             snapshot = wl.body.snapshot_cudagraph_inputs(last_body_inputs)
@@ -7884,7 +8118,9 @@ def _run_while_loop_op(
                 deferred_snapshots[id(wl.body)] = (wl.body, snapshot)
         return cur_carried
 
-    if wl.speculation is not None:
+    try:
+        if wl.speculation is None:
+            return carry_session.finalize(_run_unspeculated())
         prompt_tensor: torch.Tensor | None = None
         if wl.speculation.prompt_outer_slot is not None:
             ps = wl.speculation.prompt_outer_slot
@@ -7892,6 +8128,7 @@ def _run_while_loop_op(
             if isinstance(prompt_val, torch.Tensor):
                 prompt_tensor = prompt_val
         spec_plan = wl.speculation
+        carried = carry_session.prepare(carried)
         final_carried, run_stats = speculative_loop.execute_speculative_while_loop(
             spec_plan,
             wl.body,
@@ -7930,9 +8167,9 @@ def _run_while_loop_op(
                     )
         if speculation_stats is not None:
             speculation_stats.append(run_stats)
-        return final_carried
-
-    return _run_unspeculated()
+        return carry_session.finalize(final_carried)
+    finally:
+        carry_session.release()
 
 
 def _run_function_ops_with_compile_info(

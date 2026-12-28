@@ -469,6 +469,51 @@ class TestWorkerCodec(unittest.TestCase):
         self.assertEqual(merged_res[0].shared_weight_ids, tuple(range(1, 501)))
 
 
+def _mutated_carry_while_loop_req(
+    name: str, *, session_id: str = "", bound_limit_handle: int = 1
+) -> worker_pb2.DefineFunctionRequest:
+    arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
+    cond = worker_pb2.FunctionSubgraph(
+        num_inputs=5,
+        ops=[op(op="aten.lt.Tensor", args=[arg(value_slot=0), arg(value_slot=4)])],
+        output_slots=[5],
+    )
+    body = worker_pb2.FunctionSubgraph(
+        num_inputs=5,
+        ops=[
+            op(op="aten.unsqueeze.default", args=[arg(value_slot=0), arg(int_val=0)]),
+            op(op="aten.unsqueeze.default", args=[arg(value_slot=1), arg(int_val=1)]),
+            op(
+                op="aten.index_copy_.default",
+                args=[arg(value_slot=2), arg(int_val=1), arg(value_slot=5), arg(value_slot=6)],
+            ),
+            op(
+                op="aten.index_copy_.default",
+                args=[arg(value_slot=3), arg(int_val=1), arg(value_slot=5), arg(value_slot=6)],
+            ),
+            op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+            op(op="aten.add.Scalar", args=[arg(value_slot=1), arg(int_val=1)]),
+        ],
+        output_slots=[9, 10, 7],
+    )
+    return worker_pb2.DefineFunctionRequest(
+        session_id=session_id,
+        name=name,
+        num_inputs=4,
+        bound_input_handles=[bound_limit_handle],
+        ops=[
+            op(
+                while_loop=worker_pb2.WhileLoopOp(
+                    cond=cond, body=body, carried_slots=[0, 1, 2], invariant_slots=[3, 4]
+                )
+            )
+        ],
+        output_slots=[5, 6, 7],
+        compile=True,
+        compile_mode="reduce-overhead",
+    )
+
+
 @unittest.skipUnless(_has_torch, "requires torch")
 class TestWorkerServicerGRPC(unittest.TestCase):
     """Tests TensorWorkerServicer over a loopback gRPC channel."""
@@ -5728,6 +5773,166 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         for snap in observed_static:
             self.assertEqual(snap, [None, None, "unguarded", "unguarded", None])
         cuda_fn.close()
+
+    def test_define_function_while_loop_reduce_overhead_carry_address_stability(self) -> None:
+        arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
+        observed_ptrs: list[int] = []
+        observed_static: list[list[object]] = []
+        watch_idx = 2
+
+        def _spy_compile(
+            mod: torch.nn.Module, *, options: dict[str, object] | None = None, **_kwargs: object
+        ) -> Callable[..., object]:
+            is_cg = bool(options and options.get("triton.cudagraphs"))
+
+            def _wrapped(*args: torch.Tensor) -> object:
+                if is_cg:
+                    observed_ptrs.append(args[watch_idx].data_ptr())
+                    observed_static.append([getattr(t, "_dynamo_static_input_type", None) for t in args])
+                return mod(*args)
+
+            return _wrapped
+
+        with mock.patch.object(torch, "compile", side_effect=_spy_compile):
+            fn = worker_server.compile_function(
+                _mutated_carry_while_loop_req("carry_stable_index_copy"), torch.device("cuda:0")
+            )
+        wl = fn.ops[0].while_loop
+        assert wl is not None
+        self.assertEqual(wl.static_carry_slots, frozenset({2}))
+        kv, limit = torch.zeros((1, 6), dtype=torch.int64), torch.tensor(4, dtype=torch.int64)
+
+        def _run_call(start: int, tok0: int) -> tuple[torch.Tensor, torch.Tensor]:
+            tokens_in = torch.zeros((1, 6), dtype=torch.int64)
+            outs = fn.execute([
+                worker_memory.ResidentTensor(torch.tensor(start, dtype=torch.int64)),
+                worker_memory.ResidentTensor(torch.tensor([tok0], dtype=torch.int64)),
+                worker_memory.ResidentTensor(tokens_in),
+                worker_memory.ResidentTensor(kv),
+                worker_memory.ResidentTensor(limit, read_only=True),
+            ])
+            return tokens_in, outs[2].tensor
+
+        with mock.patch.object(torch.compiler, "cudagraph_mark_step_begin"):
+            in1, out1 = _run_call(1, 10)
+            in2, out2 = _run_call(1, 20)
+            in0, out0 = _run_call(4, 99)
+
+        self.assertEqual((len(observed_ptrs), len(set(observed_ptrs))), (6, 1))
+        for snap in observed_static:
+            self.assertEqual(snap, [None, None, "unguarded", "unguarded", "unguarded"])
+        torch.testing.assert_close(out1, torch.tensor([[0, 10, 11, 12, 0, 0]], dtype=torch.int64))
+        torch.testing.assert_close(out2, torch.tensor([[0, 20, 21, 22, 0, 0]], dtype=torch.int64))
+        torch.testing.assert_close(in1, out1)
+        torch.testing.assert_close(in2, out2)
+        torch.testing.assert_close(kv, out2)
+        torch.testing.assert_close(out0, torch.zeros((1, 6), dtype=torch.int64))
+        self.assertNotEqual(out1.data_ptr(), out2.data_ptr())
+        self.assertEqual(in0.data_ptr(), out0.data_ptr())
+        fn.close()
+
+        # Mutated carry returning a fresh tensor keeps stable input address, applies iter-0
+        # mutation to orig, and returns an unaliased final output.
+        observed_ptrs.clear()
+        watch_idx = 1
+        req_div = worker_pb2.DefineFunctionRequest(
+            name="carry_mut_fresh_return",
+            num_inputs=2,
+            ops=[
+                op(
+                    while_loop=worker_pb2.WhileLoopOp(
+                        cond=worker_pb2.FunctionSubgraph(
+                            num_inputs=2,
+                            ops=[op(op="aten.lt.Scalar", args=[arg(value_slot=0), arg(int_val=3)])],
+                            output_slots=[2],
+                        ),
+                        body=worker_pb2.FunctionSubgraph(
+                            num_inputs=2,
+                            ops=[
+                                op(op="aten.add_.Scalar", args=[arg(value_slot=1), arg(float_val=1.0)]),
+                                op(op="aten.mul.Scalar", args=[arg(value_slot=2), arg(float_val=2.0)]),
+                                op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+                            ],
+                            output_slots=[4, 3],
+                        ),
+                        carried_slots=[0, 1],
+                    )
+                )
+            ],
+            output_slots=[2, 3],
+            compile=True,
+            compile_mode="reduce-overhead",
+        )
+        with mock.patch.object(torch, "compile", side_effect=_spy_compile):
+            fn_div = worker_server.compile_function(req_div, torch.device("cuda:0"))
+        x_in1, x_in2 = torch.tensor([1.0, 2.0]), torch.tensor([5.0, 6.0])
+        with mock.patch.object(torch.compiler, "cudagraph_mark_step_begin"):
+            o1 = fn_div.execute([worker_memory.ResidentTensor(torch.tensor(0)), worker_memory.ResidentTensor(x_in1)])[1].tensor
+            o2 = fn_div.execute([worker_memory.ResidentTensor(torch.tensor(0)), worker_memory.ResidentTensor(x_in2)])[1].tensor
+        self.assertEqual((len(observed_ptrs), len(set(observed_ptrs))), (6, 1))
+        torch.testing.assert_close(x_in1, torch.tensor([2.0, 3.0]))
+        torch.testing.assert_close(x_in2, torch.tensor([6.0, 7.0]))
+        torch.testing.assert_close(o1, torch.tensor([22.0, 30.0]))
+        torch.testing.assert_close(o2, torch.tensor([54.0, 62.0]))
+        self.assertNotEqual(o1.data_ptr(), o2.data_ptr())
+        fn_div.close()
+
+        # Verify >64 mutated carries hit the per-slot carry pool across calls without eviction.
+        pool = worker_server._WhileLoopCarryBufferPool()  # pyright: ignore[reportPrivateUsage]
+        ptrs1 = [b.data_ptr() for i in range(70) if (b := pool.get_or_alloc(i, torch.zeros(2))) is not None]
+        ptrs2 = [b.data_ptr() for i in range(70) if (b := pool.get_or_alloc(i, torch.zeros(2))) is not None]
+        self.assertEqual(len(ptrs1), 70)
+        self.assertEqual(ptrs1, ptrs2)
+
+        # Verify speculative loops exclude mutated carries that do not return the buffer in place.
+        spec_fn = worker_server.compile_function(
+            worker_pb2.DefineFunctionRequest(
+                name="spec_non_inplace_mut_carry",
+                num_inputs=4,
+                ops=[
+                    op(
+                        unpack_outputs=4,
+                        while_loop=worker_pb2.WhileLoopOp(
+                            cond=worker_pb2.FunctionSubgraph(
+                                num_inputs=4,
+                                ops=[op(op="aten.lt.Scalar", args=[arg(value_slot=0), arg(int_val=2)])],
+                                output_slots=[4],
+                            ),
+                            body=worker_pb2.FunctionSubgraph(
+                                num_inputs=4,
+                                ops=[
+                                    op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+                                    op(op="aten.add_.Scalar", args=[arg(value_slot=3), arg(float_val=1.0)]),
+                                    op(op="aten.mul.Scalar", args=[arg(value_slot=5), arg(float_val=2.0)]),
+                                ],
+                                output_slots=[4, 1, 2, 6],
+                            ),
+                            carried_slots=[0, 1, 2, 3],
+                            speculation=worker_pb2.WhileLoopSpeculationPlan(
+                                verify_body=worker_pb2.FunctionSubgraph(
+                                    num_inputs=2,
+                                    ops=[op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)])],
+                                    output_slots=[2],
+                                ),
+                                max_draft_depth=1,
+                                step_carried_index=0,
+                                token_carried_index=1,
+                                output_tokens_carried_index=2,
+                                max_steps=4,
+                                max_cache_len=8,
+                                output_tokens_inplace=True,
+                            ),
+                        ),
+                    )
+                ],
+                output_slots=[4, 5, 6, 7],
+            ),
+            torch.device("cpu"),
+        )
+        spec_wl = spec_fn.ops[0].while_loop
+        assert spec_wl is not None
+        self.assertEqual(spec_wl.static_carry_slots, frozenset({2}))
+        spec_fn.close()
 
     def test_persistent_xla_hlo_cache(self) -> None:
         events: list[tuple[object, ...]] = []
@@ -14027,6 +14232,76 @@ if _has_torch:
                     self._get_tensor(stub, sid, h_kv), kv_ref, atol=1e-4, rtol=1e-4
                 )
                 self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+            finally:
+                torch.compiler.reset()
+                inductor_utils.clear_caches()
+                channel.close()
+                server.stop(grace=1)
+                servicer.close()
+
+        def test_define_function_while_loop_mutated_carry_cudagraph_no_rerecord_cuda(
+            self,
+        ) -> None:
+            import logging
+            from torch._dynamo.utils import counters
+            import torch._inductor.utils as inductor_utils
+
+            server, servicer = worker_server.create_server(
+                max_workers=2, device="cuda", keep_alive_s=0
+            )
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            try:
+                torch.compiler.reset()
+                inductor_utils.clear_caches()
+                counters.clear()
+
+                stub = worker_pb2_grpc.TensorWorkerStub(channel)
+                sid = stub.CreateSession(worker_pb2.CreateSessionRequest(device="cuda")).session_id
+                h_limit = int(self._put_tensor(stub, sid, torch.tensor(8, dtype=torch.int64)))
+                h_kv = int(self._put_tensor(stub, sid, torch.zeros((1, 8), dtype=torch.int64)))
+                fn_handle = int(
+                    stub.DefineFunction(
+                        _mutated_carry_while_loop_req(
+                            "cuda_while_mut_carry", session_id=sid, bound_limit_handle=h_limit
+                        )
+                    ).handle
+                )
+
+                cg_log = logging.getLogger("torch._inductor.cudagraph_trees.__cudagraphs")
+                prev_level = cg_log.level
+                cg_log.setLevel(logging.DEBUG)
+                outputs_by_call: list[torch.Tensor] = []
+                try:
+                    with self.assertLogs(cg_log, level=logging.DEBUG) as cm:
+                        for base_tok in (10, 30, 50):
+                            h_s = int(self._put_tensor(stub, sid, torch.tensor(1, dtype=torch.int64)))
+                            h_t = int(self._put_tensor(stub, sid, torch.tensor([base_tok], dtype=torch.int64)))
+                            h_o = int(self._put_tensor(stub, sid, torch.zeros((1, 8), dtype=torch.int64)))
+                            resp = stub.CallFunction(
+                                worker_pb2.CallFunctionRequest(
+                                    session_id=sid,
+                                    handle=fn_handle,
+                                    input_handles=[h_s, h_t, h_o, h_kv],
+                                    free_handles=[h_s, h_t, h_o],
+                                )
+                            )
+                            outputs_by_call.append(
+                                self._get_tensor(stub, sid, int(resp.outputs[2].handle))
+                            )
+                finally:
+                    cg_log.setLevel(prev_level)
+
+                for got, base_tok in zip(outputs_by_call, (10, 30, 50), strict=True):
+                    want = torch.tensor([[0, *(base_tok + i for i in range(7))]], dtype=torch.int64)
+                    self.assertTrue(torch.equal(got, want))
+                self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+                joined = "\n".join(cm.output)
+                self.assertIn("cuda_graph_id=0", joined)
+                self.assertNotIn("cuda_graph_id=1", joined)
+                self.assertNotIn("static input data pointer changed", joined)
+                self.assertNotIn("Re-recording", joined)
             finally:
                 torch.compiler.reset()
                 inductor_utils.clear_caches()
