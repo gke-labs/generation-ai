@@ -22,6 +22,7 @@ import torch
 
 from . import lower, ops, plan, testutil, worker_server
 from .kernels import fp4_indexed_matvec as op_mod
+from .kernels.fp4_indexed_matvec import gpu_triton as fp4_matvec_triton
 from .models import layers
 
 
@@ -198,6 +199,17 @@ class FP4IndexedMatvecTest(unittest.TestCase):
             x2, w2, s2, idx2 = op_mod.inputs(key, device="cpu", seed=3)
             self.assertEqual((x2.shape, w2.shape, s2.shape, idx2.shape), (x.shape, w.shape, s.shape, idx.shape))
 
+    def test_select_tiles_tp4_decode_and_non_pow2_k(self) -> None:
+        select_tiles = getattr(fp4_matvec_triton, "_select_tiles")
+        self.assertEqual(select_tiles(1152, 5120, 32, 6), (8, 512, 0, 4, 0))
+        self.assertEqual(select_tiles(5120, 576, 32, 6), (16, 512, 64, 2, 0))
+        self.assertEqual(select_tiles(5120, 1152, 32, 6), (16, 512, 128, 2, 0))
+        self.assertEqual(select_tiles(5120, 288, 32, 6), (16, 256, 32, 2, 0))
+        self.assertEqual(select_tiles(5120, 608, 32, 6), (16, 512, 128, 2, 0))
+        self.assertEqual(select_tiles(5120, 896, 32, 6), (16, 512, 0, 2, 0))
+        self.assertEqual(select_tiles(1152, 5120, 512, 6), (8, 512, 0, 4, 1))
+        self.assertEqual(select_tiles(97, 170, 10, 4), (8, 256, 0, 4, 2))
+
     @testutil.requires_cuda_triton
     def test_gpu_triton_matches_naive_and_reference(self) -> None:
         ref = plan.reference_of("vxpu::fp4_indexed_matvec")
@@ -205,10 +217,17 @@ class FP4IndexedMatvecTest(unittest.TestCase):
         assert ref is not None
 
         cases = (
+            "1x5120->1152 e=384 k=6",  # TP=4 gate_up decode (block_size=32, 2D)
+            "1x576->5120 e=384 k=6 3d",  # TP=4 down decode (non-pow2 K=576, BK_TAIL=64, BN=16)
             "1x5120->2304 e=384 k=6",
             "8x5120->2304 e=384 k=6",
             "1x2304->5120 e=384 k=6 3d",
             "4x2304->5120 e=64 k=6 3d int8 e8m0",
+            "1x1152->5120 e=64 k=6 3d",  # TP=2 down (non-pow2 K=1152, BK_TAIL=128)
+            "1x288->5120 e=64 k=6 3d",  # TP=8 down (non-pow2 K=288, BK=256, BK_TAIL=32)
+            "2x608->5123 e=16 k=6 3d",  # masked BK_TAIL=128 and non-multiple-of-BN N
+            "2x896->512 e=16 k=4 float32",  # rem > BK // 2 single-loop fallback
+            "2x576->77 e=16 k=4 bfloat16",  # non-pow2 K=576 with odd N and bfloat16 scales
             "4x512->256 e=32 k=6 bs=16 int8 float32",
             "4x512->256 e=32 k=6 bs=16 uint8 bfloat16 3d",
             "3x512->128 e=16 k=4 bs=512 e8m0",  # SCALE_MODE == 1 (block_size >= BK)
@@ -229,6 +248,23 @@ class FP4IndexedMatvecTest(unittest.TestCase):
 
             dispatched = cast(torch.Tensor, torch.ops.vxpu.fp4_indexed_matvec.default(x, w, s, idx))
             torch.testing.assert_close(dispatched, got, rtol=0.0, atol=0.0)
+
+        # Direct kernel parity for float16 and float32 activations on non-pow2 K=576.
+        x_bf16, w_dt, s_dt, idx_dt = op_mod.inputs("2x576->128 e=16 k=6 3d", device="cuda", seed=55)
+        kern = getattr(fp4_matvec_triton, "_kernel")
+        s_u8 = s_dt.view(torch.uint8)
+        for act_dtype, tol in ((torch.float16, 2e-2), (torch.float32, 1e-3)):
+            x_dt = x_bf16.to(act_dtype)
+            y_dt = torch.empty((2, 6, 128), dtype=act_dtype, device="cuda")
+            kern[((128 // 8) * 2 * 6,)](
+                x_dt, w_dt, s_u8, idx_dt, y_dt, 16, 128, 576, 18, 6,
+                x_dt.stride(0), x_dt.stride(1), w_dt.stride(0), w_dt.stride(1), s_u8.stride(0), s_u8.stride(1),
+                BLOCK_SIZE=32, BN=8, BK=512, BK_TAIL=64, IS_E8M0=True, SCALE_MODE=0,
+                EVEN_K=False, EVEN_TAIL=True, EVEN_N=True, num_warps=4, num_stages=2,
+            )
+            w_f32 = layers.dequantize_fp4(w_dt.index_select(0, idx_dt.reshape(-1)), s_dt.index_select(0, idx_dt.reshape(-1)), torch.float32)
+            want_dt = torch.bmm(w_f32, x_dt.reshape(-1, 576).to(torch.float32).unsqueeze(-1)).squeeze(-1).reshape(2, 6, 128).to(act_dtype)
+            torch.testing.assert_close(y_dt, want_dt, rtol=tol, atol=tol)
 
         # Exhaustive check of all 16 E2M1 nibbles (both low and high positions) and e8m0 subnormal byte 0x00.
         all_nibbles = torch.arange(16, dtype=torch.uint8, device="cuda")
@@ -258,7 +294,7 @@ class FP4IndexedMatvecTest(unittest.TestCase):
 
     @testutil.requires_cuda_triton
     def test_gpu_compile_cuda_graph_and_lowering(self) -> None:
-        x, w, s, idx = op_mod.inputs("8x512->256 e=64 k=6 int8 e8m0", device="cuda", seed=31)
+        x, w, s, idx = op_mod.inputs("1x576->256 e=64 k=6 3d int8 e8m0", device="cuda", seed=31)
 
         def fn(act: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
             return cast(torch.Tensor, torch.ops.vxpu.fp4_indexed_matvec.default(act, w, s, expert_ids))
