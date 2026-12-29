@@ -56,7 +56,10 @@ type mockTPRank struct {
 	closed       bool
 	failErr      map[string]error
 	onPut        func(context.Context) error
+	onDefine     func(context.Context)
 	onCall       func(context.Context)
+	callReqs     []*pb.CallFunctionRequest
+	callSpec     func(*pb.CallFunctionRequest) *pb.SpeculationRunStats
 	zeroSliceIdx int
 	extraCallOut bool
 }
@@ -226,7 +229,13 @@ func (m *mockTPRank) Sync(_ context.Context, req *pb.SyncRequest, _ ...grpc.Call
 	return mockRPC(m, "Sync", req.GetSessionId(), func() (*pb.SyncResponse, error) { m.syncs++; return &pb.SyncResponse{}, nil })
 }
 
-func (m *mockTPRank) DefineFunction(_ context.Context, req *pb.DefineFunctionRequest, _ ...grpc.CallOption) (*pb.DefineFunctionResponse, error) {
+func (m *mockTPRank) DefineFunction(ctx context.Context, req *pb.DefineFunctionRequest, _ ...grpc.CallOption) (*pb.DefineFunctionResponse, error) {
+	m.mu.Lock()
+	hook := m.onDefine
+	m.mu.Unlock()
+	if hook != nil {
+		hook(ctx)
+	}
 	return mockRPC(m, "DefineFunction", req.GetSessionId(), func() (*pb.DefineFunctionResponse, error) {
 		for _, bh := range req.GetBoundInputHandles() {
 			if _, ok := m.tensors[bh]; !ok {
@@ -250,12 +259,17 @@ func (m *mockTPRank) CallFunction(ctx context.Context, req *pb.CallFunctionReque
 		if _, ok := m.funcs[req.GetHandle()]; !ok {
 			return nil, status.Errorf(codes.NotFound, "function %d not found", req.GetHandle())
 		}
+		m.callReqs = append(m.callReqs, proto.CloneOf(req))
 		outs := []*pb.TensorMeta{m.allocT([]int64{4, 6})}
 		if m.extraCallOut {
 			m.extraCallOut = false
 			outs = append(outs, m.allocT([]int64{4, 6}))
 		}
-		return &pb.CallFunctionResponse{Outputs: outs}, nil
+		resp := &pb.CallFunctionResponse{Outputs: outs}
+		if m.callSpec != nil {
+			resp.Speculation = m.callSpec(req)
+		}
+		return resp, nil
 	})
 }
 
@@ -630,6 +644,7 @@ type mockTPRankServer struct {
 	onStreamFrame                  func(context.Context, uint64, *pb.StreamRequest) *pb.StreamErrorReply
 	onStreamExit                   func()
 	streamFrames                   []*pb.StreamRequest
+	streamSyncSpecUpdates          func(uint64) []*pb.FunctionSpeculationUpdate
 }
 
 func (s *mockTPRankServer) setOnCreate(fn func(context.Context) error) {
@@ -838,9 +853,11 @@ func (s *mockTPRankServer) TensorStream(stream grpc.BidiStreamingServer[pb.Strea
 			}
 		case *pb.StreamRequest_Sync:
 			s.rank.syncs++
-			reply = &pb.StreamResponse{Frame: &pb.StreamResponse_SyncReply{
-				SyncReply: &pb.StreamSyncReply{RequestId: f.Sync.GetRequestId()},
-			}}
+			syncReply := &pb.StreamSyncReply{RequestId: f.Sync.GetRequestId()}
+			if s.streamSyncSpecUpdates != nil {
+				syncReply.SpeculationUpdates = s.streamSyncSpecUpdates(f.Sync.GetRequestId())
+			}
+			reply = &pb.StreamResponse{Frame: &pb.StreamResponse_SyncReply{SyncReply: syncReply}}
 		}
 		s.rank.mu.Unlock()
 		if errCode != codes.OK {
@@ -1745,6 +1762,174 @@ func TestTPSessionGroup_MoEIndexedMatvecSlicingAndFusion(t *testing.T) {
 			// 6 uploaded originals + 6 sharded tensors (3 weights + 3 scales) = 12 live tensors.
 			if len(m.tensors) != 12 {
 				t.Fatalf("rank %d live tensors = %d, want 12", r, len(m.tensors))
+			}
+		}
+	})
+}
+
+func TestTPSessionGroup_SpeculativeWhileLoop(t *testing.T) {
+	ctx := t.Context()
+	ngram, markov := pb.SpeculationDrafter_SPECULATION_DRAFTER_NGRAM, pb.SpeculationDrafter_SPECULATION_DRAFTER_MARKOV
+	must := func(err error, msg string) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", msg, err)
+		}
+	}
+	specDef := func(sid string) *pb.DefineFunctionRequest {
+		return &pb.DefineFunctionRequest{
+			SessionId: sid, Name: "spec_decode_loop", NumInputs: 1, OutputSlots: []uint32{0},
+			Ops: []*pb.FunctionOp{{
+				Op:        "vxpu.while_loop",
+				WhileLoop: &pb.WhileLoopOp{CarriedSlots: []uint32{0}, Speculation: &pb.WhileLoopSpeculationPlan{MaxDraftDepth: 4, InitialDraftDepth: 3}},
+			}},
+		}
+	}
+	specStats := func(d pb.SpeculationDrafter, high bool) *pb.SpeculationRunStats {
+		if high {
+			return &pb.SpeculationRunStats{
+				ActiveDepth: 3, ActiveDrafter: d, DecodeSteps: 40,
+				DraftedByPosition: []int64{40, 40, 40, 40}, AcceptedByPosition: []int64{38, 36, 34, 32},
+				BaseStepCount: 10, BaseStepTotalMs: 100, VerifyStepCount: 10, VerifyStepTotalMs: 110,
+			}
+		}
+		return &pb.SpeculationRunStats{
+			ActiveDepth: 3, ActiveDrafter: d, DecodeSteps: 16,
+			DraftedByPosition: []int64{16, 16, 16, 0}, AcceptedByPosition: []int64{0, 0, 0, 0},
+			BaseStepCount: 10, BaseStepTotalMs: 100, VerifyStepCount: 10, VerifyStepTotalMs: 150,
+		}
+	}
+
+	t.Run("UnaryLockstepRank0AuthoritativeAndCleanup", func(t *testing.T) {
+		const sid = "tp-spec-4"
+		ranks, sessions := make([]*mockTPRank, 4), make([]TPRankSession, 4)
+		for r := range ranks {
+			ranks[r] = newMockTPRank(fmt.Sprintf("r%d-spec", r), uint64((r+1)*100))
+			sessions[r] = TPRankSession{Client: ranks[r], SessionID: ranks[r].sid}
+		}
+		group, err := NewTPSessionGroup(sid, sessions, "cuda:0", false)
+		must(err, "NewTPSessionGroup")
+		srv := NewServer(nil, "", "", "")
+		must(srv.RegisterTPSession(group), "RegisterTPSession")
+		inResp, err := srv.PutTensor(ctx, &pb.PutTensorRequest{SessionId: sid, Shape: []int64{1, 1}, Dtype: "int64"})
+		must(err, "PutTensor")
+		fn1Resp, err := srv.DefineFunction(ctx, specDef(sid))
+		must(err, "DefineFunction(fn1)")
+		fn1 := fn1Resp.GetHandle()
+
+		// Rank 0 returns authoritative stats; ranks 1..3 return contradictory stats that must be ignored.
+		r0Stats, r0Idx := []*pb.SpeculationRunStats{specStats(ngram, false), specStats(markov, true), nil, nil}, 0
+		ranks[0].callSpec = func(*pb.CallFunctionRequest) *pb.SpeculationRunStats { st := r0Stats[r0Idx]; r0Idx++; return st }
+		for r := 1; r < len(ranks); r++ {
+			ranks[r].callSpec = func(req *pb.CallFunctionRequest) *pb.SpeculationRunStats {
+				return specStats(req.GetSpeculationDrafter(), req.GetSpeculationDrafter() == ngram)
+			}
+		}
+		for i, tc := range []struct {
+			overrideDepth *uint32
+			wantDepth     uint32
+			wantDrafter   *pb.SpeculationDrafter
+		}{
+			{nil, 3, &ngram}, {nil, 3, &markov}, {nil, 4, &markov}, {proto.Uint32(0), 0, nil},
+		} {
+			_, err := srv.CallFunction(ctx, &pb.CallFunctionRequest{
+				SessionId: sid, Handle: fn1, InputHandles: []uint64{inResp.GetTensor().GetHandle()}, SpeculationDepth: tc.overrideDepth,
+			})
+			must(err, fmt.Sprintf("CallFunction[%d]", i))
+			for r, m := range ranks {
+				got := m.callReqs[i]
+				if got.SpeculationDepth == nil || got.GetSpeculationDepth() != tc.wantDepth ||
+					(tc.wantDrafter == nil) != (got.SpeculationDrafter == nil) ||
+					(tc.wantDrafter != nil && got.GetSpeculationDrafter() != *tc.wantDrafter) {
+					t.Fatalf("call %d rank %d = (%v, %v), want (%d, %v)", i, r, got.SpeculationDepth, got.SpeculationDrafter, tc.wantDepth, tc.wantDrafter)
+				}
+			}
+		}
+
+		// FreeFunctions forgets fn1 only; CloseSession racing DefineFunction forgets fn2 without leaking fn3.
+		fn2Resp, err := srv.DefineFunction(ctx, specDef(sid))
+		must(err, "DefineFunction(fn2)")
+		fn2 := fn2Resp.GetHandle()
+		_, err = srv.FreeFunctions(ctx, &pb.FreeFunctionsRequest{SessionId: sid, Handles: []uint64{fn1}})
+		must(err, "FreeFunctions(fn1)")
+		if _, _, ok1 := srv.speculativeLoops.choose(sid, fn1); ok1 {
+			t.Fatalf("fn1 still registered after FreeFunctions")
+		}
+		if _, _, ok2 := srv.speculativeLoops.choose(sid, fn2); !ok2 {
+			t.Fatalf("fn2 unexpectedly forgotten when freeing fn1")
+		}
+		ranks[0].onDefine = func(context.Context) {
+			if _, err := srv.CloseSession(ctx, &pb.CloseSessionRequest{SessionId: sid}); err != nil {
+				t.Errorf("concurrent CloseSession: %v", err)
+			}
+		}
+		if _, err := srv.DefineFunction(ctx, specDef(sid)); status.Code(err) != codes.NotFound {
+			t.Fatalf("raced DefineFunction err = %v, want NotFound", err)
+		}
+		for _, h := range []uint64{fn2, ranks[0].nextF} {
+			if _, _, ok := srv.speculativeLoops.choose(sid, h); ok {
+				t.Fatalf("handle %d still registered after CloseSession", h)
+			}
+		}
+	})
+
+	t.Run("TensorStreamLockstepAndRank0Updates", func(t *testing.T) {
+		streamCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		r0 := &mockTPRankServer{rank: newMockTPRank("r0-spec-stream", 10), device: "cuda:0"}
+		r1 := &mockTPRankServer{rank: newMockTPRank("r1-spec-stream", 200), device: "cuda:1"}
+		srv := NewServer(nil, "", "", "")
+		srv.UseExternalExecutors(streamCtx, []string{startFakeWorkerServer(t, r0), startFakeWorkerServer(t, r1)})
+		client := startRouterGRPC(t, srv)
+
+		sess, err := client.CreateSession(streamCtx, &pb.CreateSessionRequest{Device: "cuda:tp=2"})
+		must(err, "CreateSession")
+		sid := sess.GetSessionId()
+		inResp, err := client.PutTensor(streamCtx, &pb.PutTensorRequest{SessionId: sid, Shape: []int64{1, 1}, Dtype: "int64"})
+		must(err, "PutTensor")
+		defResp, err := client.DefineFunction(streamCtx, specDef(sid))
+		must(err, "DefineFunction")
+		fn := defResp.GetHandle()
+		r0.streamSyncSpecUpdates = func(id uint64) []*pb.FunctionSpeculationUpdate {
+			if id != 1 {
+				return nil
+			}
+			return []*pb.FunctionSpeculationUpdate{{FunctionHandle: fn, Stats: specStats(ngram, false)}}
+		}
+		r1.streamSyncSpecUpdates = func(id uint64) []*pb.FunctionSpeculationUpdate {
+			if id != 1 {
+				return nil
+			}
+			return []*pb.FunctionSpeculationUpdate{{FunctionHandle: fn, Stats: specStats(ngram, true)}}
+		}
+
+		st, err := client.TensorStream(streamCtx)
+		must(err, "TensorStream")
+		must(st.Send(&pb.StreamRequest{Frame: &pb.StreamRequest_OpenStream{OpenStream: &pb.StreamOpen{SessionId: sid}}}), "Send(Open)")
+		_, err = st.Recv()
+		must(err, "Recv(Opened)")
+		for n := uint64(1); n <= 2; n++ {
+			must(st.Send(&pb.StreamRequest{Frame: &pb.StreamRequest_CallFunction{CallFunction: &pb.StreamCallFunction{
+				FunctionHandle: fn, InputHandles: []uint64{inResp.GetTensor().GetHandle()}, OutputHandles: []uint64{tpClientHandleMin + n},
+			}}}), "Send(Call)")
+			must(st.Send(&pb.StreamRequest{Frame: &pb.StreamRequest_Sync{Sync: &pb.StreamSync{RequestId: n, Wait: proto.Bool(true)}}}), "Send(Sync)")
+			_, err = st.Recv()
+			must(err, "Recv(Sync)")
+		}
+		must(st.CloseSend(), "CloseSend")
+		if _, err := st.Recv(); !errors.Is(err, io.EOF) {
+			t.Fatalf("trailing Recv = %v, want EOF", err)
+		}
+		for i, want := range []struct {
+			idx     int
+			depth   uint32
+			drafter pb.SpeculationDrafter
+		}{{0, 3, ngram}, {2, 3, markov}} {
+			cf0, cf1 := r0.streamFrames[want.idx].GetCallFunction(), r1.streamFrames[want.idx].GetCallFunction()
+			if cf0.GetSpeculationDepth() != want.depth || cf0.GetSpeculationDrafter() != want.drafter ||
+				cf1.GetSpeculationDepth() != want.depth || cf1.GetSpeculationDrafter() != want.drafter {
+				t.Fatalf("stream call %d got r0=(%d,%v) r1=(%d,%v), want (%d,%v)",
+					i, cf0.GetSpeculationDepth(), cf0.GetSpeculationDrafter(), cf1.GetSpeculationDepth(), cf1.GetSpeculationDrafter(), want.depth, want.drafter)
 			}
 		}
 	})
