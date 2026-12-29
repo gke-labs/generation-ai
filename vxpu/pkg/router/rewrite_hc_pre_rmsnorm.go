@@ -87,7 +87,7 @@ func matchHCPreDecomposedRMSNorm(g *ssaGraph, rsqrt *ssaNode) *ssaRewrite {
 func matchHCPreFusedRMSNorm(g *ssaGraph, norm *ssaNode) *ssaRewrite {
 	inSlot, normDim, wRaw, eps, ok := parseRMSNorm(norm.op)
 	outMeta := g.meta(norm.outputs[0])
-	if !ok || !validSlotMetaMin(outMeta, 1) || !fusedAddRMSNormDtypes[outMeta.GetDtype()] {
+	if !ok || wRaw == inSlot || !validSlotMetaMin(outMeta, 1) || !fusedAddRMSNormDtypes[outMeta.GetDtype()] {
 		return nil
 	}
 	outShape, outDtype := outMeta.GetShape(), outMeta.GetDtype()
@@ -107,6 +107,9 @@ func matchHCPreFusedRMSNorm(g *ssaGraph, norm *ssaNode) *ssaRewrite {
 }
 
 func buildHCPreRMSNormRewrite(g *ssaGraph, outNode *ssaNode, matched []*ssaNode, xSlot, preSlot, wSlot uint32, eps float64, prov uint32) *ssaRewrite {
+	if hasInternalInput(g, matched, xSlot, preSlot, wSlot) {
+		return nil
+	}
 	outSlot := outNode.outputs[0]
 	rw := g.newRewrite(outNode, matched...)
 	outs := rw.emit(&pb.FunctionOp{
@@ -119,6 +122,15 @@ func buildHCPreRMSNormRewrite(g *ssaGraph, outNode *ssaNode, matched []*ssaNode,
 	}, g.meta(outSlot))
 	rw.replaceSlot(outSlot, outs[0])
 	return rw
+}
+
+func hasInternalInput(g *ssaGraph, matched []*ssaNode, slots ...uint32) bool {
+	for _, s := range slots {
+		if prod := g.producer(s); prod != nil && slices.Contains(matched, prod) {
+			return true
+		}
+	}
+	return false
 }
 
 func matchHCRMSNormVariance(g *ssaGraph, varEpsSlot uint32, rsqrt *ssaNode, varShape []int64) (uint32, *ssaNode, []int64, float64, []*ssaNode, bool) {
@@ -180,7 +192,7 @@ func parseHCSquareOp(op *pb.FunctionOp) (uint32, bool) {
 
 func otherBinaryOperand(op *pb.FunctionOp, name string, known uint32) (uint32, bool) {
 	a, b, ok := matchBinaryOp(op, name)
-	if !ok {
+	if !ok || a == b {
 		return 0, false
 	}
 	if a == known {

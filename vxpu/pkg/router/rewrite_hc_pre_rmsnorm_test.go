@@ -35,7 +35,7 @@ type hcPreRMSNormOpts struct {
 	useToDtype, useExpand, commuteMuls bool
 	useTensorAdd, fp32SameCast         bool
 	skipReducedCast, extraReducedBF16  bool
-	skipOutCast, barrier               bool
+	skipOutCast, barrier, selfWeight   bool
 	externalUse                        string
 }
 
@@ -119,10 +119,14 @@ func appendHCPreRMSNormOps(b *fnGraphBuilder, xSlot, preSlot, wSlot uint32, o hc
 	}
 
 	if o.useFusedRMSNorm {
+		fusedW := wSlot
+		if o.selfWeight {
+			fusedW = reduced
+		}
 		out := b.addOp(&pb.FunctionOp{
 			Op: "aten.rms_norm.default",
 			Args: []*pb.OpArg{
-				slotArg(reduced), seqArg(intArg(o.hidden)), slotArg(wSlot), fltArg(o.eps),
+				slotArg(reduced), seqArg(intArg(o.hidden)), slotArg(fusedW), fltArg(o.eps),
 			},
 			ProvenanceId: 2,
 		}, testSlotMeta(o.outDtype, sumOutShape...))
@@ -178,7 +182,9 @@ func appendHCPreRMSNormOps(b *fnGraphBuilder, xSlot, preSlot, wSlot uint32, o hc
 	hNorm := b.addOp(&pb.FunctionOp{Op: "aten.mul.Tensor", Args: normArgs}, testSlotMeta("float32", sumOutShape...))
 
 	wF32 := wSlot
-	if o.wDtype != "float32" {
+	if o.selfWeight {
+		wF32 = hNorm
+	} else if o.wDtype != "float32" {
 		wF32 = hcTestCast(b, wSlot, "float32", []int64{o.hidden}, o.useToDtype)
 	}
 	scaleArgs := []*pb.OpArg{slotArg(hNorm), slotArg(wF32)}
@@ -335,6 +341,11 @@ func TestRewriteDefineFunction_HCPreRMSNorm_Bailouts(t *testing.T) {
 		{"external_use_h_norm", mut(func(o *hcPreRMSNormOpts) { o.externalUse = "h_norm" })},
 		{"external_use_out_f32", mut(func(o *hcPreRMSNormOpts) { o.externalUse = "out_f32" })},
 		{"external_use_fused_reduced", mut(func(o *hcPreRMSNormOpts) { o.useFusedRMSNorm, o.externalUse = true, "reduced" })},
+		{"rank1_self_mul_weight", mut(func(o *hcPreRMSNormOpts) { o.lead, o.sumDim, o.selfWeight = nil, 0, true })},
+		{"rank1_fused_self_weight_bf16", mut(func(o *hcPreRMSNormOpts) { o.lead, o.sumDim, o.useFusedRMSNorm, o.selfWeight = nil, 0, true, true })},
+		{"rank1_fused_self_weight_fp32", mut(func(o *hcPreRMSNormOpts) {
+			o.lead, o.sumDim, o.xDtype, o.wDtype, o.outDtype, o.useFusedRMSNorm, o.selfWeight = nil, 0, "float32", "float32", "float32", true, true
+		})},
 	}
 
 	for _, tc := range cases {

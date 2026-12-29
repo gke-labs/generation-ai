@@ -67,8 +67,12 @@ func matchHCPostResidual(g *ssaGraph, add *ssaNode) *ssaRewrite {
 		if !okOut {
 			continue
 		}
+		matched := slices.Concat(tailNodes, postNodes, combNodes)
+		if hasInternalInput(g, matched, ySlot, resSlot, postSlot, combSlot) {
+			continue
+		}
 		outSlot := outNode.outputs[0]
-		rw := g.newRewrite(outNode, slices.Concat(tailNodes, postNodes, combNodes)...)
+		rw := g.newRewrite(outNode, matched...)
 		outs := rw.emit(&pb.FunctionOp{
 			Op: hcPostResidualWorkerOp,
 			Args: []*pb.OpArg{
