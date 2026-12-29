@@ -24,12 +24,16 @@ from typing import Any, Optional, cast
 import torch
 import torch.nn.functional as F
 
-from .._triton_util import (
+from ..kernels._triton_util import (
     load_triton_kernel, next_pow2, register_triton_op, require_cuda_triton, wrap_triton,
 )
-from . import DEFAULT_BLOCK_K, DEFAULT_BLOCK_N, inputs, validate_fp8_block_linear_args
+from ..kernels.fp8_block_linear import (
+    DEFAULT_BLOCK_K, DEFAULT_BLOCK_N, inputs, validate_fp8_block_linear_args,
+)
 
-_matvec_kernel: Any = load_triton_kernel(__package__, "fp8_block_matvec_kernel")
+_matvec_kernel: Any = load_triton_kernel(
+    "vxpu.kernels.fp8_block_linear", "fp8_block_matvec_kernel"
+)
 _TRITON_KERNEL_RE = re.compile(r"async_compile\.triton\('([^']+)'")
 _VXPU_EXTERN_RE = re.compile(r"torch\.ops\.vxpu\.fp8_block_linear\.default\(")
 
@@ -172,7 +176,7 @@ def benchmark_chain(
 
 def compare_paths(shape: str = "1x1024->1024", *, warmup: int = 20, iters: int = 200) -> dict[str, CompileBenchResult]:
     """Benchmarks opaque custom_op against triton_op for tensor-mul and scalar-mul epilogues."""
-    from ... import ops as _ops  # Registers torch.ops.vxpu.fp8_block_linear.
+    from .. import ops as _ops  # Registers torch.ops.vxpu.fp8_block_linear.
 
     _ = _ops
     x, w, sc, bias, bn, bk = inputs(shape, device="cuda", seed=7)

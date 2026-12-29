@@ -21,17 +21,20 @@ import unittest
 import torch
 import torch.nn.functional as F
 
-from . import ops, plan, testutil
+from . import kernels, ops, plan, testutil
+from .kernel_tools import fp8_block_linear_triton_op_poc as poc
 from .kernels import fp8_block_linear as fp8_mod
-from .kernels.fp8_block_linear import triton_op_poc as poc
 
 
 class FP8BlockLinearTritonOpPocTest(unittest.TestCase):
     """Verifies CPU validation/reference parity and CUDA Inductor triton_op fusion."""
 
     def test_cpu_chain_parity_and_b1_validation(self) -> None:
-        """Verifies CPU custom_op chain matches reference and rejects non-b=1 or CPU triton_op."""
+        """Verifies CPU custom_op chain matches reference, skips discovery, and validates inputs."""
         _ = ops
+        discovered = kernels.discover()
+        self.assertNotIn(poc.__name__, discovered)
+        self.assertFalse(any("triton_op_poc" in name for name in discovered))
         x, w, sc, bias, bn, bk = fp8_mod.inputs("1x256->128 bias", device="cpu", seed=3)
         nw = torch.ones((256,), dtype=x.dtype)
         up = torch.linspace(-1.0, 1.0, 128, dtype=x.dtype).unsqueeze(0)
