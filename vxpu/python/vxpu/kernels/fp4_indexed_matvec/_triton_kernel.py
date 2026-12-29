@@ -46,6 +46,223 @@ def _decode_scale(raw_s, IS_E8M0: tl.constexpr):
 
 
 @triton.jit
+def _u32_dot8_f32(w_i32, x0, x4, x1, x5, x2, x6, x3, x7):
+    """Decodes 8 packed E2M1 nibbles in one 32-bit word and dots them with 8 float32 inputs.
+
+    Each pair of nibbles separated by 16 bits shares the same shift offsets into a packed
+    bfloat16x2 register containing E2M1 * 2^-126. Multiplying by 2^126 with fma.rn.bf16x2
+    normalizes two weights per instruction without losing precision, because all 16 E2M1
+    codes are exact in bfloat16. Shifting the two halves into float32 and accumulating with
+    fma.rn.f32 matches full float32 dequantization bit for bit.
+    """
+    return tl.inline_asm_elementwise(
+        asm="""
+        {
+            .reg .b32 %s, %m, %w16, %c126, %zero, %wl, %wh;
+            .reg .f32 %fw0, %fw1, %acc;
+            mov.b32 %c126, 0x7e807e80;
+            mov.b32 %zero, 0;
+
+            shl.b32 %s, $1, 12; and.b32 %s, %s, 0x80008000;
+            shl.b32 %m, $1, 6;  lop3.b32 %w16, %s, %m, 0x01c001c0, 0xF8;
+            fma.rn.bf16x2 %w16, %w16, %c126, %zero;
+            shl.b32 %wl, %w16, 16; and.b32 %wh, %w16, 0xffff0000;
+            mov.b32 %fw0, %wl; mov.b32 %fw1, %wh;
+            mul.rn.f32 %acc, %fw0, $2;
+            fma.rn.f32 %acc, %fw1, $3, %acc;
+
+            shl.b32 %s, $1, 8;  and.b32 %s, %s, 0x80008000;
+            shl.b32 %m, $1, 2;  lop3.b32 %w16, %s, %m, 0x01c001c0, 0xF8;
+            fma.rn.bf16x2 %w16, %w16, %c126, %zero;
+            shl.b32 %wl, %w16, 16; and.b32 %wh, %w16, 0xffff0000;
+            mov.b32 %fw0, %wl; mov.b32 %fw1, %wh;
+            fma.rn.f32 %acc, %fw0, $4, %acc;
+            fma.rn.f32 %acc, %fw1, $5, %acc;
+
+            shl.b32 %s, $1, 4;  and.b32 %s, %s, 0x80008000;
+            shr.b32 %m, $1, 2;  lop3.b32 %w16, %s, %m, 0x01c001c0, 0xF8;
+            fma.rn.bf16x2 %w16, %w16, %c126, %zero;
+            shl.b32 %wl, %w16, 16; and.b32 %wh, %w16, 0xffff0000;
+            mov.b32 %fw0, %wl; mov.b32 %fw1, %wh;
+            fma.rn.f32 %acc, %fw0, $6, %acc;
+            fma.rn.f32 %acc, %fw1, $7, %acc;
+
+            and.b32 %s, $1, 0x80008000;
+            shr.b32 %m, $1, 6;  lop3.b32 %w16, %s, %m, 0x01c001c0, 0xF8;
+            fma.rn.bf16x2 %w16, %w16, %c126, %zero;
+            shl.b32 %wl, %w16, 16; and.b32 %wh, %w16, 0xffff0000;
+            mov.b32 %fw0, %wl; mov.b32 %fw1, %wh;
+            fma.rn.f32 %acc, %fw0, $8, %acc;
+            fma.rn.f32 $0, %fw1, $9, %acc;
+        }
+        """,
+        constraints="=f,r,f,f,f,f,f,f,f,f",
+        args=[w_i32, x0, x4, x1, x5, x2, x6, x3, x7],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _load_x8_f32(x_base, k_start, K, BK: tl.constexpr, EVEN_K: tl.constexpr):
+    """Loads one BK activation slice as float32 and splits it into 8 strided lanes."""
+    BK_U32: tl.constexpr = BK // 8
+    k_offs = k_start + tl.arange(0, BK)
+    if EVEN_K:
+        xv = tl.load(x_base + k_offs, eviction_policy="evict_last").to(tl.float32)
+    else:
+        xv = tl.load(x_base + k_offs, mask=k_offs < K, other=0.0, eviction_policy="evict_last").to(tl.float32)
+    x8 = tl.permute(tl.reshape(xv, (BK_U32, 2, 2, 2)), (0, 2, 3, 1))
+    x_lo4, x_hi4 = tl.split(x8)
+    x02, x13 = tl.split(x_lo4)
+    x0, x2 = tl.split(x02)
+    x1, x3 = tl.split(x13)
+    x46, x57 = tl.split(x_hi4)
+    x4, x6 = tl.split(x46)
+    x5, x7 = tl.split(x57)
+    return x0, x4, x1, x5, x2, x6, x3, x7
+
+
+@triton.jit
+def _mode0_u32_tile(
+    x_base,
+    w_base,
+    s_base,
+    n_mask,
+    k_start,
+    K,
+    k_u32,
+    num_blocks,
+    BLOCK_SIZE: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    IS_E8M0: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    EVEN_N: tl.constexpr,
+):
+    """Computes scaled per-block dot products (BN, BK // BLOCK_SIZE) from packed 32-bit weights."""
+    BK_U32: tl.constexpr = BK // 8
+    S_PER_BK: tl.constexpr = BK // BLOCK_SIZE
+    BS_U32: tl.constexpr = BLOCK_SIZE // 8
+    ku_offs = (k_start // 8) + tl.arange(0, BK_U32)
+    ks_offs = (k_start // BLOCK_SIZE) + tl.arange(0, S_PER_BK)
+
+    if EVEN_K and EVEN_N:
+        w = tl.load(w_base + ku_offs[None, :])
+        raw_s = tl.load(s_base + ks_offs[None, :])
+    elif EVEN_K:
+        w = tl.load(w_base + ku_offs[None, :], mask=n_mask[:, None], other=0)
+        raw_s = tl.load(s_base + ks_offs[None, :], mask=n_mask[:, None], other=0)
+    else:
+        w = tl.load(w_base + ku_offs[None, :], mask=n_mask[:, None] & (ku_offs[None, :] < k_u32), other=0)
+        raw_s = tl.load(
+            s_base + ks_offs[None, :], mask=n_mask[:, None] & (ks_offs[None, :] < num_blocks), other=0
+        )
+
+    x0, x4, x1, x5, x2, x6, x3, x7 = _load_x8_f32(x_base, k_start, K, BK, EVEN_K)
+    d8 = _u32_dot8_f32(
+        w,
+        tl.broadcast_to(x0[None, :], (BN, BK_U32)),
+        tl.broadcast_to(x4[None, :], (BN, BK_U32)),
+        tl.broadcast_to(x1[None, :], (BN, BK_U32)),
+        tl.broadcast_to(x5[None, :], (BN, BK_U32)),
+        tl.broadcast_to(x2[None, :], (BN, BK_U32)),
+        tl.broadcast_to(x6[None, :], (BN, BK_U32)),
+        tl.broadcast_to(x3[None, :], (BN, BK_U32)),
+        tl.broadcast_to(x7[None, :], (BN, BK_U32)),
+    )
+    return tl.sum(tl.reshape(d8, (BN, S_PER_BK, BS_U32)), axis=2) * _decode_scale(raw_s, IS_E8M0)
+
+
+@triton.jit
+def fp4_indexed_matvec_u32_kernel(
+    x_ptr,
+    w_i32_ptr,
+    s_ptr,
+    idx_ptr,
+    y_ptr,
+    E,
+    N,
+    K,
+    num_blocks,
+    top_k,
+    stride_xm,
+    stride_xr,
+    stride_we_i32,
+    stride_wn_i32,
+    stride_se,
+    stride_sn,
+    BLOCK_SIZE: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    BK_TAIL: tl.constexpr,
+    IS_E8M0: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    EVEN_TAIL: tl.constexpr,
+    EVEN_N: tl.constexpr,
+    ALIGN4: tl.constexpr,
+    SINGLE_MAIN: tl.constexpr,
+):
+    """Computes indexed FP4 matvec from int32-viewed weights for 8-aligned SCALE_MODE 0 shapes."""
+    pid = tl.program_id(0).to(tl.int64)
+    n_blocks = (N + BN - 1) // BN
+    pid_n = pid % n_blocks
+    p = pid // n_blocks
+    m_idx = p // top_k
+    r_idx = p % top_k
+
+    e = tl.load(idx_ptr + p).to(tl.int64)
+    e = tl.minimum(tl.maximum(e, 0), E - 1)
+
+    n_offs = pid_n * BN + tl.arange(0, BN)
+    n_mask = n_offs < N
+
+    k_u32 = K // 8
+    x_base = x_ptr + m_idx * stride_xm + r_idx * stride_xr
+    if ALIGN4:
+        # Expressing 16-byte-aligned row strides as literal multiples of 4 lets Triton emit
+        # 128-bit vector loads even when K // 8 is not a multiple of 16 (such as K=576).
+        w_base = w_i32_ptr + (
+            e * (tl.cast(stride_we_i32, tl.int64) >> 2)
+            + n_offs[:, None] * (tl.cast(stride_wn_i32, tl.int64) >> 2)
+        ) * 4
+    else:
+        w_base = w_i32_ptr + e * stride_we_i32 + n_offs[:, None] * stride_wn_i32
+    s_base = s_ptr + e * stride_se + n_offs[:, None] * stride_sn
+
+    S_PER_BK: tl.constexpr = BK // BLOCK_SIZE
+    MAIN_EVEN: tl.constexpr = EVEN_K or (BK_TAIL > 0)
+    k_main_end = (K // BK) * BK if BK_TAIL > 0 else K
+
+    if SINGLE_MAIN:
+        acc_s = _mode0_u32_tile(
+            x_base, w_base, s_base, n_mask, 0, K, k_u32, num_blocks,
+            BLOCK_SIZE, BN, BK, IS_E8M0, MAIN_EVEN, EVEN_N,
+        )
+    else:
+        acc_s = tl.zeros((BN, S_PER_BK), dtype=tl.float32)
+        for k_start in range(0, k_main_end, BK):
+            acc_s += _mode0_u32_tile(
+                x_base, w_base, s_base, n_mask, k_start, K, k_u32, num_blocks,
+                BLOCK_SIZE, BN, BK, IS_E8M0, MAIN_EVEN, EVEN_N,
+            )
+
+    out = tl.sum(acc_s, axis=1)
+    if BK_TAIL > 0:
+        tail_s = _mode0_u32_tile(
+            x_base, w_base, s_base, n_mask, k_main_end, K, k_u32, num_blocks,
+            BLOCK_SIZE, BN, BK_TAIL, IS_E8M0, EVEN_TAIL, EVEN_N,
+        )
+        out += tl.sum(tail_s, axis=1)
+
+    if EVEN_N:
+        tl.store(y_ptr + p * N + n_offs, out.to(y_ptr.dtype.element_ty))
+    else:
+        tl.store(y_ptr + p * N + n_offs, out.to(y_ptr.dtype.element_ty), mask=n_mask)
+
+
+@triton.jit
 def _load_xw_tile(
     x_base,
     w_base,
