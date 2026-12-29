@@ -46,6 +46,293 @@ def _decode_scale(raw_s, IS_E8M0: tl.constexpr):
 
 
 @triton.jit
+def _fma8_e2m1_bf16_f32(w_i32, xu0, xu1, xu2, xu3, acc_in):
+    """Accumulates 8 exact float32 FMAs between 8 packed E2M1 nibbles and 8 packed bf16 inputs.
+
+    Decodes 4 pairs of E2M1 nibbles via fp16x2 subnormal scaling (2^14 = 0x74007400)
+    to balance INT32, FP16x2, XU (cvt.f32.f16), and FP32 FMA pipes while producing
+    bit-exact float32 weights and exact float32 accumulation across the full bf16 range.
+    """
+    return tl.inline_asm_elementwise(
+        asm="""
+        {
+            .reg .b32 s, m, p, c, x0, x1;
+            .reg .b16 h0, h1;
+            .reg .f32 w0, w1, acc;
+            mov.b32 c, 0x74007400;
+            mov.f32 acc, $6;
+
+            shl.b32 s, $1, 12; shl.b32 m, $1, 9;
+            and.b32 s, s, 0x80008000; lop3.b32 p, s, m, 0x0E000E00, 0xF8;
+            mul.rn.f16x2 p, p, c; mov.b32 {h0, h1}, p;
+            cvt.f32.f16 w0, h0; cvt.f32.f16 w1, h1;
+            shl.b32 x0, $2, 16; shl.b32 x1, $4, 16;
+            fma.rn.f32 acc, w0, x0, acc; fma.rn.f32 acc, w1, x1, acc;
+
+            shl.b32 s, $1, 8; shl.b32 m, $1, 5;
+            and.b32 s, s, 0x80008000; lop3.b32 p, s, m, 0x0E000E00, 0xF8;
+            mul.rn.f16x2 p, p, c; mov.b32 {h0, h1}, p;
+            cvt.f32.f16 w0, h0; cvt.f32.f16 w1, h1;
+            and.b32 x0, $2, 0xFFFF0000; and.b32 x1, $4, 0xFFFF0000;
+            fma.rn.f32 acc, w0, x0, acc; fma.rn.f32 acc, w1, x1, acc;
+
+            shl.b32 s, $1, 4; shl.b32 m, $1, 1;
+            and.b32 s, s, 0x80008000; lop3.b32 p, s, m, 0x0E000E00, 0xF8;
+            mul.rn.f16x2 p, p, c; mov.b32 {h0, h1}, p;
+            cvt.f32.f16 w0, h0; cvt.f32.f16 w1, h1;
+            shl.b32 x0, $3, 16; shl.b32 x1, $5, 16;
+            fma.rn.f32 acc, w0, x0, acc; fma.rn.f32 acc, w1, x1, acc;
+
+            and.b32 s, $1, 0x80008000; shr.b32 m, $1, 3;
+            lop3.b32 p, s, m, 0x0E000E00, 0xF8;
+            mul.rn.f16x2 p, p, c; mov.b32 {h0, h1}, p;
+            cvt.f32.f16 w0, h0; cvt.f32.f16 w1, h1;
+            and.b32 x0, $3, 0xFFFF0000; and.b32 x1, $5, 0xFFFF0000;
+            fma.rn.f32 acc, w0, x0, acc; fma.rn.f32 $0, w1, x1, acc;
+        }
+        """,
+        constraints="=f,r,r,r,r,r,f",
+        args=[w_i32, xu0, xu1, xu2, xu3, acc_in],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _load_v4_i32(ptr, mask, EVEN: tl.constexpr, EVICT: tl.constexpr, N_THREADS: tl.constexpr):
+    """Loads 4 contiguous int32 words per thread as a 128-bit vector load."""
+    offs = ptr[:, None] + tl.arange(0, 4)[None, :]
+    if EVEN:
+        v = tl.load(offs, eviction_policy=EVICT)
+    else:
+        v = tl.load(offs, mask=mask[:, None], other=0, eviction_policy=EVICT)
+    ve, vo = tl.split(tl.reshape(v, (N_THREADS, 2, 2)))
+    v0, v2 = tl.split(ve)
+    v1, v3 = tl.split(vo)
+    return v0, v1, v2, v3
+
+
+@triton.jit
+def _step_blk32(
+    w_e,
+    s_e,
+    stride_wn_i32,
+    stride_sn,
+    row_idx,
+    N,
+    ks_idx,
+    num_blocks,
+    u00, u01, u02, u03, u04, u05, u06, u07,
+    u08, u09, u10, u11, u12, u13, u14, u15,
+    N_THREADS: tl.constexpr,
+    IS_E8M0: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    EVEN_N: tl.constexpr,
+):
+    """Computes one scaled 32-element FP4 block dot product per thread for one row group."""
+    w_ptr_row = w_e + row_idx * stride_wn_i32 + ks_idx * 4
+    s_ptr_row = s_e + row_idx * stride_sn + ks_idx
+    if EVEN_K and EVEN_N:
+        m = tl.full((N_THREADS,), True, dtype=tl.int1)
+        w0, w1, w2, w3 = _load_v4_i32(w_ptr_row, m, True, "", N_THREADS)
+        raw_s = tl.load(s_ptr_row)
+    elif EVEN_K:
+        m = row_idx < N
+        w0, w1, w2, w3 = _load_v4_i32(w_ptr_row, m, False, "", N_THREADS)
+        raw_s = tl.load(s_ptr_row, mask=m, other=0)
+    elif EVEN_N:
+        m = ks_idx < num_blocks
+        w0, w1, w2, w3 = _load_v4_i32(w_ptr_row, m, False, "", N_THREADS)
+        raw_s = tl.load(s_ptr_row, mask=m, other=0)
+    else:
+        m = (row_idx < N) & (ks_idx < num_blocks)
+        w0, w1, w2, w3 = _load_v4_i32(w_ptr_row, m, False, "", N_THREADS)
+        raw_s = tl.load(s_ptr_row, mask=m, other=0)
+    sc = _decode_scale(raw_s, IS_E8M0)
+    z = tl.zeros((N_THREADS,), dtype=tl.float32)
+    acc = _fma8_e2m1_bf16_f32(w0, u00, u01, u02, u03, z)
+    acc = _fma8_e2m1_bf16_f32(w1, u04, u05, u06, u07, acc)
+    acc = _fma8_e2m1_bf16_f32(w2, u08, u09, u10, u11, acc)
+    acc = _fma8_e2m1_bf16_f32(w3, u12, u13, u14, u15, acc)
+    return acc * sc
+
+
+@triton.jit
+def fp4_indexed_matvec_blk32_kernel(
+    x_i32_ptr,
+    w_i32_ptr,
+    s_ptr,
+    idx_ptr,
+    y_ptr,
+    E,
+    N,
+    num_blocks,
+    top_k,
+    stride_xm_i32,
+    stride_xr_i32,
+    stride_we_i32,
+    stride_wn_i32,
+    stride_se,
+    stride_sn,
+    W_ROWS: tl.constexpr,
+    UNROLL_N: tl.constexpr,
+    S_PER_BK: tl.constexpr,
+    S_TAIL: tl.constexpr,
+    IS_E8M0: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    EVEN_TAIL: tl.constexpr,
+    EVEN_N: tl.constexpr,
+):
+    """Computes block_size=32 bfloat16 FP4 indexed matvec with one thread per 32-element block.
+
+    Assigns N_THREADS = W_ROWS * S_PER_BK threads across W_ROWS parallel rows and S_PER_BK
+    scale blocks per K-step, unrolling UNROLL_N row groups to reuse x in registers. Each
+    thread issues one 128-bit weight load per row and finishes its 32-element block with
+    zero inner-loop reductions or shared-memory broadcasts. When S_TAIL > 0 (requiring
+    S_PER_BK == UNROLL_N * S_TAIL), one final pass distributes all BN = W_ROWS * UNROLL_N
+    rows across S_TAIL remaining blocks at full thread utilization.
+    """
+    N_THREADS: tl.constexpr = W_ROWS * S_PER_BK
+    BN: tl.constexpr = W_ROWS * UNROLL_N
+    pid = tl.program_id(0).to(tl.int64)
+    n_blocks = (N + BN - 1) // BN
+    pid_n = pid % n_blocks
+    p = pid // n_blocks
+    m_idx = p // top_k
+    r_idx = p % top_k
+
+    e = tl.load(idx_ptr + p).to(tl.int64)
+    e = tl.minimum(tl.maximum(e, 0), E - 1)
+
+    n0 = pid_n * BN
+    tid = tl.arange(0, N_THREADS)
+    w_row = tid // S_PER_BK
+    s_lane = tid % S_PER_BK
+
+    w_e = w_i32_ptr + e * stride_we_i32
+    s_e = s_ptr + e * stride_se
+    x_base = x_i32_ptr + m_idx * stride_xm_i32 + r_idx * stride_xr_i32
+
+    s_main_end = (num_blocks // S_PER_BK) * S_PER_BK if S_TAIL > 0 else num_blocks
+    MAIN_EVEN: tl.constexpr = EVEN_K or (S_TAIL > 0)
+
+    a0 = tl.zeros((N_THREADS,), dtype=tl.float32)
+    a1 = tl.zeros((N_THREADS,), dtype=tl.float32)
+    a2 = tl.zeros((N_THREADS,), dtype=tl.float32)
+    a3 = tl.zeros((N_THREADS,), dtype=tl.float32)
+    a4 = tl.zeros((N_THREADS,), dtype=tl.float32)
+    a5 = tl.zeros((N_THREADS,), dtype=tl.float32)
+    a6 = tl.zeros((N_THREADS,), dtype=tl.float32)
+    a7 = tl.zeros((N_THREADS,), dtype=tl.float32)
+
+    for ks_start in range(0, s_main_end, S_PER_BK):
+        ks_idx = ks_start + s_lane
+        m_x = ks_idx < num_blocks
+        xb = x_base + ks_idx * 16
+        u00, u01, u02, u03 = _load_v4_i32(xb + 0, m_x, MAIN_EVEN, "evict_last", N_THREADS)
+        u04, u05, u06, u07 = _load_v4_i32(xb + 4, m_x, MAIN_EVEN, "evict_last", N_THREADS)
+        u08, u09, u10, u11 = _load_v4_i32(xb + 8, m_x, MAIN_EVEN, "evict_last", N_THREADS)
+        u12, u13, u14, u15 = _load_v4_i32(xb + 12, m_x, MAIN_EVEN, "evict_last", N_THREADS)
+
+        a0 += _step_blk32(
+            w_e, s_e, stride_wn_i32, stride_sn, n0 + w_row, N, ks_idx, num_blocks,
+            u00, u01, u02, u03, u04, u05, u06, u07, u08, u09, u10, u11, u12, u13, u14, u15,
+            N_THREADS, IS_E8M0, MAIN_EVEN, EVEN_N,
+        )
+        if UNROLL_N >= 2:
+            a1 += _step_blk32(
+                w_e, s_e, stride_wn_i32, stride_sn, n0 + W_ROWS + w_row, N, ks_idx, num_blocks,
+                u00, u01, u02, u03, u04, u05, u06, u07, u08, u09, u10, u11, u12, u13, u14, u15,
+                N_THREADS, IS_E8M0, MAIN_EVEN, EVEN_N,
+            )
+        if UNROLL_N >= 4:
+            a2 += _step_blk32(
+                w_e, s_e, stride_wn_i32, stride_sn, n0 + 2 * W_ROWS + w_row, N, ks_idx, num_blocks,
+                u00, u01, u02, u03, u04, u05, u06, u07, u08, u09, u10, u11, u12, u13, u14, u15,
+                N_THREADS, IS_E8M0, MAIN_EVEN, EVEN_N,
+            )
+            a3 += _step_blk32(
+                w_e, s_e, stride_wn_i32, stride_sn, n0 + 3 * W_ROWS + w_row, N, ks_idx, num_blocks,
+                u00, u01, u02, u03, u04, u05, u06, u07, u08, u09, u10, u11, u12, u13, u14, u15,
+                N_THREADS, IS_E8M0, MAIN_EVEN, EVEN_N,
+            )
+        if UNROLL_N >= 8:
+            a4 += _step_blk32(
+                w_e, s_e, stride_wn_i32, stride_sn, n0 + 4 * W_ROWS + w_row, N, ks_idx, num_blocks,
+                u00, u01, u02, u03, u04, u05, u06, u07, u08, u09, u10, u11, u12, u13, u14, u15,
+                N_THREADS, IS_E8M0, MAIN_EVEN, EVEN_N,
+            )
+            a5 += _step_blk32(
+                w_e, s_e, stride_wn_i32, stride_sn, n0 + 5 * W_ROWS + w_row, N, ks_idx, num_blocks,
+                u00, u01, u02, u03, u04, u05, u06, u07, u08, u09, u10, u11, u12, u13, u14, u15,
+                N_THREADS, IS_E8M0, MAIN_EVEN, EVEN_N,
+            )
+            a6 += _step_blk32(
+                w_e, s_e, stride_wn_i32, stride_sn, n0 + 6 * W_ROWS + w_row, N, ks_idx, num_blocks,
+                u00, u01, u02, u03, u04, u05, u06, u07, u08, u09, u10, u11, u12, u13, u14, u15,
+                N_THREADS, IS_E8M0, MAIN_EVEN, EVEN_N,
+            )
+            a7 += _step_blk32(
+                w_e, s_e, stride_wn_i32, stride_sn, n0 + 7 * W_ROWS + w_row, N, ks_idx, num_blocks,
+                u00, u01, u02, u03, u04, u05, u06, u07, u08, u09, u10, u11, u12, u13, u14, u15,
+                N_THREADS, IS_E8M0, MAIN_EVEN, EVEN_N,
+            )
+
+    o0 = tl.sum(tl.reshape(a0, (W_ROWS, S_PER_BK)), axis=1)
+    if UNROLL_N >= 2:
+        o1 = tl.sum(tl.reshape(a1, (W_ROWS, S_PER_BK)), axis=1)
+    if UNROLL_N >= 4:
+        o2 = tl.sum(tl.reshape(a2, (W_ROWS, S_PER_BK)), axis=1)
+        o3 = tl.sum(tl.reshape(a3, (W_ROWS, S_PER_BK)), axis=1)
+    if UNROLL_N >= 8:
+        o4 = tl.sum(tl.reshape(a4, (W_ROWS, S_PER_BK)), axis=1)
+        o5 = tl.sum(tl.reshape(a5, (W_ROWS, S_PER_BK)), axis=1)
+        o6 = tl.sum(tl.reshape(a6, (W_ROWS, S_PER_BK)), axis=1)
+        o7 = tl.sum(tl.reshape(a7, (W_ROWS, S_PER_BK)), axis=1)
+
+    if UNROLL_N == 2:
+        out_all = tl.reshape(tl.join(o0, o1), (BN,))
+    elif UNROLL_N == 4:
+        out_all = tl.reshape(tl.join(tl.join(o0, o2), tl.join(o1, o3)), (BN,))
+    elif UNROLL_N == 8:
+        g0 = tl.join(o0, o4)
+        g1 = tl.join(o2, o6)
+        g2 = tl.join(o1, o5)
+        g3 = tl.join(o3, o7)
+        out_all = tl.reshape(tl.join(tl.join(g0, g1), tl.join(g2, g3)), (BN,))
+    else:
+        out_all = o0
+
+    k_idx = tl.arange(0, BN)
+    out_row_local = (k_idx % UNROLL_N) * W_ROWS + (k_idx // UNROLL_N)
+
+    if S_TAIL > 0:
+        t_k = tid // S_TAIL
+        t_row_local = (t_k % UNROLL_N) * W_ROWS + (t_k // UNROLL_N)
+        t_ks = s_main_end + (tid % S_TAIL)
+        m_xt = t_ks < num_blocks
+        xbt = x_base + t_ks * 16
+        u00, u01, u02, u03 = _load_v4_i32(xbt + 0, m_xt, EVEN_TAIL, "evict_last", N_THREADS)
+        u04, u05, u06, u07 = _load_v4_i32(xbt + 4, m_xt, EVEN_TAIL, "evict_last", N_THREADS)
+        u08, u09, u10, u11 = _load_v4_i32(xbt + 8, m_xt, EVEN_TAIL, "evict_last", N_THREADS)
+        u12, u13, u14, u15 = _load_v4_i32(xbt + 12, m_xt, EVEN_TAIL, "evict_last", N_THREADS)
+        at = _step_blk32(
+            w_e, s_e, stride_wn_i32, stride_sn, n0 + t_row_local, N, t_ks, num_blocks,
+            u00, u01, u02, u03, u04, u05, u06, u07, u08, u09, u10, u11, u12, u13, u14, u15,
+            N_THREADS, IS_E8M0, EVEN_TAIL, EVEN_N,
+        )
+        T_ROWS: tl.constexpr = N_THREADS // S_TAIL
+        out_all += tl.sum(tl.reshape(at, (T_ROWS, S_TAIL)), axis=1)
+
+    n_offs = n0 + out_row_local
+    if EVEN_N:
+        tl.store(y_ptr + p * N + n_offs, out_all.to(y_ptr.dtype.element_ty))
+    else:
+        tl.store(y_ptr + p * N + n_offs, out_all.to(y_ptr.dtype.element_ty), mask=n_offs < N)
+
+
+@triton.jit
 def _load_xw_tile(
     x_base,
     w_base,

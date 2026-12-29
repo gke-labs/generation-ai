@@ -210,6 +210,19 @@ class FP4IndexedMatvecTest(unittest.TestCase):
         self.assertEqual(select_tiles(1152, 5120, 512, 6), (8, 512, 0, 4, 1))
         self.assertEqual(select_tiles(97, 170, 10, 4), (8, 256, 0, 4, 2))
 
+        select_blk32 = getattr(fp4_matvec_triton, "_select_blk32_tiles")
+        self.assertEqual(select_blk32(1152, 160, 6), (1, 4, 32, 0, 1))
+        self.assertEqual(select_blk32(5120, 18, 6), (4, 8, 16, 2, 2))
+        self.assertEqual(select_blk32(256, 18, 6), (2, 8, 16, 2, 1))
+        self.assertEqual(select_blk32(5120, 36, 6), (1, 8, 32, 4, 1))
+        self.assertEqual(select_blk32(5120, 72, 6), (1, 4, 32, 8, 1))
+        self.assertEqual(select_blk32(5120, 9, 6), (4, 4, 8, 2, 1))
+        self.assertEqual(select_blk32(5120, 19, 6), (2, 4, 16, 4, 1))
+        self.assertEqual(select_blk32(512, 28, 4), (1, 4, 32, 0, 1))
+        self.assertEqual(select_blk32(3, 160, 6), (1, 2, 32, 0, 1))
+        self.assertEqual(select_blk32(1, 160, 6), (1, 1, 32, 0, 1))
+        self.assertIsNone(select_blk32(512, 4, 6))
+
     @testutil.requires_cuda_triton
     def test_gpu_triton_matches_naive_and_reference(self) -> None:
         ref = plan.reference_of("vxpu::fp4_indexed_matvec")
@@ -218,15 +231,18 @@ class FP4IndexedMatvecTest(unittest.TestCase):
 
         cases = (
             "1x5120->1152 e=384 k=6",  # TP=4 gate_up decode (block_size=32, 2D)
-            "1x576->5120 e=384 k=6 3d",  # TP=4 down decode (non-pow2 K=576, BK_TAIL=64, BN=16)
+            "1x576->5120 e=384 k=6 3d",  # TP=4 down decode (non-pow2 K=576, S_TAIL=2)
+            "4x5120->1152 e=32 k=6",  # multi-row TP=4 gate_up
+            "4x576->5120 e=32 k=6 3d",  # multi-row TP=4 down
+            "1x5120->3 e=8 k=4",  # odd tiny N on blk32 fast path
             "1x5120->2304 e=384 k=6",
             "8x5120->2304 e=384 k=6",
             "1x2304->5120 e=384 k=6 3d",
             "4x2304->5120 e=64 k=6 3d int8 e8m0",
-            "1x1152->5120 e=64 k=6 3d",  # TP=2 down (non-pow2 K=1152, BK_TAIL=128)
-            "1x288->5120 e=64 k=6 3d",  # TP=8 down (non-pow2 K=288, BK=256, BK_TAIL=32)
-            "2x608->5123 e=16 k=6 3d",  # masked BK_TAIL=128 and non-multiple-of-BN N
-            "2x896->512 e=16 k=4 float32",  # rem > BK // 2 single-loop fallback
+            "1x1152->5120 e=64 k=6 3d",  # TP=2 down (non-pow2 K=1152, S_TAIL=4)
+            "1x288->5120 e=64 k=6 3d",  # TP=8 down (non-pow2 K=288, S_TAIL=2)
+            "2x608->5123 e=16 k=6 3d",  # masked tail and non-multiple-of-BN N
+            "2x896->512 e=16 k=4 float32",  # masked main loop with float32 scales
             "2x576->77 e=16 k=4 bfloat16",  # non-pow2 K=576 with odd N and bfloat16 scales
             "4x512->256 e=32 k=6 bs=16 int8 float32",
             "4x512->256 e=32 k=6 bs=16 uint8 bfloat16 3d",
@@ -275,6 +291,20 @@ class FP4IndexedMatvecTest(unittest.TestCase):
         got_all = cast(torch.Tensor, triton_impl.fn(x_eye, packed_all, scale_e8m0, idx_eye))
         want_all = _naive_unpack_bmm(x_eye, packed_all, scale_e8m0, idx_eye)
         torch.testing.assert_close(got_all, want_all, rtol=0.0, atol=0.0)
+
+        # Same exhaustive check on the block_size=32 fast path (K=256, num_blocks=8), including
+        # extreme bf16 activations outside fp16 range (1e-12 and 1e6) to verify exact f32 math.
+        packed_blk32 = packed_all.repeat(1, 1, 8)
+        scale_blk32 = torch.tensor(
+            [[[127, 0, 127, 128, 126, 127, 127, 127]]], dtype=torch.uint8, device="cuda"
+        ).view(torch.float8_e8m0fnu)
+        x_eye_256 = torch.eye(256, dtype=torch.bfloat16, device="cuda")
+        x_eye_256[64:96] *= 1e-12
+        x_eye_256[96:128] *= 1e6
+        idx_eye_256 = torch.zeros((256, 1), dtype=torch.int64, device="cuda")
+        got_blk32 = cast(torch.Tensor, triton_impl.fn(x_eye_256, packed_blk32, scale_blk32, idx_eye_256))
+        want_blk32 = _naive_unpack_bmm(x_eye_256, packed_blk32, scale_blk32, idx_eye_256)
+        torch.testing.assert_close(got_blk32, want_blk32, rtol=0.0, atol=0.0)
 
         # Out-of-range clamping, duplicate indices, int32 dtype, int8 weights, and non-contiguous x.
         x_nc = torch.randn((4, 512), device="cuda", dtype=torch.bfloat16)[:, ::2]
