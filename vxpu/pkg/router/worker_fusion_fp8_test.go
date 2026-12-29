@@ -147,7 +147,7 @@ func TestFP8CatalogAndDeviceGating(t *testing.T) {
 			activeCatalog = append(activeCatalog, r.name)
 		}
 	}
-	wantNames := []string{fp8BlockGroupedMMRuleName, fp8BlockIndexedMatvecRuleName, fp8BlockLinearRuleName}
+	wantNames := []string{fp8BlockGroupedMMRuleName, fp8BlockIndexedMatvecRuleName, fp8BlockLinearRuleName, horizontalFP8RuleName}
 	if len(activeCatalog) != len(wantNames) {
 		t.Fatalf("active FP8 rules = %v, want %v", activeCatalog, wantNames)
 	}

@@ -1005,6 +1005,7 @@ func TestRegisterRewriteRule(t *testing.T) {
 			gqaAttentionRuleName,
 			hcSinkhornRuleName,
 			moeTopKSoftmaxRuleName,
+			horizontalFP8RuleName,
 			horizontalMMRuleName,
 		}
 		gotNames := make([]string, len(defaultRewriteRules))

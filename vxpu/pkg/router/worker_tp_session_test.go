@@ -1726,7 +1726,8 @@ func TestTPSessionGroup_MoEIndexedMatvecSlicingAndFusion(t *testing.T) {
 			t.Fatalf("DefineFunction(raw fp8 block linear): %v", err)
 		}
 		wantOps := []string{
-			fp8BlockLinearWorkerOp, fp8BlockLinearWorkerOp,
+			"aten.cat.default", "aten.cat.default", fp8BlockLinearWorkerOp,
+			"aten.split_with_sizes.default", "aten.contiguous.default", "aten.contiguous.default",
 			"aten.silu.default", "aten.mul.Tensor",
 			fp8BlockLinearWorkerOp, TPAllReduceSumOp,
 		}
