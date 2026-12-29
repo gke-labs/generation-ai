@@ -34,10 +34,10 @@ from . import DEFAULT_BLOCK_K, DEFAULT_BLOCK_N, validate_fp8_block_linear_args
 _MIN_FP8_CAPABILITY: tuple[int, int] = (8, 9)
 _MATVEC_MAX_ROWS: int = 4
 
-_matvec_kernel, _gemm_kernel = load_triton_kernels(
-    __package__, "fp8_block_matvec_kernel", "fp8_block_gemm_kernel"
+_matvec_1d_kernel, _matvec_kernel, _gemm_kernel = load_triton_kernels(
+    __package__, "fp8_block_matvec_1d_kernel", "fp8_block_matvec_kernel", "fp8_block_gemm_kernel"
 )
-_base_triton_applies = make_triton_applies(_matvec_kernel, _gemm_kernel)
+_base_triton_applies = make_triton_applies(_matvec_1d_kernel, _matvec_kernel, _gemm_kernel)
 
 
 def _applies(plan: Any, **ctx: Any) -> bool:
@@ -48,11 +48,13 @@ def _applies(plan: Any, **ctx: Any) -> bool:
     return (major, minor) >= _MIN_FP8_CAPABILITY
 
 
-def _select_matvec_tiles(
-    N: int, K: int, block_n: int, block_k: int
-) -> tuple[int, int, int, int, int]:
-    """Selects (BN, BK, BK_TAIL, num_warps, scale_mode) for coalesced FP8 matvec."""
-    if K >= 512:
+def select_matvec_tiles(
+    M: int, N: int, K: int, block_n: int, block_k: int
+) -> tuple[int, int, int, int, int, bool]:
+    """Selects (BN, BK, BK_TAIL, num_warps, scale_mode, use_1d) for coalesced FP8 matvec."""
+    if K >= 2048 and block_k >= 16 and 1024 % block_k == 0 and (K % 1024) <= 512:
+        bk = 1024
+    elif K >= 512:
         bk = 512
     else:
         p2 = 1 << (K.bit_length() - 1) if K > 0 else 16
@@ -82,9 +84,23 @@ def _select_matvec_tiles(
         if cand < bk and cand % block_k == 0:
             bk_tail = cand
 
+    if scale_mode == 0:
+        if M > 1:
+            bn = 1 if (N < 512 or block_n % 2 != 0) else 2
+            num_warps = 4 if bk >= 512 else 2
+        else:
+            bn = 1 if (N <= 1024 or block_n % 2 != 0) else 2
+            if bk >= 1024:
+                num_warps = 4 if bn == 1 else 2
+            elif bk == 512:
+                num_warps = 2 if N <= 2048 else 1
+            else:
+                num_warps = 1
+        return bn, bk, bk_tail, num_warps, scale_mode, True
+
     bn = 4 if (N <= 1536 or (block_n % 8 != 0 and block_n % 4 == 0)) else 8
     num_warps = 2 if scale_mode != 2 else 4
-    return bn, bk, bk_tail, num_warps, scale_mode
+    return bn, bk, bk_tail, num_warps, scale_mode, False
 
 
 def _select_gemm_blocks(
@@ -140,15 +156,27 @@ def _launch_fp8_block_linear(
     bias_arg = bias_c if bias_c is not None else sc_c
 
     if type(M) is int and M <= _MATVEC_MAX_ROWS:
-        matvec_kernel: Any = wrap_triton(_matvec_kernel, traced=traced)
-        bn, bk, bk_tail, num_warps, scale_mode = _select_matvec_tiles(N, K, block_n, block_k)
+        bn, bk, bk_tail, num_warps, scale_mode, use_1d = select_matvec_tiles(
+            M, N, K, block_n, block_k
+        )
         rem = K % bk
+        if use_1d:
+            matvec_1d_kernel: Any = wrap_triton(_matvec_1d_kernel, traced=traced)
+            matvec_1d_kernel[((N + bn - 1) // bn,)](
+                x2, w_c, sc_c, bias_arg, y, N, K, sk,
+                M_ROWS=M, BLOCK_N_SCALE=block_n, BLOCK_K_SCALE=block_k,
+                BN=bn, BK=bk, BK_TAIL=bk_tail,
+                EVEN_K=(rem == 0), EVEN_TAIL=(bk_tail > 0 and rem == bk_tail),
+                EVEN_N=(N % bn == 0), HAS_BIAS=has_bias, num_warps=num_warps, num_stages=2,
+            )
+            return
+        matvec_kernel: Any = wrap_triton(_matvec_kernel, traced=traced)
         matvec_kernel[(((N + bn - 1) // bn) * M,)](
             x2, w_c, sc_c, bias_arg, y, M, N, K, sk,
-            BLOCK_N_SCALE=block_n, BLOCK_K_SCALE=block_k, BN=bn, BK=bk, BK_TAIL=bk_tail,
+            BLOCK_N_SCALE=block_n, BLOCK_K_SCALE=block_k, BN=bn, BK=bk,
             SCALE_MODE=scale_mode, UNIFORM_N_SCALE=(block_n % bn == 0),
-            EVEN_K=(rem == 0), EVEN_TAIL=(bk_tail > 0 and rem == bk_tail),
-            EVEN_N=(N % bn == 0), HAS_BIAS=has_bias, num_warps=num_warps, num_stages=2,
+            EVEN_K=(rem == 0), EVEN_N=(N % bn == 0), HAS_BIAS=has_bias,
+            num_warps=num_warps, num_stages=2,
         )
         return
 
@@ -191,7 +219,7 @@ def _run_fp8_block_linear(
     traced: bool = False,
 ) -> torch.Tensor:
     """Validates inputs and executes block-scaled FP8 linear eagerly or through wrap_triton."""
-    require_cuda_triton(x, _matvec_kernel, _gemm_kernel)
+    require_cuda_triton(x, _matvec_1d_kernel, _matvec_kernel, _gemm_kernel)
 
     K, N = validate_fp8_block_linear_args(x, weight, weight_scale_inv, bias, block_n, block_k)
     is_2d = x.ndim == 2

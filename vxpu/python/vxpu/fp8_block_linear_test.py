@@ -253,6 +253,18 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
         self.assertEqual(res.deviation, 0.0)
         self.assertGreater(res.bytes, 0)
 
+    def test_matvec_tile_selection(self) -> None:
+        """Verifies adaptive 1D matvec tile choices across decode shapes and fallbacks."""
+        # Small-N large-K uses BN=1, BK=1024, 4 warps to maximize SM occupancy.
+        self.assertEqual(gpu_triton_mod.select_matvec_tiles(1, 576, 5120, 32, 32), (1, 1024, 0, 4, 0, True))
+        self.assertEqual(gpu_triton_mod.select_matvec_tiles(1, 1536, 5120, 32, 32), (2, 1024, 0, 2, 0, True))
+        self.assertEqual(gpu_triton_mod.select_matvec_tiles(1, 5120, 3072, 32, 32), (2, 1024, 0, 2, 0, True))
+        self.assertEqual(gpu_triton_mod.select_matvec_tiles(1, 5120, 576, 32, 32), (2, 512, 64, 1, 0, True))
+        self.assertEqual(gpu_triton_mod.select_matvec_tiles(4, 576, 5120, 128, 128), (2, 1024, 0, 4, 0, True))
+        # Fallbacks when K <= block_k or block_k is non-power-of-two.
+        self.assertFalse(gpu_triton_mod.select_matvec_tiles(1, 128, 128, 128, 128)[5])
+        self.assertFalse(gpu_triton_mod.select_matvec_tiles(1, 64, 512, 32, 17)[5])
+
     def test_selection_context_and_shape_scoped_table(self) -> None:
         """Verifies ops.context formats {rows}x{K}->{N}, stays symbolic-safe, and matches shape tables."""
         from torch._subclasses.fake_tensor import FakeTensorMode
@@ -353,8 +365,16 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
             ("1x576->5120 bn=32 bk=32", 2e-2),
             ("1x576->576 bn=32 bk=32 float32 bias", 1e-4),
             ("1x550->130 bn=32 bk=32 bias", 2e-2),
+            ("1x2560->1537 bn=32 bk=32 bias", 2e-2),
+            ("1x640->576 bn=128 bk=128 bias", 2e-2),
+            ("1x5120->576 bn=128 bk=128", 2e-2),
+            ("1x5120->1536 bn=128 bk=128 float16 bias", 5e-3),
             ("2x576->576 bn=32 bk=32 bias", 2e-2),
+            ("3x2560->1537 bn=32 bk=32 bias", 2e-2),
+            ("3x640->1537 bn=128 bk=128 float16 bias", 5e-3),
             ("4x1536->576 bn=32 bk=32 float16 bias", 5e-3),
+            ("4x3072->5120 bn=32 bk=32 bias", 2e-2),
+            ("4x4096->4096 bn=128 bk=128 bias", 2e-2),
             ("1x128->64 bn=128 bk=128 bias", 2e-2),
             ("1x128->65 bn=13 bk=128 bias", 2e-2),
             ("1x576->130 bn=128 bk=128 bias", 2e-2),
@@ -427,7 +447,9 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
             "1x256->128",
             "1x195->130 bias",
             "1x576->576 bn=32 bk=32 bias",
+            "1x5120->576 bn=32 bk=32 bias",
             "2x1536->576 bn=32 bk=32",
+            "4x3072->5120 bn=32 bk=32",
             "32x256->128 bias",
         ):
             x, w, sc, bias, bn, bk = fp8_block_mod.inputs(shape, device="cuda", seed=29)
