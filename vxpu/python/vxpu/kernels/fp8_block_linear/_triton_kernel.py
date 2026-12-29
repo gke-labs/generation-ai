@@ -44,45 +44,194 @@ def _load_matvec_xw(
 
 
 @triton.jit
-def _matvec_mode0_tile(
-    x_base, w_base, s_base, n_mask, k_start, K, SK,
-    BLOCK_K_SCALE: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-    UNIFORM_N_SCALE: tl.constexpr, EVEN_K: tl.constexpr, EVEN_N: tl.constexpr,
-):
-    """Computes scaled per-block dot products (BN, BK // BLOCK_K_SCALE) for one K tile."""
-    S_PER_BK: tl.constexpr = BK // BLOCK_K_SCALE
-    ks_offs = (k_start // BLOCK_K_SCALE) + tl.arange(0, S_PER_BK)
-    x_vec, w = _load_matvec_xw(x_base, w_base, n_mask, k_start, K, BK, EVEN_K, EVEN_N)
-    block_dot = tl.sum(tl.reshape(w * x_vec[None, :], (BN, S_PER_BK, BLOCK_K_SCALE)), axis=2)
+def _load_vec_f32(ptr, offs, lim, EVEN: tl.constexpr, EVICT: tl.constexpr):
+    """Loads a 1D vector as float32 with optional tail masking and cache policy."""
+    if EVEN:
+        return tl.load(ptr + offs, eviction_policy=EVICT).to(tl.float32)
+    return tl.load(ptr + offs, mask=offs < lim, other=0.0, eviction_policy=EVICT).to(tl.float32)
 
-    if UNIFORM_N_SCALE:
-        sc = tl.load(s_base + ks_offs) if EVEN_K else tl.load(s_base + ks_offs, mask=ks_offs < SK, other=0.0)
-        return block_dot * sc[None, :]
 
+@triton.jit
+def _load_w_1d(ptr, row_valid, offs, lim, EVEN_K: tl.constexpr, EVEN_N: tl.constexpr):
+    """Loads one 1D FP8 weight row slice as float32."""
     if EVEN_K and EVEN_N:
-        sc = tl.load(s_base + ks_offs[None, :])
-    elif EVEN_K:
-        sc = tl.load(s_base + ks_offs[None, :], mask=n_mask[:, None], other=0.0)
+        return tl.load(ptr + offs).to(tl.float32)
+    if EVEN_K:
+        return tl.load(ptr + offs, mask=row_valid, other=0.0).to(tl.float32)
+    return tl.load(ptr + offs, mask=row_valid & (offs < lim), other=0.0).to(tl.float32)
+
+
+@triton.jit
+def _scale_k_vec(vec, s_vec, BLOCK_K_SCALE: tl.constexpr, BK: tl.constexpr):
+    """Scales a 1D (BK,) float32 vector by its per-block K scales in registers."""
+    S_PER_BK: tl.constexpr = BK // BLOCK_K_SCALE
+    return tl.reshape(tl.reshape(vec, (S_PER_BK, BLOCK_K_SCALE)) * s_vec[:, None], (BK,))
+
+
+@triton.jit
+def _reduce_4(a0, a1, a2, a3, BK: tl.constexpr):
+    """Reduces four 1D (BK,) vectors into a 4-element vector in one barrier."""
+    return tl.sum(tl.reshape(tl.join(tl.join(a0, a2), tl.join(a1, a3)), (BK, 4)), axis=0)
+
+
+@triton.jit
+def _finish_mrow(
+    a0, a1, a2, a3, w_base, row_valid, n_idx,
+    x_ptr, s_row, bias_ptr, y_ptr, K, SK, k64, n64, k_main_end,
+    M_ROWS: tl.constexpr, BLOCK_K_SCALE: tl.constexpr, BK: tl.constexpr,
+    BK_TAIL: tl.constexpr, EVEN_TAIL: tl.constexpr, EVEN_N: tl.constexpr, HAS_BIAS: tl.constexpr,
+):
+    """Reduces M_ROWS (2..4) accumulators for one output row, adds tail and bias, and stores."""
+    out = tl.sum(tl.join(a0, a1), axis=0) if M_ROWS == 2 else _reduce_4(a0, a1, a2, a3, BK)
+    if BK_TAIL > 0:
+        S_PER_TAIL: tl.constexpr = BK_TAIL // BLOCK_K_SCALE
+        kt_offs = k_main_end + tl.arange(0, BK_TAIL)
+        st_offs = (k_main_end // BLOCK_K_SCALE) + tl.arange(0, S_PER_TAIL)
+        st = _load_vec_f32(s_row, st_offs, SK, EVEN_TAIL, "evict_last")
+        wt_s = _scale_k_vec(
+            _load_w_1d(w_base, row_valid, kt_offs, K, EVEN_TAIL, EVEN_N), st, BLOCK_K_SCALE, BK_TAIL
+        )
+        t0 = wt_s * _load_vec_f32(x_ptr, kt_offs, K, EVEN_TAIL, "evict_last")
+        t1 = wt_s * _load_vec_f32(x_ptr + k64, kt_offs, K, EVEN_TAIL, "evict_last")
+        if M_ROWS == 2:
+            out += tl.sum(tl.join(t0, t1), axis=0)
+        else:
+            t2 = wt_s * _load_vec_f32(x_ptr + 2 * k64, kt_offs, K, EVEN_TAIL, "evict_last")
+            if M_ROWS == 4:
+                t3 = wt_s * _load_vec_f32(x_ptr + 3 * k64, kt_offs, K, EVEN_TAIL, "evict_last")
+            else:
+                t3 = tl.zeros((BK_TAIL,), dtype=tl.float32)
+            out += _reduce_4(t0, t1, t2, t3, BK_TAIL)
+    if EVEN_N or row_valid:
+        if HAS_BIAS:
+            out += tl.load(bias_ptr + n_idx).to(tl.float32)
+        if M_ROWS == 2:
+            tl.store(y_ptr + tl.arange(0, 2) * n64 + n_idx, out.to(y_ptr.dtype.element_ty))
+        else:
+            m_offs = tl.arange(0, 4)
+            if M_ROWS == 4:
+                tl.store(y_ptr + m_offs * n64 + n_idx, out.to(y_ptr.dtype.element_ty))
+            else:
+                tl.store(y_ptr + m_offs * n64 + n_idx, out.to(y_ptr.dtype.element_ty), mask=m_offs < M_ROWS)
+
+
+@triton.jit
+def fp8_block_matvec_1d_kernel(
+    x_ptr, w_ptr, s_ptr, bias_ptr, y_ptr, N, K, SK,
+    M_ROWS: tl.constexpr, BLOCK_N_SCALE: tl.constexpr, BLOCK_K_SCALE: tl.constexpr,
+    BN: tl.constexpr, BK: tl.constexpr, BK_TAIL: tl.constexpr,
+    EVEN_K: tl.constexpr, EVEN_TAIL: tl.constexpr, EVEN_N: tl.constexpr, HAS_BIAS: tl.constexpr,
+):
+    """Barrier-free 1D K-vectorized FP8 matvec for uniform-N block scales and M <= 4.
+
+    Pre-scaling x (for M=1) or w (for M=2..4) inside the K-loop eliminates inner-loop
+    cross-warp reductions and shared-memory barriers, reducing once at the epilogue.
+    """
+    pid_n = tl.program_id(0).to(tl.int64)
+    n0 = pid_n * BN
+    k64, n64, sk64 = tl.cast(K, tl.int64), tl.cast(N, tl.int64), tl.cast(SK, tl.int64)
+    s_row = s_ptr + (n0 // BLOCK_N_SCALE) * sk64
+    w_base0, w_base1 = w_ptr + n0 * k64, w_ptr + (n0 + 1) * k64
+
+    S_PER_BK: tl.constexpr = BK // BLOCK_K_SCALE
+    k_arange = tl.arange(0, BK)
+    s_arange = tl.arange(0, S_PER_BK)
+    k_main_end = (K // BK) * BK if BK_TAIL > 0 else K
+    MAIN_EVEN: tl.constexpr = EVEN_K or (BK_TAIL > 0)
+
+    a0 = tl.zeros((BK,), dtype=tl.float32)
+    a1 = tl.zeros((BK,), dtype=tl.float32)
+    a2 = tl.zeros((BK,), dtype=tl.float32)
+    a3 = tl.zeros((BK,), dtype=tl.float32)
+    b0 = tl.zeros((BK,), dtype=tl.float32)
+    b1 = tl.zeros((BK,), dtype=tl.float32)
+    b2 = tl.zeros((BK,), dtype=tl.float32)
+    b3 = tl.zeros((BK,), dtype=tl.float32)
+
+    for k_start in range(0, k_main_end, BK):
+        k_offs = k_start + k_arange
+        s_offs = (k_start // BLOCK_K_SCALE) + s_arange
+        s_vec = _load_vec_f32(s_row, s_offs, SK, MAIN_EVEN, "evict_last")
+        x0 = _load_vec_f32(x_ptr, k_offs, K, MAIN_EVEN, "evict_last")
+        if M_ROWS == 1:
+            x_scaled = _scale_k_vec(x0, s_vec, BLOCK_K_SCALE, BK)
+            a0 += _load_w_1d(w_base0, n0 < N, k_offs, K, MAIN_EVEN, EVEN_N) * x_scaled
+            if BN == 2:
+                b0 += _load_w_1d(w_base1, n0 + 1 < N, k_offs, K, MAIN_EVEN, EVEN_N) * x_scaled
+        else:
+            x1 = _load_vec_f32(x_ptr + k64, k_offs, K, MAIN_EVEN, "evict_last")
+            x2 = _load_vec_f32(x_ptr + 2 * k64, k_offs, K, MAIN_EVEN, "evict_last") if M_ROWS >= 3 else x0
+            x3 = _load_vec_f32(x_ptr + 3 * k64, k_offs, K, MAIN_EVEN, "evict_last") if M_ROWS >= 4 else x0
+            w0_s = _scale_k_vec(
+                _load_w_1d(w_base0, n0 < N, k_offs, K, MAIN_EVEN, EVEN_N), s_vec, BLOCK_K_SCALE, BK
+            )
+            a0 += w0_s * x0
+            a1 += w0_s * x1
+            if M_ROWS >= 3:
+                a2 += w0_s * x2
+            if M_ROWS >= 4:
+                a3 += w0_s * x3
+            if BN == 2:
+                w1_s = _scale_k_vec(
+                    _load_w_1d(w_base1, n0 + 1 < N, k_offs, K, MAIN_EVEN, EVEN_N), s_vec, BLOCK_K_SCALE, BK
+                )
+                b0 += w1_s * x0
+                b1 += w1_s * x1
+                if M_ROWS >= 3:
+                    b2 += w1_s * x2
+                if M_ROWS >= 4:
+                    b3 += w1_s * x3
+
+    if M_ROWS == 1:
+        out = tl.sum(a0, axis=0) if BN == 1 else tl.sum(tl.join(a0, b0), axis=0)
+        if BK_TAIL > 0:
+            S_PER_TAIL: tl.constexpr = BK_TAIL // BLOCK_K_SCALE
+            kt_offs = k_main_end + tl.arange(0, BK_TAIL)
+            st_offs = (k_main_end // BLOCK_K_SCALE) + tl.arange(0, S_PER_TAIL)
+            st = _load_vec_f32(s_row, st_offs, SK, EVEN_TAIL, "evict_last")
+            xt_s = _scale_k_vec(
+                _load_vec_f32(x_ptr, kt_offs, K, EVEN_TAIL, "evict_last"), st, BLOCK_K_SCALE, BK_TAIL
+            )
+            wt0 = _load_w_1d(w_base0, n0 < N, kt_offs, K, EVEN_TAIL, EVEN_N) * xt_s
+            if BN == 1:
+                out += tl.sum(wt0, axis=0)
+            else:
+                wt1 = _load_w_1d(w_base1, n0 + 1 < N, kt_offs, K, EVEN_TAIL, EVEN_N) * xt_s
+                out += tl.sum(tl.join(wt0, wt1), axis=0)
+        if BN == 1:
+            if EVEN_N or (n0 < N):
+                if HAS_BIAS:
+                    out += tl.load(bias_ptr + n0).to(tl.float32)
+                tl.store(y_ptr + n0, out.to(y_ptr.dtype.element_ty))
+        else:
+            n_offs = n0 + tl.arange(0, 2)
+            if HAS_BIAS:
+                out += _load_vec_f32(bias_ptr, n_offs, N, EVEN_N, "")
+            if EVEN_N:
+                tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty))
+            else:
+                tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty), mask=n_offs < N)
     else:
-        sc = tl.load(s_base + ks_offs[None, :], mask=n_mask[:, None] & (ks_offs[None, :] < SK), other=0.0)
-    return block_dot * sc
+        _finish_mrow(
+            a0, a1, a2, a3, w_base0, n0 < N, n0, x_ptr, s_row, bias_ptr, y_ptr,
+            K, SK, k64, n64, k_main_end, M_ROWS, BLOCK_K_SCALE, BK, BK_TAIL, EVEN_TAIL, EVEN_N, HAS_BIAS,
+        )
+        if BN == 2:
+            _finish_mrow(
+                b0, b1, b2, b3, w_base1, n0 + 1 < N, n0 + 1, x_ptr, s_row, bias_ptr, y_ptr,
+                K, SK, k64, n64, k_main_end, M_ROWS, BLOCK_K_SCALE, BK, BK_TAIL, EVEN_TAIL, EVEN_N, HAS_BIAS,
+            )
 
 
 @triton.jit
 def fp8_block_matvec_kernel(
     x_ptr, w_ptr, s_ptr, bias_ptr, y_ptr, M, N, K, SK,
     BLOCK_N_SCALE: tl.constexpr, BLOCK_K_SCALE: tl.constexpr,
-    BN: tl.constexpr, BK: tl.constexpr, BK_TAIL: tl.constexpr,
+    BN: tl.constexpr, BK: tl.constexpr,
     SCALE_MODE: tl.constexpr, UNIFORM_N_SCALE: tl.constexpr,
-    EVEN_K: tl.constexpr, EVEN_TAIL: tl.constexpr, EVEN_N: tl.constexpr, HAS_BIAS: tl.constexpr,
+    EVEN_K: tl.constexpr, EVEN_N: tl.constexpr, HAS_BIAS: tl.constexpr,
 ):
-    """Coalesced row-major block-scaled FP8 matvec for small-M decode.
-
-    SCALE_MODE selects how weight_scale_inv aligns with the K tile:
-      0: BLOCK_K_SCALE >= 16 and BK % BLOCK_K_SCALE == 0 (inner-block sum before scaling)
-      1: BLOCK_K_SCALE % BK == 0 (one scale per N block per K tile)
-      2: general fallback for arbitrary block_k
-    """
+    """Fallback coalesced FP8 matvec for small K (SCALE_MODE=1) or odd block_k (SCALE_MODE=2)."""
     pid = tl.program_id(0).to(tl.int64)
     pid_n = pid // M
     pid_m = pid % M
@@ -97,24 +246,8 @@ def fp8_block_matvec_kernel(
     else:
         s_base = s_ptr + (n_offs // BLOCK_N_SCALE)[:, None] * sk64
 
-    if SCALE_MODE == 0:
-        S_PER_BK: tl.constexpr = BK // BLOCK_K_SCALE
-        k_main_end = (K // BK) * BK if BK_TAIL > 0 else K
-        acc = tl.zeros((BN, S_PER_BK), dtype=tl.float32)
-        for k_start in range(0, k_main_end, BK):
-            acc += _matvec_mode0_tile(
-                x_base, w_base, s_base, n_mask, k_start, K, SK,
-                BLOCK_K_SCALE, BN, BK, UNIFORM_N_SCALE, EVEN_K or (BK_TAIL > 0), EVEN_N,
-            )
-        out = tl.sum(acc, axis=1)
-        if BK_TAIL > 0:
-            tail = _matvec_mode0_tile(
-                x_base, w_base, s_base, n_mask, k_main_end, K, SK,
-                BLOCK_K_SCALE, BN, BK_TAIL, UNIFORM_N_SCALE, EVEN_TAIL, EVEN_N,
-            )
-            out += tl.sum(tail, axis=1)
-    elif SCALE_MODE == 1:
-        out = tl.zeros((BN,), dtype=tl.float32)
+    out = tl.zeros((BN,), dtype=tl.float32)
+    if SCALE_MODE == 1:
         for k_start in range(0, K, BK):
             x_vec, w = _load_matvec_xw(x_base, w_base, n_mask, k_start, K, BK, EVEN_K, EVEN_N)
             k_blk = tl.cast(k_start, tl.int64) // BLOCK_K_SCALE
@@ -124,7 +257,6 @@ def fp8_block_matvec_kernel(
                 sc = tl.load(s_ptr + (n_offs // BLOCK_N_SCALE) * sk64 + k_blk, mask=n_mask, other=0.0)
             out += tl.sum(w * x_vec[None, :], axis=1) * sc
     else:
-        out = tl.zeros((BN,), dtype=tl.float32)
         for k_start in range(0, K, BK):
             x_vec, w = _load_matvec_xw(x_base, w_base, n_mask, k_start, K, BK, False, False)
             k_offs = k_start + tl.arange(0, BK)
