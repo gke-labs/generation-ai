@@ -40,6 +40,7 @@ const (
 	tpClientHandleMin      = uint64(1) << 63
 	tpRankMetadataKey      = "x-vxpu-tp-rank"
 	tpWorldSizeMetadataKey = "x-vxpu-tp-world-size"
+	float8E8M0Dtype        = "float8_e8m0fnu"
 )
 
 // TPRankSession identifies one backend TensorWorker rank bound to a TPSessionGroup.
@@ -507,16 +508,50 @@ func runSliceOps(ctx context.Context, ranks []TPRankSession, buildReq func(rank 
 	return handles, err
 }
 
-func materializeShardBatchOps(specs []WeightShardSpec, idxList, narrowPos []int, narrowHandles []uint64) []*pb.BatchOp {
+func runViewDtypeOps(ctx context.Context, ranks []TPRankSession, dtype string, freeInputs bool, pickHandles func(rank int) []uint64) ([][]uint64, error) {
+	return runSliceOps(ctx, ranks, func(r int, rs TPRankSession) *pb.RunOpsRequest {
+		hs := pickHandles(r)
+		ops := make([]*pb.BatchOp, len(hs))
+		for i, h := range hs {
+			ops[i] = &pb.BatchOp{Op: "aten.view.dtype", Args: []*pb.OpArg{
+				{Kind: &pb.OpArg_TensorHandle{TensorHandle: h}},
+				{Kind: &pb.OpArg_DtypeVal{DtypeVal: dtype}},
+			}}
+		}
+		req := &pb.RunOpsRequest{SessionId: rs.SessionID, Ops: ops}
+		if freeInputs {
+			req.FreeHandles = hs
+		}
+		return req
+	})
+}
+
+func (g *TPSessionGroup) freeSliceBatches(ctx context.Context, batches ...[][]uint64) {
+	all := make([][]uint64, len(g.ranks))
+	for r := range g.ranks {
+		for _, b := range batches {
+			if r < len(b) {
+				all[r] = append(all[r], b[r]...)
+			}
+		}
+	}
+	g.freePartial(ctx, nil, all)
+}
+
+func materializeShardBatchOps(specs []WeightShardSpec, idxList, narrowPos []int, narrowHandles []uint64, e8m0Pos map[int]int, u8Halves []uint64) []*pb.BatchOp {
 	ops := make([]*pb.BatchOp, len(idxList))
 	for k, idx := range idxList {
 		s := specs[idx]
 		p := narrowPos[k]
 		if s.SplitHalves {
+			h0, h1 := narrowHandles[p], narrowHandles[p+1]
+			if eIdx, ok := e8m0Pos[k]; ok {
+				h0, h1 = u8Halves[2*eIdx], u8Halves[2*eIdx+1]
+			}
 			ops[k] = &pb.BatchOp{Op: "aten.cat.default", Args: []*pb.OpArg{
 				{Kind: &pb.OpArg_SequenceVal{SequenceVal: &pb.OpArgList{Items: []*pb.OpArg{
-					{Kind: &pb.OpArg_TensorHandle{TensorHandle: narrowHandles[p]}},
-					{Kind: &pb.OpArg_TensorHandle{TensorHandle: narrowHandles[p+1]}},
+					{Kind: &pb.OpArg_TensorHandle{TensorHandle: h0}},
+					{Kind: &pb.OpArg_TensorHandle{TensorHandle: h1}},
 				}}}},
 				intOpArg(int64(s.Dim)),
 			}}
@@ -538,11 +573,16 @@ func materializeShardBatchOps(specs []WeightShardSpec, idxList, narrowPos []int,
 
 func (g *TPSessionGroup) sliceBoundWeights(ctx context.Context, specs []WeightShardSpec, src [][]uint64) ([][]uint64, [][]uint64, error) {
 	opIdx, idxList, narrowPos := map[uint64]int{}, []int(nil), []int(nil)
+	e8m0Pos, e8m0Idx := map[int]int{}, []int(nil)
 	nextNarrow := 0
 	for i, s := range specs {
 		if _, ok := opIdx[s.Handle]; s.Sharded && !ok {
-			opIdx[s.Handle], idxList, narrowPos = len(idxList), append(idxList, i), append(narrowPos, nextNarrow)
+			k := len(idxList)
+			opIdx[s.Handle], idxList, narrowPos = k, append(idxList, i), append(narrowPos, nextNarrow)
 			if s.SplitHalves {
+				if s.Dtype == float8E8M0Dtype {
+					e8m0Pos[k], e8m0Idx = len(e8m0Idx), append(e8m0Idx, k)
+				}
 				nextNarrow += 2
 			} else {
 				nextNarrow++
@@ -560,23 +600,58 @@ func (g *TPSessionGroup) sliceBoundWeights(ctx context.Context, specs []WeightSh
 		return &pb.RunOpsRequest{SessionId: rs.SessionID, Ops: narrowBatchOps(specs, idxList, src[r], r)}
 	})
 	if err != nil {
-		g.freePartial(ctx, nil, narrowHandles)
+		g.freeSliceBatches(ctx, narrowHandles)
 		return nil, nil, err
 	}
+	var u8Halves [][]uint64
+	if len(e8m0Idx) > 0 {
+		// PyTorch CUDA aten.cat does not implement float8_e8m0fnu. View narrowed
+		// halves as uint8 before concatenation and cast the result back after.
+		u8Halves, err = runViewDtypeOps(ctx, g.ranks, "uint8", false, func(r int) []uint64 {
+			hs := make([]uint64, 0, len(e8m0Idx)*2)
+			for _, k := range e8m0Idx {
+				p := narrowPos[k]
+				hs = append(hs, narrowHandles[r][p], narrowHandles[r][p+1])
+			}
+			return hs
+		})
+		if err != nil {
+			g.freeSliceBatches(ctx, narrowHandles, u8Halves)
+			return nil, nil, err
+		}
+	}
 	shards, err := runSliceOps(ctx, g.ranks, func(r int, rs TPRankSession) *pb.RunOpsRequest {
+		var u8 []uint64
+		if len(u8Halves) > 0 {
+			u8 = u8Halves[r]
+		}
 		return &pb.RunOpsRequest{
 			SessionId:   rs.SessionID,
-			Ops:         materializeShardBatchOps(specs, idxList, narrowPos, narrowHandles[r]),
-			FreeHandles: narrowHandles[r],
+			Ops:         materializeShardBatchOps(specs, idxList, narrowPos, narrowHandles[r], e8m0Pos, u8),
+			FreeHandles: slices.Concat(narrowHandles[r], u8),
 		}
 	})
 	if err != nil {
-		all := make([][]uint64, len(g.ranks))
-		for r := range g.ranks {
-			all[r] = slices.Concat(narrowHandles[r], shards[r])
-		}
-		g.freePartial(ctx, nil, all)
+		g.freeSliceBatches(ctx, narrowHandles, u8Halves, shards)
 		return nil, nil, err
+	}
+	if len(e8m0Idx) > 0 {
+		e8m0Shards, err := runViewDtypeOps(ctx, g.ranks, float8E8M0Dtype, true, func(r int) []uint64 {
+			hs := make([]uint64, len(e8m0Idx))
+			for j, k := range e8m0Idx {
+				hs[j] = shards[r][k]
+			}
+			return hs
+		})
+		if err != nil {
+			g.freeSliceBatches(ctx, shards, e8m0Shards)
+			return nil, nil, err
+		}
+		for r := range g.ranks {
+			for j, k := range e8m0Idx {
+				shards[r][k] = e8m0Shards[r][j]
+			}
+		}
 	}
 	for r := range g.ranks {
 		for i, s := range specs {
