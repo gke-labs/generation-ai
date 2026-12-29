@@ -202,8 +202,18 @@ func rewriteDefineFunctionWithPagedKV(req *pb.DefineFunctionRequest, device stri
 	cur := req
 	var summary []*pb.FunctionRewriteRuleInfo
 	var pagedPlan *pagedKVFunctionPlan
+	if coalesced, count := coalesceTPAllReduceSums(cur); count > 0 {
+		cur = coalesced
+		summary = append(summary, &pb.FunctionRewriteRuleInfo{
+			Rule:         tpAllReduceCoalesceRuleName,
+			AppliedCount: uint32(count),
+		})
+	}
 	if len(active) > 0 {
-		cur, summary = rewriteDefineFunctionWithRuleSummary(cur, active)
+		if fused, fusedSummary := rewriteDefineFunctionWithRuleSummary(cur, active); len(fusedSummary) > 0 {
+			cur = fused
+			summary = append(summary, fusedSummary...)
+		}
 	}
 	if pagedKVPageSize > 0 {
 		if paged, plan, count := rewritePagedKVForDefineFunction(cur, pagedKVPageSize); count > 0 {

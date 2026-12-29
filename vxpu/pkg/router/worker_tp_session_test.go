@@ -1611,7 +1611,7 @@ func TestTPSessionGroup_MoEIndexedMatvecSlicingAndFusion(t *testing.T) {
 			}
 			lastAR := len(ops) - 1 - slices.Index(slices.Clone(func() []string { s := slices.Clone(ops); slices.Reverse(s); return s }()), TPAllReduceSumOp)
 			normIdx := slices.Index(ops, fusedAddRMSNormWorkerOp)
-			if arCount != 2 || mvCount != 2 || !slices.Contains(ops, "aten.split_with_sizes.default") ||
+			if arCount != 1 || mvCount != 2 || !slices.Contains(ops, "aten.split_with_sizes.default") ||
 				normIdx < 0 || normIdx <= lastAR || slices.Contains(ops, "aten.rms_norm.default") {
 				t.Fatalf("rank %d unexpected ops (ar=%d mv=%d norm=%d lastAR=%d): %v", r, arCount, mvCount, normIdx, lastAR, ops)
 			}
