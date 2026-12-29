@@ -6294,6 +6294,107 @@ def _select_foldable_ops(
         candidate_ops = {i for i in candidate_ops if not any(src in excess for src in slot_mult[fn.ops[i].output_start])}
 
 
+def _promote_static_while_inputs(
+    fn: _CompiledFunction, promoted_slots: frozenset[int]
+) -> _CompiledFunction:
+    """Promotes folded static outer inputs and their pure aliasing views into WhileLoop subgraphs."""
+    static_roots: dict[int, int] = {s: s for s in promoted_slots if 0 <= s < fn.total_inputs}
+    if not static_roots or not fn.has_while_loop:
+        return fn
+    written_roots: set[int] = set()
+    new_ops: list[_CompiledOp] = []
+    changed = False
+
+    def _promote_sub_fn(
+        sub_fn: _CompiledFunction,
+        outer_invs: Sequence[int],
+        carried_outer: Sequence[int],
+        inv_offset: int,
+        carried_offset: int,
+    ) -> tuple[_CompiledFunction, bool, set[int]]:
+        sub_mutated = frozenset(sub_fn.mutates_input_slots)
+        mutated_roots: set[int] = set()
+        for slot_idx in sub_mutated:
+            if slot_idx >= inv_offset:
+                outer_s = outer_invs[slot_idx - inv_offset]
+            elif slot_idx >= carried_offset:
+                outer_s = carried_outer[slot_idx - carried_offset]
+            else:
+                continue
+            if (root := static_roots.get(outer_s)) is not None:
+                mutated_roots.add(root)
+        blocked_roots = written_roots | mutated_roots
+        newly_static = frozenset(
+            inv_offset + offset
+            for offset, outer_slot in enumerate(outer_invs)
+            if (root := static_roots.get(outer_slot)) is not None
+            and (inv_offset + offset) not in sub_mutated
+            and root not in blocked_roots
+            and (
+                (inv_offset + offset) not in sub_fn.static_input_slots
+                or (inv_offset + offset) in sub_fn.dynamic_input_slots
+            )
+        )
+        if not newly_static:
+            return sub_fn, False, mutated_roots
+        updated = replace(
+            sub_fn,
+            dynamic_input_slots=sub_fn.dynamic_input_slots - newly_static,
+            static_input_slots=sub_fn.static_input_slots | newly_static,
+        )
+        if updated.has_while_loop:
+            updated = _promote_static_while_inputs(updated, newly_static)
+        return updated, True, mutated_roots
+
+    for op in fn.ops:
+        if op.while_loop is not None:
+            wl = op.while_loop
+            new_body, body_changed, loop_mutated = _promote_sub_fn(
+                wl.body, wl.invariant_slots, wl.carried_slots, len(wl.carried_slots), 0
+            )
+            new_spec = wl.speculation
+            spec_changed = False
+            if new_spec is not None and isinstance(new_spec.verify_body, _CompiledFunction):
+                verify_invs = tuple(wl.invariant_slots[i] for i in new_spec.verify_invariant_indices)
+                verify_carried = tuple(wl.carried_slots[i] for i in new_spec.verify_carried_indices)
+                new_verify, spec_changed, verify_mutated = _promote_sub_fn(
+                    new_spec.verify_body, verify_invs, verify_carried, 2 + len(verify_carried), 2
+                )
+                loop_mutated.update(verify_mutated)
+                if spec_changed:
+                    new_spec = replace(new_spec, verify_body=new_verify)
+            written_roots.update(loop_mutated)
+            if body_changed or spec_changed:
+                op = replace(op, while_loop=replace(wl, body=new_body, speculation=new_spec))
+                changed = True
+            new_ops.append(op)
+            continue
+
+        if op.fn is not None:
+            used_slots: set[int] = set()
+            for arg in op.args:
+                _collect_compiled_arg_slots(arg, used_slots)
+            for _, kw_arg in op.kwargs:
+                _collect_compiled_arg_slots(kw_arg, used_slots)
+            traits = _inspect_op(op.op_name, op.fn)
+            written_slots: set[int] = set(used_slots) if traits.mutates_all_inputs else set()
+            if not traits.mutates_all_inputs:
+                for arg_idx, arg in enumerate(op.args):
+                    if arg_idx in traits.write_arg_indices:
+                        _collect_compiled_arg_slots(arg, written_slots)
+                for kw_name, kw_arg in op.kwargs:
+                    if kw_name in traits.write_kwarg_names:
+                        _collect_compiled_arg_slots(kw_arg, written_slots)
+            written_roots.update(root for s in written_slots if (root := static_roots.get(s)) is not None)
+            view_src = _pure_aliasing_view_source_slot(op, tuple(used_slots), bool(written_slots), traits)
+            if view_src is not None and (root := static_roots.get(view_src)) is not None and root not in written_roots:
+                for slot in range(op.output_start, op.output_start + (op.unpack_outputs or 1)):
+                    static_roots[slot] = root
+        new_ops.append(op)
+
+    return replace(fn, ops=tuple(new_ops)) if changed else fn
+
+
 def _build_constant_fold_plan(
     fn: _CompiledFunction,
     op_used_slots: Sequence[tuple[int, ...]],
@@ -6327,6 +6428,11 @@ def _build_constant_fold_plan(
         input_slots=(*range(fn.num_inputs), *kept_bound_slots, *boundary_slots),
         selected_indices=residual_ops, orig_output_slots=fn.output_slots, is_residual=True,
     )
+    if residual_fn.has_while_loop and boundary_slots:
+        folded_start = residual_fn.num_inputs + len(kept_bound_slots)
+        residual_fn = _promote_static_while_inputs(
+            residual_fn, frozenset(range(folded_start, residual_fn.total_inputs))
+        )
     return _ConstantFoldPlan(
         fold_fn, residual_fn, source_bound_slots, kept_bound_slots, source_bound_handles, kept_bound_handles, fold_only_bound_handles
     )
