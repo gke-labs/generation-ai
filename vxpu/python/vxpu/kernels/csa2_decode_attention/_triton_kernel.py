@@ -86,7 +86,7 @@ def csa2_decode_attention_kernel(
     k0, k1 = tl.split(tl.reshape(k_norm, (HALF_BD, 2)))
     k_rot0 = tl.where(is_rope_pair, k0 * c_pair - k1 * s_pair, k0)
     k_rot1 = tl.where(is_rope_pair, k0 * s_pair + k1 * c_pair, k1)
-    k_rot_cache = tl.reshape(tl.join(k_rot0, k_rot1), (BD,)).to(cache_ty)
+    k_rot_cache = tl.reshape(tl.join(k_rot0, k_rot1), (BD,)).to(k_ty).to(cache_ty)
     k_cur_f = tl.where(d_mask, k_rot_cache.to(tl.float32), 0.0)
 
     pos = tl.load(pos_ptr).to(tl.int64)
@@ -109,6 +109,7 @@ def csa2_decode_attention_kernel(
     q_rot0 = tl.where(is_rope_pair[None, :], q0 * c_pair[None, :] - q1 * s_pair[None, :], q0)
     q_rot1 = tl.where(is_rope_pair[None, :], q0 * s_pair[None, :] + q1 * c_pair[None, :], q1)
     q_tile = tl.reshape(tl.join(q_rot0, q_rot1), (BLOCK_H, BD)).to(q_ty)
+    q_dot = q_tile.to(tl.float32) if IS_FP32 else q_tile
 
     # Seed online softmax with the per-head sink (zero value vector, logit = attn_sink[h]).
     scale_f32 = tl.cast(scale_log2, tl.float32)
@@ -143,16 +144,18 @@ def csa2_decode_attention_kernel(
         t_rel = block_idx.to(tl.int64) * BLOCK_T + t_arange
         t_offs = start_pos + t_rel
         t_mask = t_rel < hist_len
-        r_tile = tl.load(
+        r_raw = tl.load(
             cache_b_ptr + t_offs[:, None] * scache_t + d_offs[None, :] * scache_d,
             mask=t_mask[:, None] & d_mask[None, :],
             other=0.0,
-        ).to(q_ty)
+        )
 
         if IS_FP32:
-            scores = tl.dot(q_tile, tl.trans(r_tile), out_dtype=tl.float32, input_precision="ieee")
+            r_tile = r_raw.to(tl.float32)
+            scores = tl.dot(q_dot, tl.trans(r_tile), out_dtype=tl.float32, input_precision="ieee")
         else:
-            scores = tl.dot(q_tile, tl.trans(r_tile), out_dtype=tl.float32)
+            r_tile = r_raw.to(q_ty)
+            scores = tl.dot(q_dot, tl.trans(r_tile), out_dtype=tl.float32)
         scores = tl.where(t_mask[None, :], scores * scale_f32, float("-inf"))
 
         m_new = tl.maximum(m_i, tl.max(scores, axis=1))

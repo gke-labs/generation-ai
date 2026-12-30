@@ -98,23 +98,23 @@ def validate_csa2_decode_attention_args(
                 f"csa2_decode_attention: {name} device ({tensor.device}) must match q device ({q.device})"
             )
 
-    bsz, seq_len, num_heads, head_dim = (int(q.shape[0]), int(q.shape[1]), int(q.shape[2]), int(q.shape[3]))
+    bsz, seq_len, num_heads, head_dim = q.shape
     if seq_len != 1:
         raise ValueError(f"csa2_decode_attention: requires S == 1 decode input, got q={tuple(q.shape)}")
-    if bsz <= 0 or num_heads <= 0 or head_dim <= 0:
+    if (type(bsz) is int and bsz <= 0) or num_heads <= 0 or head_dim <= 0:
         raise ValueError(
             f"csa2_decode_attention: B, H_q, and D must be positive, got B={bsz}, H_q={num_heads}, D={head_dim}"
         )
-    if tuple(k.shape) != (bsz, 1, head_dim):
+    if k.shape != (bsz, 1, head_dim):
         raise ValueError(f"csa2_decode_attention: k must have shape ({bsz}, 1, {head_dim}), got {tuple(k.shape)}")
-    if tuple(kv_norm_weight.shape) != (head_dim,):
+    if kv_norm_weight.shape != (head_dim,):
         raise ValueError(
             f"csa2_decode_attention: kv_norm_weight must have shape ({head_dim},), got {tuple(kv_norm_weight.shape)}"
         )
 
-    half_rope = int(cos.shape[2])
+    half_rope = cos.shape[2]
     d_rope = 2 * half_rope
-    if cos.shape[0] not in (1, bsz) or int(cos.shape[1]) != 1 or half_rope <= 0 or d_rope > head_dim:
+    if cos.shape[0] not in (1, bsz) or cos.shape[1] != 1 or half_rope <= 0 or d_rope > head_dim:
         raise ValueError(
             f"csa2_decode_attention: cos {tuple(cos.shape)} incompatible with B={bsz}, D={head_dim}"
         )
@@ -123,15 +123,15 @@ def validate_csa2_decode_attention_args(
             f"csa2_decode_attention: sin shape {tuple(sin.shape)} must match cos shape {tuple(cos.shape)}"
         )
 
-    max_cache_len = int(kv_cache.shape[1])
-    if int(kv_cache.shape[0]) != bsz or max_cache_len <= 0 or int(kv_cache.shape[2]) != head_dim:
+    max_cache_len = kv_cache.shape[1]
+    if kv_cache.shape[0] != bsz or (type(max_cache_len) is int and max_cache_len <= 0) or kv_cache.shape[2] != head_dim:
         raise ValueError(
             f"csa2_decode_attention: kv_cache must have shape ({bsz}, max_cache_len > 0, {head_dim}), "
             f"got {tuple(kv_cache.shape)}"
         )
-    if int(cache_pos.shape[0]) != 1:
+    if cache_pos.shape[0] != 1:
         raise ValueError(f"csa2_decode_attention: cache_pos must have shape (1,), got {tuple(cache_pos.shape)}")
-    if tuple(attn_sink.shape) != (num_heads,):
+    if attn_sink.shape != (num_heads,):
         raise ValueError(
             f"csa2_decode_attention: attn_sink must have shape ({num_heads},), got {tuple(attn_sink.shape)}"
         )
@@ -152,19 +152,24 @@ def active_bytes(args: tuple[Any, ...], out: Any) -> int:
     """Computes active HBM bytes read and written by vxpu::csa2_decode_attention.
 
     Counts Q, K, kv_norm_weight, cos, sin, attn_sink, cache_pos, output, one KV
-    cache write, and only the active sliding-window KV rows rather than unused
-    slots of the static cache.
+    cache write when 0 <= pos < max_cache_len, and only the active sliding-window
+    KV rows rather than unused slots of the static cache.
     """
     q, k, kv_norm_weight, cos, sin, kv_cache, cache_pos, attn_sink, _scale, window_size = args[:10]
     bsz, _seq, num_heads, head_dim = (int(q.shape[0]), int(q.shape[1]), int(q.shape[2]), int(q.shape[3]))
     max_cache_len = int(kv_cache.shape[1])
     pos = int(cache_pos[0].item())
-    if 0 <= pos < max_cache_len:
-        start_pos = max(0, pos - int(window_size) + 1)
-        hist_rows = pos - start_pos
-        kv_rows_touched = hist_rows + 1
+    win = int(window_size)
+    pos_valid = 0 <= pos < max_cache_len
+    start_pos = max(0, pos - win + 1)
+    if pos < 0:
+        hist_end = 0
+    elif pos_valid:
+        hist_end = pos
     else:
-        kv_rows_touched = 0
+        hist_end = min(pos + 1, max_cache_len)
+    hist_rows = max(0, hist_end - start_pos)
+    kv_rows_touched = hist_rows + (1 if pos_valid else 0)
 
     q_bytes = bsz * num_heads * head_dim * q.element_size()
     k_bytes = bsz * head_dim * k.element_size()
@@ -196,19 +201,21 @@ def inputs(
 ]:
     """Builds deterministic synthetic inputs for vxpu::csa2_decode_attention.
 
-    Parses '<B>x1 h=<H> d=<D> rope=<D_rope> w=<window> kv=<max_cache_len> pos=<pos> [eps=<float>] [dtype]'.
+    Parses '<B>x1 h=<H> d=<D> rope=<D_rope> w=<window> kv=<max_cache_len> [pos=<pos>] [eps=<float>] [dtype]'.
+    When pos= is omitted, defaults to min(200, max_cache_len - 1).
     """
     parts = shapes.strip().split()
     if not parts or "x" not in parts[0]:
         raise ValueError(
             f"csa2_decode_attention: invalid shapes {shapes!r}; "
-            "expected '<B>x1 h=<H> d=<D> rope=<D_rope> w=<window> kv=<max_cache_len> pos=<pos> [dtype]'"
+            "expected '<B>x1 h=<H> d=<D> rope=<D_rope> w=<window> kv=<max_cache_len> [pos=<pos>] [dtype]'"
         )
     bsz, seq_len = (int(v) for v in parts[0].split("x", 1))
     if seq_len != 1:
         raise ValueError(f"csa2_decode_attention: expected S == 1 in {shapes!r}, got {seq_len}")
 
-    kv: dict[str, int] = {"h": 16, "d": 128, "rope": 64, "w": 128, "kv": 256, "pos": 200}
+    kv: dict[str, int] = {"h": 16, "d": 128, "rope": 64, "w": 128, "kv": 256}
+    pos_override: int | None = None
     dtype = torch.bfloat16
     eps = 1e-20
     for tok in parts[1:]:
@@ -216,6 +223,8 @@ def inputs(
             dtype = _DTYPES[tok]
         elif tok.startswith("eps="):
             eps = float(tok[4:])
+        elif tok.startswith("pos="):
+            pos_override = int(tok[4:])
         elif "=" in tok and tok.split("=", 1)[0] in kv:
             key, val = tok.split("=", 1)
             kv[key] = int(val)
@@ -227,7 +236,7 @@ def inputs(
     d_rope = kv["rope"]
     window_size = kv["w"]
     max_cache_len = kv["kv"]
-    pos_val = kv["pos"]
+    pos_val = min(200, max_cache_len - 1) if pos_override is None else pos_override
     if d_rope <= 0 or d_rope % 2 != 0 or d_rope > head_dim:
         raise ValueError(f"csa2_decode_attention: rope ({d_rope}) must be even and in (0, {head_dim}]")
 

@@ -31,14 +31,14 @@ def _apply_tail_rope(
     inverse: bool = False,
 ) -> torch.Tensor:
     """Applies interleaved RoPE (or its inverse) to the trailing D_rope channels of x."""
-    rd = int(cos.shape[-1]) * 2
+    rd = cos.shape[-1] * 2
     tail = x[..., -rd:].float().reshape(*x.shape[:-1], rd // 2, 2)
     x0, x1 = tail.unbind(dim=-1)
     c = cos.float().unsqueeze(-2) if x.ndim == 4 else cos.float()
     s_base = -sin.float() if inverse else sin.float()
     s = s_base.unsqueeze(-2) if x.ndim == 4 else s_base
     rotated = torch.stack((x0 * c - x1 * s, x0 * s + x1 * c), dim=-1).flatten(-2).to(x.dtype)
-    if rd == int(x.shape[-1]):
+    if rd == x.shape[-1]:
         return rotated
     return torch.cat((x[..., :-rd], rotated), dim=-1)
 
@@ -108,16 +108,14 @@ def _csa2_decode_attention_context(
         q, k, kv_norm_weight, cos, sin, kv_cache, cache_pos, attn_sink, scale, window_size, eps
     )
     shape = f"{bsz}x1 h={num_heads} d={head_dim} rope={d_rope} w={int(window_size)} kv={max_cache_len}"
-    return (
-        q.device.type,
-        shape,
-        {
-            "rows": bsz,
-            "head_dim": head_dim,
-            "d_rope": d_rope,
-            "window_size": int(window_size),
-        },
-    )
+    ctx: dict[str, Any] = {
+        "head_dim": head_dim,
+        "d_rope": d_rope,
+        "window_size": int(window_size),
+    }
+    if type(bsz) is int:
+        ctx["rows"] = bsz
+    return q.device.type, shape, ctx
 
 
 @plan.implementation(

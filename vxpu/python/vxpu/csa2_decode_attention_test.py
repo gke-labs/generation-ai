@@ -222,6 +222,83 @@ class CSA2DecodeAttentionTest(unittest.TestCase):
         )
         self.assertTrue(res.passed, check.line(res))
 
+    def test_inputs_default_pos_active_bytes_and_dynamic_symint(self) -> None:
+        # Omitting pos= defaults relative to kv so planner shape summaries stay in bounds.
+        args_small = csa2_dec_mod.inputs("1x1 h=16 d=128 rope=64 w=16 kv=32", "cpu", seed=9)
+        self.assertEqual(int(args_small[6][0].item()), 31)
+        out_small = cast(torch.Tensor, ops.csa2_decode_attention(*args_small))
+        self.assertGreater(float(out_small.abs().max().item()), 0.0)
+
+        args_large = csa2_dec_mod.inputs("1x1 h=16 d=128 rope=64 w=128 kv=256", "cpu", seed=9)
+        self.assertEqual(int(args_large[6][0].item()), 200)
+
+        # active_bytes counts overlapping historical KV reads even when pos >= max_cache_len.
+        base_args = csa2_dec_mod.inputs("1x1 h=8 d=64 rope=32 w=16 kv=32 pos=-1 bfloat16", "cpu", seed=13)
+        base_bytes = csa2_dec_mod.active_bytes(base_args, base_args[0])
+        row_bytes = 64 * base_args[5].element_size()
+        expected_rows = {
+            -1: 0,
+            0: 1,
+            5: 6,
+            20: 16,
+            31: 16,
+            35: 12,  # reads [20, 32), writes 0
+            46: 1,  # reads [31, 32), writes 0
+            47: 0,  # window [32, 48) has no overlap with [0, 32)
+        }
+        for pos_val, want_rows in expected_rows.items():
+            pos_args = csa2_dec_mod.inputs(
+                f"1x1 h=8 d=64 rope=32 w=16 kv=32 pos={pos_val} bfloat16", "cpu", seed=13
+            )
+            got_bytes = csa2_dec_mod.active_bytes(pos_args, pos_args[0])
+            self.assertEqual(got_bytes - base_bytes, want_rows * row_bytes, f"pos={pos_val}")
+
+        # Symbolic B and max_cache_len must trace without int() specialization errors.
+        class _DynamicMod(torch.nn.Module):
+            def forward(
+                self,
+                q_in: torch.Tensor,
+                k_in: torch.Tensor,
+                kw_in: torch.Tensor,
+                cos_in: torch.Tensor,
+                sin_in: torch.Tensor,
+                cache_in: torch.Tensor,
+                pos_in: torch.Tensor,
+                sink_in: torch.Tensor,
+            ) -> torch.Tensor:
+                return cast(
+                    torch.Tensor,
+                    ops.csa2_decode_attention(
+                        q_in, k_in, kw_in, cos_in, sin_in, cache_in, pos_in, sink_in, 64**-0.5, 16, 1e-6
+                    ),
+                )
+
+        dyn_args = csa2_dec_mod.inputs("2x1 h=8 d=64 rope=32 w=16 kv=32 pos=5 bfloat16", "cpu", seed=15)
+        b_dim = torch.export.Dim("batch", min=1, max=8)
+        kv_dim = torch.export.Dim("max_cache_len", min=16, max=256)
+        ep = torch.export.export(
+            _DynamicMod(),
+            dyn_args[:8],
+            dynamic_shapes={
+                "q_in": {0: b_dim},
+                "k_in": {0: b_dim},
+                "kw_in": None,
+                "cos_in": None,
+                "sin_in": None,
+                "cache_in": {0: b_dim, 1: kv_dim},
+                "pos_in": None,
+                "sink_in": None,
+            },
+        )
+        # Verify the exported graph preserves symbolic B and max_cache_len in fake tensors and context.
+        out_node = next(n for n in ep.graph.nodes if "csa2_decode_attention" in str(n.target))
+        out_val = cast(torch.Tensor, out_node.meta["val"])
+        self.assertIsNot(type(out_val.shape[0]), int)
+        call_vals = [cast(torch.Tensor, a.meta["val"]) for a in out_node.args[:8]]
+        _dev, _shape, ctx = ops.context("vxpu::csa2_decode_attention", *call_vals, 64**-0.5, 16, 1e-6)
+        self.assertNotIn("rows", ctx)
+        self.assertEqual(ctx["head_dim"], 64)
+
 
 @testutil.requires_cuda_triton
 class CSA2DecodeAttentionCudaTest(unittest.TestCase):
@@ -292,6 +369,42 @@ class CSA2DecodeAttentionCudaTest(unittest.TestCase):
             self.assertTrue(torch.isfinite(got).all().item())
             torch.testing.assert_close(got, torch.zeros_like(args[0]), atol=0.0, rtol=0.0)
             torch.testing.assert_close(args[5], orig_cache, atol=0.0, rtol=0.0)
+
+        # Overlapping out-of-bounds pos reads [20, 32) without writing past max_cache_len.
+        oob_args = csa2_dec_mod.inputs("1x1 h=16 d=128 rope=64 w=16 kv=32 pos=35 bfloat16", "cuda", seed=23)
+        oob_ref = tuple(a.clone() if isinstance(a, torch.Tensor) else a for a in oob_args)
+        oob_orig_cache = oob_args[5].clone()
+        oob_got = cast(torch.Tensor, triton_impl.fn(*oob_args))
+        oob_want = cast(torch.Tensor, ref_impl.fn(*oob_ref))
+        torch.testing.assert_close(oob_got, oob_want, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(oob_args[5], oob_orig_cache, atol=0.0, rtol=0.0)
+
+        # Mixed-dtype q (fp16) and kv_cache (fp32/bf16) must not narrow historical KV rows to fp16.
+        for cache_dtype in (torch.float32, torch.bfloat16):
+            q_m, k_m, kw_m, cos_m, sin_m, cache_m, pos_m, sink_m, scale_m, win_m, eps_m = csa2_dec_mod.inputs(
+                "1x1 h=16 d=128 rope=64 w=16 kv=32 pos=20 float16", "cuda", seed=29
+            )
+            cache_mix = cache_m.to(cache_dtype)
+            if cache_dtype == torch.float32:
+                # Exceeds fp16 max (65504) on a historical row so narrowing to fp16 would produce inf/NaN;
+                # keep q small so the fp32 dot product stays within finite fp16 output range.
+                q_m = q_m * 1e-4
+                cache_mix[:, 10, 0] = 100000.0
+                cache_mix[:, 10, 1:] = 0.0
+                sink_m = torch.full_like(sink_m, 20.0)
+            cache_mix_ref = cache_mix.clone()
+            got_m = cast(
+                torch.Tensor,
+                triton_impl.fn(q_m, k_m, kw_m, cos_m, sin_m, cache_mix, pos_m, sink_m, scale_m, win_m, eps_m),
+            )
+            want_m = cast(
+                torch.Tensor,
+                ref_impl.fn(q_m, k_m, kw_m, cos_m, sin_m, cache_mix_ref, pos_m, sink_m, scale_m, win_m, eps_m),
+            )
+            self.assertEqual(got_m.dtype, torch.float16)
+            self.assertTrue(torch.isfinite(got_m).all().item())
+            torch.testing.assert_close(got_m, want_m, atol=5e-3, rtol=5e-3)
+            torch.testing.assert_close(cache_mix, cache_mix_ref, atol=5e-3, rtol=5e-3)
 
         # Sequential decode across cache_pos=0 .. window+5 verifies KV writes feed subsequent steps.
         window = 16

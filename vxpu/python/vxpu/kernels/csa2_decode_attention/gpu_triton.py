@@ -80,7 +80,7 @@ def _run_csa2_decode_attention(
     sink_in = attn_sink if attn_sink.is_contiguous() else attn_sink.contiguous()
 
     out = torch.empty((bsz, 1, num_heads, head_dim), dtype=q.dtype, device=q.device)
-    is_fp32 = q_in.dtype == torch.float32
+    is_fp32 = q_in.dtype == torch.float32 or kv_cache.dtype != q_in.dtype
     bd = next_pow2(head_dim, minimum=16)
     block_h = min(32, next_pow2(num_heads, minimum=16))
     if is_fp32 or bd > 128:
@@ -93,8 +93,8 @@ def _run_csa2_decode_attention(
     num_stages = 1 if (block_t >= 128 or (is_fp32 and bd > 128)) else 2
     h_tiles = (num_heads + block_h - 1) // block_h
 
-    sc_b = 0 if int(cos_in.shape[0]) == 1 else cos_in.stride(0)
-    ss_b = 0 if int(sin_in.shape[0]) == 1 else sin_in.stride(0)
+    sc_b = 0 if cos_in.shape[0] == 1 else cos_in.stride(0)
+    ss_b = 0 if sin_in.shape[0] == 1 else sin_in.stride(0)
     nope_pairs = (head_dim - d_rope) // 2
     half_rope = d_rope // 2
 
