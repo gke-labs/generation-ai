@@ -265,6 +265,22 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
         self.assertFalse(gpu_triton_mod.select_matvec_tiles(1, 128, 128, 128, 128)[5])
         self.assertFalse(gpu_triton_mod.select_matvec_tiles(1, 64, 512, 32, 17)[5])
 
+        # Vectorized M=1 tile selection adapts BN and warps to SM count across the
+        # five DeepSeek-V4.1 TP=4 shapes and falls back when unaligned.
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(1664, 5120, 32, 32, 58), (2, 64, 2, False))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(2048, 1536, 32, 32, 58), (2, 32, 1, False))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(5120, 3072, 32, 32, 58), (2, 64, 2, False))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(1152, 5120, 32, 32, 58), (2, 64, 2, False))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(5120, 576, 32, 32, 58), (2, 64, 1, True))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(1664, 5120, 32, 32, 188), (1, 64, 2, False))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(2048, 1536, 32, 32, 188), (2, 128, 4, True))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(5120, 3072, 32, 32, 188), (2, 64, 2, False))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(1152, 5120, 32, 32, 188), (1, 128, 4, False))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(5120, 576, 32, 32, 188), (2, 64, 2, True))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(2048, 2048, 128, 128, 58), (2, 64, 2, False))
+        self.assertIsNone(gpu_triton_mod.select_vec16_tiles(130, 195, 128, 128, 58))
+        self.assertIsNone(gpu_triton_mod.select_vec16_tiles(64, 512, 32, 17, 58))
+
     def test_selection_context_and_shape_scoped_table(self) -> None:
         """Verifies ops.context formats {rows}x{K}->{N}, stays symbolic-safe, and matches shape tables."""
         from torch._subclasses.fake_tensor import FakeTensorMode
@@ -359,10 +375,14 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
             ("1x195->130 bias", 2e-2),
             ("1x37->17 bn=13 bk=17 bias", 2e-2),
             ("1x5120->1536 bn=32 bk=32", 2e-2),
+            ("1x5120->1664 bn=32 bk=32", 2e-2),
+            ("1x5120->1664 bn=32 bk=32 bias", 2e-2),
             ("1x1536->2048 bn=32 bk=32 bias", 2e-2),
             ("1x3072->5120 bn=32 bk=32 float16", 5e-3),
+            ("1x5120->1152 bn=32 bk=32", 2e-2),
             ("1x5120->576 bn=32 bk=32 bias", 2e-2),
             ("1x576->5120 bn=32 bk=32", 2e-2),
+            ("1x576->5121 bn=32 bk=32 bias", 2e-2),
             ("1x576->576 bn=32 bk=32 float32 bias", 1e-4),
             ("1x550->130 bn=32 bk=32 bias", 2e-2),
             ("1x2560->1537 bn=32 bk=32 bias", 2e-2),
@@ -446,8 +466,9 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
         for shape in (
             "1x256->128",
             "1x195->130 bias",
-            "1x576->576 bn=32 bk=32 bias",
-            "1x5120->576 bn=32 bk=32 bias",
+            "1x576->5120 bn=32 bk=32",
+            "1x1536->2048 bn=32 bk=32",
+            "1x5120->1664 bn=32 bk=32 bias",
             "2x1536->576 bn=32 bk=32",
             "4x3072->5120 bn=32 bk=32",
             "32x256->128 bias",
