@@ -15,11 +15,19 @@
 package router
 
 import (
+	"context"
 	"fmt"
 	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
@@ -31,6 +39,7 @@ type csa2DecodeTestOpts struct {
 	cosSinDtype, weightDtype           string
 	scale, eps                         float64
 	useFusedRMSNorm                    bool
+	useTensorScalarOps                 bool
 	useSelectUnbind                    bool
 	useCatStack                        bool
 	usePreFusedCSA2                    bool
@@ -235,7 +244,11 @@ func buildCSA2DecodeBlock(b *gqaGraphBuilder, in csa2DecodeInputs, opt csa2Decod
 		if opt.negativeEps {
 			epsVal = -1e-6
 		}
-		varEps := emitOp("aten.add.Scalar", testSlotMeta("float32", opt.b, opt.s, 1), []*pb.OpArg{slotArg(mean), fltArg(epsVal)})
+		addEpsOp := "aten.add.Scalar"
+		if opt.useTensorScalarOps {
+			addEpsOp = "aten.add.Tensor"
+		}
+		varEps := emitOp(addEpsOp, testSlotMeta("float32", opt.b, opt.s, 1), []*pb.OpArg{slotArg(mean), fltArg(epsVal)})
 		inv := emitOp("aten.rsqrt.default", testSlotMeta("float32", opt.b, opt.s, 1), []*pb.OpArg{slotArg(varEps)})
 		normed := emitOp("aten.mul.Tensor", testSlotMeta("float32", kShape...), []*pb.OpArg{slotArg(kh), slotArg(inv)})
 		wf := in.kvNormWeight
@@ -297,12 +310,20 @@ func buildCSA2DecodeBlock(b *gqaGraphBuilder, in csa2DecodeInputs, opt csa2Decod
 		if opt.wrongWinOffset {
 			winSubOff = opt.win
 		}
-		cpSub := emitOp("aten.sub.Scalar", testSlotMeta("int64", opt.s, 1), []*pb.OpArg{slotArg(cpUnsq1), intArg(winSubOff)})
+		subOffOp := "aten.sub.Scalar"
+		if opt.useTensorScalarOps {
+			subOffOp = "aten.sub.Tensor"
+		}
+		cpSub := emitOp(subOffOp, testSlotMeta("int64", opt.s, 1), []*pb.OpArg{slotArg(cpUnsq1), intArg(winSubOff)})
 		winPos = emitOp("aten.add.Tensor", testSlotMeta("int64", opt.s, opt.win), []*pb.OpArg{slotArg(cpSub), slotArg(winOffsets)})
 	}
 	exported["win_pos"] = winPos
 
-	geZero := emitOp("aten.ge.Scalar", testSlotMeta("bool", opt.s, opt.win), []*pb.OpArg{slotArg(winPos), intArg(0)})
+	geZeroOp := "aten.ge.Scalar"
+	if opt.useTensorScalarOps {
+		geZeroOp = "aten.ge.Tensor"
+	}
+	geZero := emitOp(geZeroOp, testSlotMeta("bool", opt.s, opt.win), []*pb.OpArg{slotArg(winPos), intArg(0)})
 	validPosSrc := posSrc
 	if opt.mismatchedValidPos {
 		validPosSrc = in.extraPos
@@ -542,6 +563,14 @@ func TestRewriteCSA2DecodeAttention_PositiveVariants(t *testing.T) {
 				o.useCatStack = true
 			},
 		},
+		{
+			name: "live_fx_tensor_scalar_overloads",
+			mod: func(o *csa2DecodeTestOpts) {
+				o.useTensorScalarOps = true
+				o.elideKVCast = true
+				o.eps = 1e-20
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -667,6 +696,57 @@ func TestRewriteCSA2DecodeAttention_NarrowingAndBarrierCastsPreserved(t *testing
 			args := got.GetOps()[opIdx].GetArgs()
 			if args[3].GetValueSlot() != cos3D || args[4].GetValueSlot() != sin3D {
 				t.Fatalf("layer %d cos/sin slots = (%d, %d), want 3D (%d, %d)", opIdx-2, args[3].GetValueSlot(), args[4].GetValueSlot(), cos3D, sin3D)
+			}
+		}
+		if _, ok := newSSAGraph(got); !ok {
+			t.Fatalf("rewritten graph failed SSA validation")
+		}
+	})
+
+	t.Run("shared_cos_sin_cast_across_tp_all_reduce_barrier", func(t *testing.T) {
+		opt := defaultCSA2DecodeOpts()
+		opt.h, opt.d, opt.ropeDim, opt.win, opt.maxCache, opt.scale = 4, 64, 32, 16, 32, 1.0/math.Sqrt(64)
+		opt.cosSinDtype = "float32"
+		opt.useTensorScalarOps = true
+		half := opt.ropeDim / 2
+
+		b := newGQAGraphBuilder("deepseek_v41_tp_cross_barrier_cast")
+		q := b.input(opt.qDtype, 1, 1, opt.h, opt.d)
+		k := b.input(opt.kDtype, 1, 1, opt.d)
+		w0 := b.input(opt.weightDtype, opt.d)
+		w1 := b.input(opt.weightDtype, opt.d)
+		cosBF16 := b.input("bfloat16", 1, 1, half)
+		sinBF16 := b.input("bfloat16", 1, 1, half)
+		kv0 := b.input(opt.cacheDtype, 1, opt.maxCache, opt.d)
+		kv1 := b.input(opt.cacheDtype, 1, opt.maxCache, opt.d)
+		cachePos := b.input("int64", 1)
+		sink0 := b.input("float32", opt.h)
+		sink1 := b.input("float32", opt.h)
+
+		// Shared widening casts computed once before layer 0, separated from layer 1 by a TP all-reduce barrier.
+		cosF32 := b.op("aten._to_copy.default", testSlotMeta("float32", 1, 1, half), []*pb.OpArg{slotArg(cosBF16)},
+			&pb.NamedOpArg{Name: "dtype", Value: dtArg("float32")})
+		sinF32 := b.op("aten._to_copy.default", testSlotMeta("float32", 1, 1, half), []*pb.OpArg{slotArg(sinBF16)},
+			&pb.NamedOpArg{Name: "dtype", Value: dtArg("float32")})
+
+		q1, _ := buildCSA2DecodeBlock(b, csa2DecodeInputs{
+			q: q, k: k, kvNormWeight: w0, cos: cosF32, sin: sinF32, kvCache: kv0, cachePos: cachePos, attnSink: sink0,
+		}, opt)
+		q1Reduced := b.op(TPAllReduceSumOp, testSlotMeta(opt.qDtype, 1, 1, opt.h, opt.d), []*pb.OpArg{slotArg(q1)})
+		out, _ := buildCSA2DecodeBlock(b, csa2DecodeInputs{
+			q: q1Reduced, k: k, kvNormWeight: w1, cos: cosF32, sin: sinF32, kvCache: kv1, cachePos: cachePos, attnSink: sink1,
+		}, opt)
+		req := b.build(out)
+
+		got, _ := rewriteDefineFunctionForDevice(req, "cuda:0")
+		wantOps := []string{csa2DecodeAttentionWorkerOp, TPAllReduceSumOp, csa2DecodeAttentionWorkerOp}
+		if !slices.Equal(opNamesOf(got), wantOps) {
+			t.Fatalf("ops = %v, want %v", opNamesOf(got), wantOps)
+		}
+		for _, opIdx := range []int{0, 2} {
+			args := got.GetOps()[opIdx].GetArgs()
+			if args[3].GetValueSlot() != cosBF16 || args[4].GetValueSlot() != sinBF16 {
+				t.Fatalf("layer %d cos/sin = (%d, %d), want peeled bf16 (%d, %d)", opIdx/2, args[3].GetValueSlot(), args[4].GetValueSlot(), cosBF16, sinBF16)
 			}
 		}
 		if _, ok := newSSAGraph(got); !ok {
@@ -896,4 +976,227 @@ func TestRewriteCSA2DecodeAttention_FailClosedCases(t *testing.T) {
 			t.Fatalf("kv_norm_weight arg unexpectedly bypassed add.Scalar(1.0)")
 		}
 	})
+}
+
+type csa2DecodeParityProxy struct {
+	*Server
+	rules   []ssaRewriteRule
+	applied atomic.Uint32
+}
+
+func (p *csa2DecodeParityProxy) DefineFunction(ctx context.Context, req *pb.DefineFunctionRequest) (*pb.DefineFunctionResponse, error) {
+	rewritten, summary := rewriteDefineFunctionWithRuleSummary(req, p.rules)
+	for _, info := range summary {
+		if info.GetRule() == csa2DecodeAttentionRuleName {
+			p.applied.Add(info.GetAppliedCount())
+		}
+	}
+	return p.Server.DefineFunction(ctx, rewritten)
+}
+
+func countRewriteRule(summary []*pb.FunctionRewriteRuleInfo, name string) uint32 {
+	for _, info := range summary {
+		if info.GetRule() == name {
+			return info.GetAppliedCount()
+		}
+	}
+	return 0
+}
+
+func countWhileLoopBodyOp(req *pb.DefineFunctionRequest, opName string) int {
+	count := 0
+	for _, op := range req.GetOps() {
+		wl := op.GetWhileLoop()
+		if wl == nil {
+			continue
+		}
+		for _, bop := range wl.GetBody().GetOps() {
+			if bop.GetOp() == opName {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+func TestRewriteCSA2DecodeAttention_RealDeepSeekV41WhileLoop(t *testing.T) {
+	const checkImport = "import torch_vxpu, vxpu.remote_compile, vxpu.models.deepseek_v41, vxpu.models.generate"
+	traceDir := t.TempDir()
+	var plainSrv *Server
+	pyBin, pyPath, plainAddr := startRouterWithRealWorkerOptions(t, checkImport, "", traceDir, func(s *Server) {
+		plainSrv = s
+	})
+
+	// Expose a proxy endpoint backed by the same worker that forces the CSA2 decode
+	// rewrite chain so the real Python CPU worker executes vxpu.csa2_decode_attention.default
+	// via its registered reference kernel inside the WhileLoop.
+	var csa2Rules []ssaRewriteRule
+	for _, r := range activeRewriteRulesForDevice("cuda:0", defaultRewriteRules) {
+		if r.name == csa2AttentionRuleName || r.name == fusedQKRopeRuleName || r.name == csa2DecodeAttentionRuleName {
+			csa2Rules = append(csa2Rules, r)
+		}
+	}
+	parityProxy := &csa2DecodeParityProxy{Server: plainSrv, rules: csa2Rules}
+	fusedAddr := startTestGRPC(t, func(s *grpc.Server) {
+		pb.RegisterTensorWorkerServer(s, parityProxy)
+	}, grpc.MaxRecvMsgSize(workerMaxMsgSize), grpc.MaxSendMsgSize(workerMaxMsgSize))
+
+	const script = `
+import os, sys, torch, torch_vxpu
+from vxpu import remote_compile
+from vxpu.models import deepseek_v41, generate
+
+plain_addr, fused_addr = sys.argv[1], sys.argv[2]
+req_device = os.environ.get("VXPU_TEST_DEVICE", "cpu") or "cpu"
+torch.manual_seed(11)
+
+cfg = deepseek_v41.DeepSeekV41Config(
+    vocab_size=64,
+    hidden_size=32,
+    moe_intermediate_size=16,
+    num_hidden_layers=2,
+    num_attention_heads=8,
+    num_key_value_heads=1,
+    head_dim=32,
+    qk_rope_head_dim=8,
+    q_lora_rank=16,
+    o_lora_rank=16,
+    o_groups=4,
+    sliding_window=4,
+    compress_ratios=(0, 0),
+    kv_source_layer_ids=(),
+    index_source_layer_ids=(),
+    engram_layer_ids=(),
+    n_routed_experts=4,
+    n_shared_experts=1,
+    num_experts_per_tok=2,
+    hc_mult=2,
+    hc_sinkhorn_iters=4,
+    fp8_block_size=(16, 16),
+    dtype=torch.bfloat16,
+)
+base = deepseek_v41.DeepSeekV41ForCausalLM(cfg).to(dtype=torch.bfloat16).eval()
+state = {k: v.detach().clone() for k, v in base.state_dict().items()}
+prompt = torch.tensor([[3, 7, 11, 15]], dtype=torch.long)
+
+with torch.no_grad():
+    eager_cache = base.allocate_cache(1, 16)
+    eager_dec = generate.WhileLoopDecoder(base, eager_cache, max_new_tokens=4, eos_token_ids=())
+    eager_tokens = eager_dec(prompt, None, None)
+    eager_kv = [c.detach().clone() for c in eager_cache.window_kv_cache]
+
+def run_remote(addr):
+    torch.compiler.reset()
+    with torch_vxpu.connect(addr, device=req_device):
+        model = deepseek_v41.DeepSeekV41ForCausalLM(cfg).to(dtype=torch.bfloat16).eval()
+        model.load_state_dict(state)
+        rem = model.to("vxpu")
+        cache = rem.allocate_cache(1, 16)
+        dec = generate.WhileLoopDecoder(rem, cache, max_new_tokens=4, eos_token_ids=())
+        comp = torch.compile(dec, backend=remote_compile.make_backend(compile=False), fullgraph=True, dynamic=False)
+        with torch.no_grad():
+            tokens = comp(prompt.to("vxpu"), None, None).cpu()
+            kv = [c.cpu() for c in cache.window_kv_cache]
+        del comp, dec, cache, rem, model
+        return tokens, kv
+
+plain_tokens, plain_kv = run_remote(plain_addr)
+fused_tokens, fused_kv = run_remote(fused_addr)
+assert torch.equal(plain_tokens, eager_tokens), f"plain tokens {plain_tokens} != eager {eager_tokens}"
+assert torch.equal(fused_tokens, eager_tokens), f"fused tokens {fused_tokens} != eager {eager_tokens}"
+for idx, (ek, pk, fk) in enumerate(zip(eager_kv, plain_kv, fused_kv)):
+    assert torch.allclose(pk, ek, atol=1e-2, rtol=1e-2), f"layer {idx} plain kv diff={(pk - ek).abs().max().item()}"
+    assert torch.allclose(fk, ek, atol=1e-2, rtol=1e-2), f"layer {idx} fused kv diff={(fk - ek).abs().max().item()}"
+print(f"OK tokens={fused_tokens.tolist()}")
+`
+
+	cmd := exec.CommandContext(t.Context(), pyBin, "-c", script, plainAddr, fusedAddr)
+	cmd.Env = append(os.Environ(), "PYTHONPATH="+pyPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("DeepSeekV41 WhileLoop parity script failed: %v\nOutput:\n%s", err, string(out))
+	}
+	t.Logf("parity output: %s", strings.TrimSpace(string(out)))
+
+	const wantLayers = 2
+	if got := parityProxy.applied.Load(); got != wantLayers {
+		t.Fatalf("parity proxy applied %s %d times, want %d", csa2DecodeAttentionRuleName, got, wantLayers)
+	}
+
+	// Load the real live-traced pre-rewrite DefineFunctionRequest from traceDir
+	// and verify both single-GPU and TP=4 CUDA rewrite pipelines fire cleanly.
+	matches, err := filepath.Glob(filepath.Join(traceDir, "*.json"))
+	if err != nil || len(matches) == 0 {
+		t.Fatalf("expected trace artifacts in %s, got %v (err=%v)", traceDir, matches, err)
+	}
+	var liveReq *pb.DefineFunctionRequest
+	for _, path := range matches {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read trace %s: %v", path, err)
+		}
+		var art pb.FunctionTraceArtifact
+		if err := protojson.Unmarshal(raw, &art); err != nil {
+			t.Fatalf("unmarshal trace %s: %v", path, err)
+		}
+		before := art.GetPreRewrite()
+		if before == nil || !slices.ContainsFunc(before.GetOps(), func(op *pb.FunctionOp) bool { return op.GetWhileLoop() != nil }) {
+			continue
+		}
+		// Prefer the plain (un-rewritten) capture that has no vxpu.csa2_decode_attention.default yet.
+		if countWhileLoopBodyOp(before, csa2DecodeAttentionWorkerOp) == 0 {
+			liveReq = before
+			break
+		}
+	}
+	if liveReq == nil {
+		t.Fatalf("no pre-rewrite WhileLoop DefineFunctionRequest found in %s", traceDir)
+	}
+
+	assertFusedWhileLoop := func(label string, req *pb.DefineFunctionRequest, sum []*pb.FunctionRewriteRuleInfo) {
+		t.Helper()
+		if got := countRewriteRule(sum, csa2DecodeAttentionRuleName); got != wantLayers {
+			t.Fatalf("%s: %s count = %d, want %d (summary=%v)", label, csa2DecodeAttentionRuleName, got, wantLayers, sum)
+		}
+		if got := countWhileLoopBodyOp(req, csa2DecodeAttentionWorkerOp); got != wantLayers {
+			t.Fatalf("%s: WhileLoop body %s count = %d, want %d", label, csa2DecodeAttentionWorkerOp, got, wantLayers)
+		}
+		if got := countWhileLoopBodyOp(req, csa2AttentionWorkerOp); got != 0 {
+			t.Fatalf("%s: WhileLoop body still has %d unfused %s ops", label, got, csa2AttentionWorkerOp)
+		}
+		if got := countWhileLoopBodyOp(req, fusedQKRopeWorkerOp); got != 0 {
+			t.Fatalf("%s: WhileLoop body still has %d unfused %s ops", label, got, fusedQKRopeWorkerOp)
+		}
+	}
+
+	// 1. Single-GPU CUDA default pipeline (with fused_qk_rope registered).
+	singleGot, singleSum := rewriteDefineFunctionForDevice(liveReq, "cuda:0")
+	assertFusedWhileLoop("single-GPU(cuda:0)", singleGot, singleSum)
+
+	// 2. Single-GPU CUDA pipeline without fused_qk_rope.
+	var noRopeRules []ssaRewriteRule
+	for _, r := range activeRewriteRulesForDevice("cuda:0", defaultRewriteRules) {
+		if r.name != fusedQKRopeRuleName {
+			noRopeRules = append(noRopeRules, r)
+		}
+	}
+	noRopeGot, noRopeSum := rewriteDefineFunctionWithRuleSummary(liveReq, noRopeRules)
+	assertFusedWhileLoop("single-GPU(cuda:0, no fused_qk_rope)", noRopeGot, noRopeSum)
+
+	// 3. TP=4 sharded CUDA pipeline (pre-TP fusion -> ShardDefineFunctionTP(4) -> per-rank CUDA rewrites).
+	preReq := liveReq
+	if preRules := preTPFusionRules("cuda:0"); len(preRules) > 0 {
+		preReq, _ = rewriteDefineFunctionWithRuleSummary(liveReq, preRules)
+	}
+	tpPlan, err := ShardDefineFunctionTP(preReq, 4)
+	if err != nil {
+		t.Fatalf("ShardDefineFunctionTP(4): %v", err)
+	}
+	if tpPlan.ShardedBlocks == 0 {
+		t.Fatalf("ShardDefineFunctionTP(4) sharded 0 blocks on DeepSeekV41 WhileLoop graph")
+	}
+	for rank, rankReq := range tpPlan.RankRequests {
+		rankGot, rankSum := rewriteDefineFunctionForDevice(rankReq, "cuda:0")
+		assertFusedWhileLoop(fmt.Sprintf("TP=4 rank %d", rank), rankGot, rankSum)
+	}
 }

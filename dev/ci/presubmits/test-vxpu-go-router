@@ -34,6 +34,7 @@ run_vxpu_go_test ./pkg/router TestTensorWorker_WhileLoopSpeculativeDecode TestTe
 run_vxpu_go_test ./pkg/router TestTensorWorker_TorchAoQuantizationParity TestTensorWorker_TorchAoQuantizationParity
 run_vxpu_go_test ./pkg/router TestTensorWorker_LoRAFineTuningParity TestTensorWorker_LoRAFineTuningParity
 run_vxpu_go_test ./pkg/router "^TestRouterPagedKV_Qwen25Parity$" TestRouterPagedKV_Qwen25Parity
+run_vxpu_go_test ./pkg/router "^TestRewriteCSA2DecodeAttention_RealDeepSeekV41WhileLoop$" TestRewriteCSA2DecodeAttention_RealDeepSeekV41WhileLoop
 run_vxpu_go_test ./pkg/kernelplan "^TestSeparateDraftSpeculationOverGRPC$" TestSeparateDraftSpeculationOverGRPC
 run_vxpu_go_test ./pkg/kernelplan "^TestSpeculationExactnessThroughExecutor$" TestSpeculationExactnessThroughExecutor
 run_vxpu_go_test ./cmd/vxpu "^TestRouterSeparateDraftSpeculation_CPU$" TestRouterSeparateDraftSpeculation_CPU

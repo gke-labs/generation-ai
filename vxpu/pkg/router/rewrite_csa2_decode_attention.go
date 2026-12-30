@@ -134,6 +134,8 @@ func (m *csa2DecodeMatcher) canPeelCrossBarrier(p *ssaNode, src uint32) bool {
 		}
 		var mutDst uint32
 		switch {
+		case b.op.GetOp() == TPAllReduceSumOp || b.op.GetOp() == TPAllGatherOp:
+			continue
 		case b.op.GetOp() == csa2DecodeAttentionWorkerOp && len(b.op.GetArgs()) >= 6:
 			var ok bool
 			mutDst, ok = argSlot(b.op.GetArgs()[5])
@@ -438,8 +440,27 @@ func (m *csa2DecodeMatcher) matchFusedQKRopePair(
 }
 
 func (m *csa2DecodeMatcher) cosSinMatchesFused(fusedSlot, base3DSlot uint32, halfRope int64) bool {
-	if fusedSlot == base3DSlot {
-		return true
+	cur := fusedSlot
+	for range 8 {
+		if cur == base3DSlot {
+			return true
+		}
+		p := m.g.producer(cur)
+		if p == nil || !p.pure || len(p.outputs) != 1 {
+			break
+		}
+		if src, ok := parsePureCast(p.op); ok && sameValidShape(m.g.meta(src), m.g.meta(cur), false) &&
+			isSameOrWideningFPCast(m.g.meta(src).GetDtype(), m.g.meta(cur).GetDtype()) && m.canPeelCrossBarrier(p, src) {
+			m.recordAux(p)
+			cur = src
+			continue
+		}
+		if src, ok := m.g.matchTransparentStep(p.op, cur, peelAliases); ok && m.canPeelCrossBarrier(p, src) {
+			m.recordAux(p)
+			cur = src
+			continue
+		}
+		break
 	}
 	p := m.g.producer(base3DSlot)
 	dtype := m.g.meta(base3DSlot).GetDtype()
@@ -455,7 +476,7 @@ func (m *csa2DecodeMatcher) cosSinMatchesFused(fusedSlot, base3DSlot uint32, hal
 	} else {
 		src, ok = parseSimpleView(p.op)
 	}
-	return ok && src == fusedSlot && metaMatches(m.g.meta(src), []int64{1, halfRope}, dtype) && m.canPeelCrossBarrier(p, src)
+	return ok && src == cur && metaMatches(m.g.meta(src), []int64{1, halfRope}, dtype) && m.canPeelCrossBarrier(p, src)
 }
 
 func (m *csa2DecodeMatcher) matchQTailRope(qRotSlot uint32, outShape []int64, qDtype string, oRope tailRopeResult) (uint32, bool) {
@@ -980,9 +1001,17 @@ func (m *csa2DecodeMatcher) matchWinValidAndPos(validSlot, winPosFromRows, copyP
 	var wpGe, wpLe, cpHi uint32
 	found := false
 	for _, pair := range [2][2]uint32{{lhs, rhs}, {rhs, lhs}} {
-		geNode, gb, okG := m.bind(pair[0], "aten.ge.Scalar", "self", "other")
+		geNode := m.prod(pair[0])
 		leNode := m.prod(pair[1])
-		if !okG || !argIntEq(gb[1], 0) || leNode == nil ||
+		if geNode == nil || leNode == nil {
+			continue
+		}
+		geOp := geNode.op.GetOp()
+		if geOp != "aten.ge.Scalar" && geOp != "aten.ge.Tensor" {
+			continue
+		}
+		gb, okG := bindOp(geNode.op, geOp, 0, "self", "other")
+		if !okG || !argIntEq(gb[1], 0) ||
 			!metaMatches(m.g.meta(geNode.outputs[0]), []int64{1, windowSize}, "bool") ||
 			!metaMatches(m.g.meta(leNode.outputs[0]), []int64{1, windowSize}, "bool") {
 			continue
@@ -1069,10 +1098,19 @@ func (m *csa2DecodeMatcher) matchCachePosMinus(slot uint32, offset int64) (uint3
 	}
 	var src uint32
 	var ok bool
-	if sb, okS := bindOp(p.op, "aten.sub.Scalar", 0, "self", "other", "alpha"); okS && isAlphaOneOrNone(sb[2]) && argIntEq(sb[1], offset) {
-		src, ok = argSlot(sb[0])
-	} else if ab, okA := bindOp(p.op, "aten.add.Scalar", 0, "self", "other", "alpha"); okA && isAlphaOneOrNone(ab[2]) && argIntEq(ab[1], -offset) {
-		src, ok = argSlot(ab[0])
+	switch opName := p.op.GetOp(); opName {
+	case "aten.sub.Scalar", "aten.sub.Tensor":
+		if sb, okS := bindOp(p.op, opName, 0, "self", "other", "alpha"); okS && isAlphaOneOrNone(sb[2]) && argIntEq(sb[1], offset) {
+			src, ok = argSlot(sb[0])
+		}
+	case "aten.add.Scalar", "aten.add.Tensor":
+		if ab, okA := bindOp(p.op, opName, 0, "self", "other", "alpha"); okA && isAlphaOneOrNone(ab[2]) {
+			if argIntEq(ab[1], -offset) {
+				src, ok = argSlot(ab[0])
+			} else if opName == "aten.add.Tensor" && argIntEq(ab[0], -offset) {
+				src, ok = argSlot(ab[1])
+			}
+		}
 	}
 	if !ok {
 		return 0, false
@@ -1231,14 +1269,19 @@ func (m *csa2DecodeMatcher) matchKRMSNormVariance(rsqrtSlot uint32, b, d int64) 
 		return 0, 0, false
 	}
 	varEpsSlot, okVE := argSlot(rb[0])
-	addNode, ab, okAdd := m.bind(varEpsSlot, "aten.add.Scalar", "self", "other", "alpha")
-	if !okVE || !okAdd || !isAlphaOneOrNone(ab[2]) || !metaMatches(m.g.meta(varEpsSlot), varShape, "float32") {
+	if !okVE {
 		return 0, 0, false
 	}
-	meanSlot, okMS := argSlot(ab[0])
-	eps, okEps := argFiniteFloat(ab[1])
+	addNode := m.prod(varEpsSlot)
+	if addNode == nil {
+		return 0, 0, false
+	}
+	meanSlot, eps, okAdd := parseHCScalarOp(m.g, addNode, false, m.at, varShape)
+	if !okAdd || eps < 0 {
+		return 0, 0, false
+	}
 	meanNode, mb, okM := m.bind(meanSlot, "aten.mean.dim", "self", "dim", "keepdim", "dtype")
-	if !okMS || !okEps || eps < 0 || !okM || !metaMatches(m.g.meta(meanSlot), varShape, "float32") {
+	if !okM || !metaMatches(m.g.meta(meanSlot), varShape, "float32") {
 		return 0, 0, false
 	}
 	sqSlot, okSq := argSlot(mb[0])
