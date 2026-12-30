@@ -47,8 +47,17 @@ def _applies(plan: Any, hc: int = 0, **kwargs: Any) -> bool:
     return bool(hc <= HC_MIXES_MAX_HC and _base_applies(plan, **kwargs))
 
 
-def _select_proj_config(rows: int, mix_hc: int, k_dim: int) -> tuple[int, int, int, int]:
+def _select_proj_config(
+    rows: int | torch.SymInt, mix_hc: int, k_dim: int
+) -> tuple[int, int, int, int]:
     """Selects (bn, bk, split_k, num_warps) for the split-K projection and norm kernel."""
+    if type(rows) is not int:
+        # Avoid guarding on symbolic leading dims (e.g. dynamic prefill sequence lengths).
+        bn = 4 if mix_hc >= 16 else (2 if mix_hc >= 4 else 1)
+        bk = 512 if k_dim >= 512 else next_pow2(k_dim, minimum=16)
+        num_warps = 4 if bk >= 256 else 2
+        return bn, bk, 1, num_warps
+
     if rows <= 2 and k_dim >= 2048:
         # Small-batch decode: use 1 output row per CTA with split-K to maximize SM occupancy
         # (~192 CTAs for hc=4, mix_hc=24, split_k=8) while keeping stage-2 reduction compact.
@@ -96,9 +105,9 @@ def _run_hc_mixes(
     lead = x.shape[:-2]
     mix_hc = (2 + hc) * hc
     k_dim = hc * hidden_size
-    rows = x.numel() // k_dim
 
-    x2 = x.contiguous().reshape(rows, k_dim)
+    x2 = x.contiguous().reshape(-1, k_dim)
+    rows: int | torch.SymInt = x2.shape[0]
     w2 = hc_fn if hc_fn.is_contiguous() else hc_fn.contiguous()
     sc = hc_scale if hc_scale.is_contiguous() else hc_scale.contiguous()
     base = hc_base if hc_base.is_contiguous() else hc_base.contiguous()
@@ -107,56 +116,58 @@ def _run_hc_mixes(
     post = torch.empty((rows, hc), dtype=torch.float32, device=x.device)
     comb = torch.empty((rows, hc, hc), dtype=torch.float32, device=x.device)
 
-    if rows > 0:
-        bn, bk, split_k, proj_warps = _select_proj_config(rows, mix_hc, k_dim)
-        n_tiles = (mix_hc + bn - 1) // bn
-        k_chunk = (((k_dim + split_k - 1) // split_k + bk - 1) // bk) * bk
-        even_k = (k_dim % bk == 0) and (k_chunk % bk == 0)
-        even_n = mix_hc % bn == 0
-        hc_pad = next_pow2(hc, minimum=2)
-        sk_pad = next_pow2(split_k, minimum=1)
-        sinkhorn_warps = 1 if hc_pad <= 8 else 2
+    if type(rows) is int and rows == 0:
+        return pre.reshape((*lead, hc)), post.reshape((*lead, hc)), comb.reshape((*lead, hc, hc))
 
-        partial_mixes = torch.empty((rows, split_k, mix_hc), dtype=torch.float32, device=x.device)
-        partial_sq = torch.empty((rows, split_k), dtype=torch.float32, device=x.device)
+    bn, bk, split_k, proj_warps = _select_proj_config(rows, mix_hc, k_dim)
+    n_tiles = (mix_hc + bn - 1) // bn
+    k_chunk = (((k_dim + split_k - 1) // split_k + bk - 1) // bk) * bk
+    even_k = (k_dim % bk == 0) and (k_chunk % bk == 0)
+    even_n = mix_hc % bn == 0
+    hc_pad = next_pow2(hc, minimum=2)
+    sk_pad = next_pow2(split_k, minimum=1)
+    sinkhorn_warps = 1 if hc_pad <= 8 else 2
 
-        proj_kern: Any = wrap_triton(_proj_norm_kernel, traced=traced)
-        reduce_kern: Any = wrap_triton(_reduce_sinkhorn_kernel, traced=traced)
+    partial_mixes = torch.empty((rows, split_k, mix_hc), dtype=torch.float32, device=x.device)
+    partial_sq = torch.empty((rows, split_k), dtype=torch.float32, device=x.device)
 
-        with launch_device_context(x.device, traced=traced):
-            proj_kern[(rows, n_tiles, split_k)](
-                x2,
-                w2,
-                partial_mixes,
-                partial_sq,
-                k_dim,
-                mix_hc,
-                k_chunk,
-                SPLIT_K=split_k,
-                BN=bn,
-                BK=bk,
-                EVEN_K=even_k,
-                EVEN_N=even_n,
-                num_warps=proj_warps,
-            )
-            reduce_kern[(rows,)](
-                partial_mixes,
-                partial_sq,
-                sc,
-                base,
-                pre,
-                post,
-                comb,
-                k_dim,
-                float(norm_eps),
-                float(hc_eps),
-                HC=hc,
-                HC_PAD=hc_pad,
-                SPLIT_K=split_k,
-                SK_PAD=sk_pad,
-                ITERS=int(hc_sinkhorn_iters),
-                num_warps=sinkhorn_warps,
-            )
+    proj_kern: Any = wrap_triton(_proj_norm_kernel, traced=traced)
+    reduce_kern: Any = wrap_triton(_reduce_sinkhorn_kernel, traced=traced)
+
+    with launch_device_context(x.device, traced=traced):
+        proj_kern[(rows, n_tiles, split_k)](
+            x2,
+            w2,
+            partial_mixes,
+            partial_sq,
+            k_dim,
+            mix_hc,
+            k_chunk,
+            SPLIT_K=split_k,
+            BN=bn,
+            BK=bk,
+            EVEN_K=even_k,
+            EVEN_N=even_n,
+            num_warps=proj_warps,
+        )
+        reduce_kern[(rows,)](
+            partial_mixes,
+            partial_sq,
+            sc,
+            base,
+            pre,
+            post,
+            comb,
+            k_dim,
+            float(norm_eps),
+            float(hc_eps),
+            HC=hc,
+            HC_PAD=hc_pad,
+            SPLIT_K=split_k,
+            SK_PAD=sk_pad,
+            ITERS=int(hc_sinkhorn_iters),
+            num_warps=sinkhorn_warps,
+        )
 
     return pre.reshape((*lead, hc)), post.reshape((*lead, hc)), comb.reshape((*lead, hc, hc))
 

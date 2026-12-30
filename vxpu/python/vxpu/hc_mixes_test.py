@@ -252,6 +252,70 @@ class HCMixesCudaTest(unittest.TestCase):
         res = check.run_check("vxpu::hc_mixes", "gpu_triton", "1x1x4x5120 bfloat16", device="cuda", repeat=5)
         self.assertTrue(res.passed, check.line(res))
 
+    def test_dynamic_leading_dims_export_and_lower(self) -> None:
+        args = mixes_mod.inputs("1x4x4x5120 bfloat16", "cuda", seed=29)
+        x, hc_fn, hc_scale, hc_base, iters, norm_eps, hc_eps = args
+        ref_impl = next(i for i in plan.REGISTRY["vxpu::hc_mixes"] if i.name == "reference")
+
+        class _Mod(torch.nn.Module):
+            def forward(
+                self,
+                x_in: torch.Tensor,
+                fn_in: torch.Tensor,
+                sc_in: torch.Tensor,
+                bs_in: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                return cast(
+                    tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+                    ops.hc_mixes(x_in, fn_in, sc_in, bs_in, iters, norm_eps, hc_eps),
+                )
+
+        seq_dim = torch.export.Dim("seq", min=1, max=64)
+        dyn_shapes: dict[str, Any] = {
+            "x_in": {1: seq_dim},
+            "fn_in": None,
+            "sc_in": None,
+            "bs_in": None,
+        }
+        ep = torch.export.export(_Mod(), (x, hc_fn, hc_scale, hc_base), dynamic_shapes=dyn_shapes)
+        gm = ep.module()
+        lower.lower(gm, plan.Plan("cuda"))
+        targets = [str(n.target) for n in gm.graph.nodes]
+        self.assertTrue(any("vxpu_triton.hc_mixes" in t for t in targets))
+
+        # Re-export the lowered graph with the same dynamic sequence dimension to prove
+        # _run_hc_mixes does not specialize or add narrow guards on symbolic leading dims.
+        re_ep = torch.export.export(gm, (x, hc_fn, hc_scale, hc_base), dynamic_shapes=dyn_shapes)
+        re_gm = re_ep.module()
+
+        for seq in (1, 3, 4, 7, 16):
+            xs = torch.randn((1, seq, 4, 5120), device="cuda", dtype=torch.bfloat16)
+            got = cast(
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+                re_gm(xs, hc_fn, hc_scale, hc_base),
+            )
+            want = cast(
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+                ref_impl.fn(xs, hc_fn, hc_scale, hc_base, iters, norm_eps, hc_eps),
+            )
+            for g, w in zip(got, want):
+                self.assertEqual(g.shape, w.shape)
+                torch.testing.assert_close(g, w, atol=1e-4, rtol=1e-4)
+
+        compiled: Any = torch.compile(gm, dynamic=True, fullgraph=True)
+        for seq in (1, 3, 7, 16):
+            xs = torch.randn((1, seq, 4, 5120), device="cuda", dtype=torch.bfloat16)
+            got = cast(
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+                compiled(xs, hc_fn, hc_scale, hc_base),
+            )
+            want = cast(
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+                ref_impl.fn(xs, hc_fn, hc_scale, hc_base, iters, norm_eps, hc_eps),
+            )
+            for g, w in zip(got, want):
+                torch.testing.assert_close(g, w, atol=1e-4, rtol=1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

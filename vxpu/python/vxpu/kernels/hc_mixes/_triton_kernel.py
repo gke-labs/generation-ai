@@ -122,6 +122,29 @@ def hc_mixes_proj_norm_kernel(
 
 
 @triton.jit
+def _load_reduce_partial(
+    pm_row,
+    offs,
+    mask,
+    MIX_HC: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    SK_PAD: tl.constexpr,
+    UNMASKED: tl.constexpr,
+):
+    """Loads one slice from partial_mixes_ptr and reduces across SPLIT_K splits in float32."""
+    if SPLIT_K == 1:
+        if UNMASKED:
+            return tl.load(pm_row + offs).to(tl.float32)
+        return tl.load(pm_row + offs, mask=mask, other=0.0).to(tl.float32)
+    sk_offs = tl.arange(0, SK_PAD)
+    pm_sk = pm_row + sk_offs[:, None] * MIX_HC + offs[None, :]
+    if UNMASKED and (SPLIT_K == SK_PAD):
+        return tl.sum(tl.load(pm_sk).to(tl.float32), axis=0)
+    full_mask = (sk_offs < SPLIT_K)[:, None] & mask[None, :]
+    return tl.sum(tl.load(pm_sk, mask=full_mask, other=0.0).to(tl.float32), axis=0)
+
+
+@triton.jit
 def hc_mixes_reduce_sinkhorn_kernel(
     partial_mixes_ptr,
     partial_sq_ptr,
@@ -170,32 +193,8 @@ def hc_mixes_reduce_sinkhorn_kernel(
     r = tl.arange(0, HC_PAD)
     r_mask = r < HC
 
-    if SPLIT_K == 1:
-        if IS_POW2:
-            m_pre = tl.load(pm_row + r).to(tl.float32) * rsqrt
-            m_post = tl.load(pm_row + HC + r).to(tl.float32) * rsqrt
-        else:
-            m_pre = tl.load(pm_row + r, mask=r_mask, other=0.0).to(tl.float32) * rsqrt
-            m_post = tl.load(pm_row + HC + r, mask=r_mask, other=0.0).to(tl.float32) * rsqrt
-    else:
-        sk_offs = tl.arange(0, SK_PAD)
-        sk_mask = sk_offs < SPLIT_K
-        pm_sk = pm_row + sk_offs[:, None] * MIX_HC
-        if IS_POW2 and (SPLIT_K == SK_PAD):
-            m_pre = tl.sum(tl.load(pm_sk + r[None, :]).to(tl.float32), axis=0) * rsqrt
-            m_post = tl.sum(tl.load(pm_sk + HC + r[None, :]).to(tl.float32), axis=0) * rsqrt
-        else:
-            mask_1d = sk_mask[:, None] & r_mask[None, :]
-            m_pre = (
-                tl.sum(tl.load(pm_sk + r[None, :], mask=mask_1d, other=0.0).to(tl.float32), axis=0)
-                * rsqrt
-            )
-            m_post = (
-                tl.sum(
-                    tl.load(pm_sk + HC + r[None, :], mask=mask_1d, other=0.0).to(tl.float32), axis=0
-                )
-                * rsqrt
-            )
+    m_pre = _load_reduce_partial(pm_row, r, r_mask, MIX_HC, SPLIT_K, SK_PAD, IS_POW2) * rsqrt
+    m_post = _load_reduce_partial(pm_row, HC + r, r_mask, MIX_HC, SPLIT_K, SK_PAD, IS_POW2) * rsqrt
 
     if IS_POW2:
         b_pre = tl.load(base_ptr + r).to(tl.float32)
@@ -220,29 +219,9 @@ def hc_mixes_reduce_sinkhorn_kernel(
     c_flat_mask = (ci < HC) & (cj < HC)
     c_offs = 2 * HC + ci * HC + cj
 
-    if SPLIT_K == 1:
-        if IS_POW2:
-            m_comb = tl.load(pm_row + c_offs).to(tl.float32) * rsqrt
-        else:
-            m_comb = tl.load(pm_row + c_offs, mask=c_flat_mask, other=0.0).to(tl.float32) * rsqrt
-    else:
-        sk_offs = tl.arange(0, SK_PAD)
-        sk_mask = sk_offs < SPLIT_K
-        pm_sk = pm_row + sk_offs[:, None] * MIX_HC
-        if IS_POW2 and (SPLIT_K == SK_PAD):
-            m_comb = tl.sum(tl.load(pm_sk + c_offs[None, :]).to(tl.float32), axis=0) * rsqrt
-        else:
-            m_comb = (
-                tl.sum(
-                    tl.load(
-                        pm_sk + c_offs[None, :],
-                        mask=sk_mask[:, None] & c_flat_mask[None, :],
-                        other=0.0,
-                    ).to(tl.float32),
-                    axis=0,
-                )
-                * rsqrt
-            )
+    m_comb = (
+        _load_reduce_partial(pm_row, c_offs, c_flat_mask, MIX_HC, SPLIT_K, SK_PAD, IS_POW2) * rsqrt
+    )
 
     ij = r[:, None] * HC + r[None, :]
     if IS_POW2:
