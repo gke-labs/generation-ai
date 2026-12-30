@@ -264,6 +264,42 @@ func TestSSAGraph_MutationBarrierAndAliasingSafety(t *testing.T) {
 		}
 	})
 
+	t.Run("pure rewrites batch past maxRewritePasses in a single pass", func(t *testing.T) {
+		const numLayers = maxRewritePasses + 4
+		idx := slices.IndexFunc(defaultRewriteRules, func(r ssaRewriteRule) bool { return r.name == fusedAddRMSNormRuleName })
+		if idx < 0 {
+			t.Fatalf("missing built-in rule %q", fusedAddRMSNormRuleName)
+		}
+		fusedRule := defaultRewriteRules[idx]
+		req := &pb.DefineFunctionRequest{
+			NumInputs: 3,
+			SlotMeta:  []*pb.SlotMeta{m, m, testSlotMeta("bfloat16", 4)},
+		}
+		cur := uint32(0)
+		for range numLayers {
+			addSlot := uint32(len(req.SlotMeta))
+			req.Ops = append(req.Ops, &pb.FunctionOp{Op: "aten.add.Tensor", Args: []*pb.OpArg{slotArg(cur), slotArg(1)}})
+			req.SlotMeta = append(req.SlotMeta, m)
+			normSlot := uint32(len(req.SlotMeta))
+			req.Ops = append(req.Ops, rmsNormOp(addSlot, 2, 1e-6))
+			req.SlotMeta = append(req.SlotMeta, m)
+			cur = normSlot
+		}
+		req.OutputSlots = []uint32{cur}
+
+		g, ok := newSSAGraph(req)
+		if !ok {
+			t.Fatalf("newSSAGraph failed")
+		}
+		if pass1 := collectPassRewrites(g, []ssaRewriteRule{fusedRule}); len(pass1) != numLayers {
+			t.Fatalf("collectPassRewrites batched %d pure rewrites, want %d in one pass", len(pass1), numLayers)
+		}
+		got, count := rewriteDefineFunctionWithRules(req, []ssaRewriteRule{fusedRule})
+		if count != numLayers || len(got.GetOps()) != numLayers {
+			t.Fatalf("got count=%d ops=%d, want %d", count, len(got.GetOps()), numLayers)
+		}
+	})
+
 	t.Run("enforces aliasing safety on view, copy-capable, and transitive views", func(t *testing.T) {
 		aliasToClone := []ssaRewriteRule{unaryReplaceRule("aten.alias.default", "aten.clone.default")}
 		escaped := &pb.DefineFunctionRequest{

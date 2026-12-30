@@ -1021,6 +1021,7 @@ func TestRegisterRewriteRule(t *testing.T) {
 			moeRouterTopKRuleName,
 			moeTopKSoftmaxRuleName,
 			tpAllGatherArgmaxRuleName,
+			csa2DecodeAttentionRuleName,
 			horizontalFP8RuleName,
 			horizontalMMRuleName,
 			bf16MatvecRuleName,
@@ -1031,6 +1032,9 @@ func TestRegisterRewriteRule(t *testing.T) {
 		}
 		if !slices.Equal(gotNames, wantNames) {
 			t.Fatalf("defaultRewriteRules = %v, want %v", gotNames, wantNames)
+		}
+		if isPureOp(&pb.FunctionOp{Op: csa2DecodeAttentionWorkerOp}) {
+			t.Fatalf("expected mutating op %q not to be marked pure", csa2DecodeAttentionWorkerOp)
 		}
 		for _, op := range []string{
 			bf16IndexedMatvecWorkerOp,

@@ -276,6 +276,12 @@ var (
 		"memory_format": true,
 		"non_blocking":  true,
 	}
+
+	// freshOutputImpureOps lists mutating ops whose return tensor is always a
+	// fresh allocation independent of their mutated input storage.
+	freshOutputImpureOps = map[string]bool{
+		csa2DecodeAttentionWorkerOp: true,
+	}
 )
 
 type ssaRewriteRule struct {
@@ -362,6 +368,8 @@ type ssaRewrite struct {
 	anchor *ssaNode
 	// matched lists existing nodes examined by the rule for barrier checks.
 	matched []*ssaNode
+	// replacedImpure lists impure barrier nodes whose side effects are subsumed by ops and must be removed.
+	replacedImpure []*ssaNode
 	// ops lists replacement ops inserted in order before anchor.
 	ops []ssaNewOp
 	// replacements records slot redirections in deterministic order.
@@ -858,8 +866,28 @@ func (g *ssaGraph) validateRewrite(rw *ssaRewrite) bool {
 		return false
 	}
 	epoch := rw.anchor.barrierEpoch
-	if slices.ContainsFunc(rw.matched, func(m *ssaNode) bool { return m == nil || !m.pure || m.barrierEpoch != epoch }) {
-		return false
+	var replacedImp *ssaNode
+	if len(rw.replacedImpure) == 0 {
+		if slices.ContainsFunc(rw.matched, func(m *ssaNode) bool { return m == nil || !m.pure || m.barrierEpoch != epoch }) {
+			return false
+		}
+	} else {
+		if len(rw.replacedImpure) != 1 || len(rw.ops) == 0 {
+			return false
+		}
+		replacedImp = rw.replacedImpure[0]
+		if replacedImp == nil || replacedImp.pure || replacedImp.idx >= rw.anchor.idx || replacedImp.barrierEpoch != epoch-1 {
+			return false
+		}
+		if slices.ContainsFunc(replacedImp.outputs, g.isGraphOutput) {
+			return false
+		}
+		prevEpoch := replacedImp.barrierEpoch - 1
+		if slices.ContainsFunc(rw.matched, func(m *ssaNode) bool {
+			return m == nil || !m.pure || (m.barrierEpoch != epoch && m.barrierEpoch != prevEpoch)
+		}) {
+			return false
+		}
 	}
 	existingSlots, maxProv := uint32(len(g.slots)), uint32(len(g.req.GetProvenance().GetEntries()))
 	rw.extReads = rw.extReads[:0]
@@ -873,7 +901,7 @@ func (g *ssaGraph) validateRewrite(rw *ssaRewrite) bool {
 		}
 		for _, in := range inputs {
 			if in < existingSlots {
-				if rw.replaceIndex(in) >= 0 || !g.definedBefore(in, rw.anchor) {
+				if rw.replaceIndex(in) >= 0 || !g.definedBefore(in, rw.anchor) || (replacedImp != nil && g.producer(in) == replacedImp) {
 					return false
 				}
 				if !slices.Contains(rw.extReads, in) {
@@ -948,7 +976,13 @@ func (rw *ssaRewrite) isIsolatedFreshSlot(slot, existingSlots uint32) bool {
 			return false
 		}
 		op := rw.opDefining(cur)
-		if op == nil || !isPureOp(op) {
+		if op == nil {
+			return false
+		}
+		if freshOutputImpureOps[op.GetOp()] {
+			return true
+		}
+		if !isPureOp(op) {
 			return false
 		}
 		if !isMayAliasOp(op) {
@@ -1325,10 +1359,23 @@ func scanWhileLoopAliases(wl *pb.WhileLoopOp, curSlot uint32, alias map[uint32]u
 	return true
 }
 
+func rewriteNodeSpan(rw *ssaRewrite) [2]int {
+	lo, hi := rw.anchor.idx, rw.anchor.idx
+	for _, m := range rw.matched {
+		lo, hi = min(lo, m.idx), max(hi, m.idx)
+	}
+	for _, imp := range rw.replacedImpure {
+		lo, hi = min(lo, imp.idx), max(hi, imp.idx)
+	}
+	return [2]int{lo, hi}
+}
+
 func collectPassRewrites(g *ssaGraph, rules []ssaRewriteRule) []*ssaRewrite {
 	existingSlots := uint32(len(g.slots))
-	claimedAnchor, state := make(map[int]bool), make(map[uint32]slotPassState)
+	claimedAnchor, claimedImpure, state := make(map[int]bool), make(map[int]bool), make(map[uint32]slotPassState)
 	var applied []*ssaRewrite
+	var impurePass bool
+	var impureSpans [][2]int
 	for i := range rules {
 		rule := &rules[i]
 		for nIdx := range g.nodes {
@@ -1340,15 +1387,35 @@ func collectPassRewrites(g *ssaGraph, rules []ssaRewriteRule) []*ssaRewrite {
 			if !g.validateRewrite(rw) || claimedAnchor[rw.anchor.idx] {
 				continue
 			}
-			hasImpure := slices.ContainsFunc(rw.ops, func(o ssaNewOp) bool { return !isPureOp(o.op) })
-			if (hasImpure && len(applied) > 0) || !tryAcceptPassRewrite(g, rw, existingSlots, state) {
+			hasImpure := len(rw.replacedImpure) > 0 || slices.ContainsFunc(rw.ops, func(o ssaNewOp) bool { return !isPureOp(o.op) })
+			if len(applied) > 0 && (hasImpure != impurePass || (hasImpure && len(rw.replacedImpure) == 0)) {
+				continue
+			}
+			var span [2]int
+			if len(rw.replacedImpure) > 0 {
+				if slices.ContainsFunc(rw.replacedImpure, func(imp *ssaNode) bool { return claimedImpure[imp.idx] }) {
+					continue
+				}
+				span = rewriteNodeSpan(rw)
+				if slices.ContainsFunc(impureSpans, func(s [2]int) bool { return !(span[1] < s[0] || s[1] < span[0]) }) {
+					continue
+				}
+			}
+			if !tryAcceptPassRewrite(g, rw, existingSlots, state) {
 				continue
 			}
 			rw.ruleIdx = i
 			claimedAnchor[rw.anchor.idx] = true
+			for _, imp := range rw.replacedImpure {
+				claimedImpure[imp.idx] = true
+			}
 			applied = append(applied, rw)
 			if hasImpure {
-				return applied
+				impurePass = true
+				if len(rw.replacedImpure) == 0 {
+					return applied
+				}
+				impureSpans = append(impureSpans, span)
 			}
 		}
 	}
@@ -1413,6 +1480,11 @@ func rebuildGraph(g *ssaGraph, applied []*ssaRewrite) (*pb.DefineFunctionRequest
 		}
 	}
 	dead := pruneDeadNodes(g, applied, redirect, extraUses)
+	for _, rw := range applied {
+		if slices.ContainsFunc(rw.replacedImpure, func(imp *ssaNode) bool { return !dead[imp.idx] }) {
+			return nil, false
+		}
+	}
 	slotMap, slotDefined := make([]uint32, totalSlots), make([]bool, totalSlots)
 	newMeta := make([]*pb.SlotMeta, 0, len(g.slots))
 	for i := range int(g.numInputs) {
@@ -1502,6 +1574,7 @@ func emitRebuiltOps(
 
 func pruneDeadNodes(g *ssaGraph, applied []*ssaRewrite, redirect map[uint32]uint32, extraUses map[uint32]int) []bool {
 	dead := make([]bool, len(g.nodes))
+	replacedImpure := make(map[int]bool)
 	var worklist []int
 	for _, rw := range applied {
 		for _, r := range rw.replacements {
@@ -1512,11 +1585,15 @@ func pruneDeadNodes(g *ssaGraph, applied []*ssaRewrite, redirect map[uint32]uint
 		for _, m := range rw.matched {
 			worklist = append(worklist, m.idx)
 		}
+		for _, imp := range rw.replacedImpure {
+			replacedImpure[imp.idx] = true
+			worklist = append(worklist, imp.idx)
+		}
 	}
 	for len(worklist) > 0 {
 		idx := worklist[len(worklist)-1]
 		worklist = worklist[:len(worklist)-1]
-		if dead[idx] || !g.nodes[idx].pure || slices.ContainsFunc(g.nodes[idx].outputs, func(out uint32) bool {
+		if dead[idx] || (!g.nodes[idx].pure && !replacedImpure[idx]) || slices.ContainsFunc(g.nodes[idx].outputs, func(out uint32) bool {
 			if _, replaced := redirect[out]; replaced {
 				return false
 			}
