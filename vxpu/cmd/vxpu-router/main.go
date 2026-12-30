@@ -89,6 +89,8 @@ type routerOptions struct {
 	FunctionTraceDir string `desc:"optional directory where DefineFunction opstreams and observed session stats are captured as protojson; empty disables capture (default: VXPU_FUNCTION_TRACE_DIR)"`
 	// PagedKVPageSize is the optional KV cache page size in tokens that enables opt-in paged KV rewriting on DefineFunction graphs.
 	PagedKVPageSize int64 `desc:"optional KV cache page size in tokens to enable opt-in paged KV rewriting; 0 disables paged KV (default: VXPU_PAGED_KV_PAGE_SIZE)"`
+	// RecipeFile is the optional JSON file containing verified optimization recipes replayed during DefineFunction.
+	RecipeFile string `desc:"optional JSON file containing verified optimization recipes to replay during DefineFunction; empty disables recipe replay (default: VXPU_RECIPE_FILE)"`
 
 	machines.HardwarePricingOptions
 }
@@ -161,6 +163,7 @@ func parseRouterOptions(flagSet *flag.FlagSet, args []string, lookupEnv func(str
 	opts.AgentMountMode = strings.TrimSpace(opts.AgentMountMode)
 	opts.Agent = strings.TrimSpace(opts.Agent)
 	opts.FunctionTraceDir = strings.TrimSpace(opts.FunctionTraceDir)
+	opts.RecipeFile = strings.TrimSpace(opts.RecipeFile)
 	mode, err := router.ParseAgentMountMode(opts.AgentMountMode)
 	if err != nil {
 		return routerOptions{}, machines.PricingOptions{}, err
@@ -209,8 +212,23 @@ func resolveNamespace(flagNamespace string) string {
 	return string(nsBytes)
 }
 
+func loadOptimizationRecipeStore(path string) (*router.OptimizationRecipeStore, error) {
+	if path == "" {
+		return nil, nil
+	}
+	store := router.NewOptimizationRecipeStore()
+	if err := store.LoadJSON(path); err != nil {
+		return nil, fmt.Errorf("loading optimization recipes from %q: %w", path, err)
+	}
+	return store, nil
+}
+
 func run(ctx context.Context) error {
 	opts, pricingOpts, err := parseRouterOptions(flag.CommandLine, os.Args[1:], os.LookupEnv)
+	if err != nil {
+		return err
+	}
+	recipeStore, err := loadOptimizationRecipeStore(opts.RecipeFile)
 	if err != nil {
 		return err
 	}
@@ -288,6 +306,9 @@ func run(ctx context.Context) error {
 	}
 	if opts.PagedKVPageSize > 0 {
 		srv.UsePagedKVPageSize(opts.PagedKVPageSize)
+	}
+	if recipeStore != nil {
+		srv.UseOptimizationRecipeStore(recipeStore)
 	}
 	srv.UseAgentCredentials(agentCreds)
 	if dynamicClient != nil {
@@ -372,7 +393,7 @@ func run(ctx context.Context) error {
 	log.Info("Starting vxpu-router gRPC server", "port", opts.Port, "namespace", namespace,
 		"runtimeImage", runtimeImage, "fallbackRuntimeImage", opts.FallbackRuntimeImage, "agentImage", opts.AgentImage, "agentMountMode", opts.AgentMountMode,
 		"accelerator", opts.Accelerator, "localAgent", opts.Agent, "externalExecutors", opts.ExternalExecutor, "agentMTLS", agentCreds != nil,
-		"functionTraceDir", opts.FunctionTraceDir)
+		"functionTraceDir", opts.FunctionTraceDir, "recipeFile", opts.RecipeFile)
 	if err := s.Serve(lis); err != nil {
 		return fmt.Errorf("failed to serve: %w", err)
 	}

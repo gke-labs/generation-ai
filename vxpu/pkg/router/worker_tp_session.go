@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -66,6 +67,7 @@ type TPSessionGroup struct {
 
 	mu               sync.Mutex
 	speculativeLoops *speculativeLoopController
+	recipeStore      *atomic.Pointer[OptimizationRecipeStore]
 	tensorHandles    map[uint64][]uint64
 	functions        map[uint64]*tpFunction
 	closed           bool
@@ -111,6 +113,16 @@ func (g *TPSessionGroup) speculativeController() *speculativeLoopController {
 	return ctrl
 }
 
+func (g *TPSessionGroup) currentRecipeStore() *OptimizationRecipeStore {
+	g.mu.Lock()
+	storePtr := g.recipeStore
+	g.mu.Unlock()
+	if storePtr == nil {
+		return nil
+	}
+	return storePtr.Load()
+}
+
 // chooseSpeculativeFields chooses a single (depth, drafter) pair from ctrl so
 // all ranks in a TP group execute the exact same speculation plan in lockstep.
 func chooseSpeculativeFields(
@@ -148,6 +160,7 @@ func (s *Server) RegisterTPSession(group *TPSessionGroup) error {
 	}
 	group.mu.Lock()
 	group.speculativeLoops = &s.speculativeLoops
+	group.recipeStore = &s.recipeStore
 	group.mu.Unlock()
 	s.tpSessions.Put(group.sessionID, group)
 	return nil
@@ -466,13 +479,17 @@ func (g *TPSessionGroup) DefineFunction(ctx context.Context, req *pb.DefineFunct
 	} else {
 		rankReqs = plan.RankRequests
 	}
+	recipeStore := g.currentRecipeStore()
 	for r, rs := range g.ranks {
 		rankReqs[r].SessionId, rankReqs[r].BoundInputHandles = rs.SessionID, boundByRank[r]
-		rewritten, rewrites := rewriteDefineFunctionForDevice(rankReqs[r], g.device)
+		rewritten, rewrites, usedRecipe := applyStoredOptimizationRecipe(ctx, recipeStore, g.sessionID, rankReqs[r], g.device, r == 0)
+		if !usedRecipe {
+			rewritten, rewrites = rewriteDefineFunctionForDevice(rankReqs[r], g.device)
+		}
 		if len(rewrites) > 0 {
 			rankReqs[r] = rewritten
 		}
-		if r == 0 && (len(preRewrites) > 0 || len(rewrites) > 0) {
+		if r == 0 && !usedRecipe && (len(preRewrites) > 0 || len(rewrites) > 0) {
 			log.V(1).Info("Fused TP DefineFunction op graph", "session_id", g.sessionID, "device", g.device, "name", req.GetName(), "world_size", len(g.ranks), "fused_ops", countRewrites(preRewrites)+countRewrites(rewrites))
 		}
 	}

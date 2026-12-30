@@ -17,6 +17,7 @@ package router
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"k8s.io/klog/v2"
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 	"github.com/gke-labs/generation-ai/vxpu/pkg/collections"
@@ -250,4 +253,47 @@ func (s *OptimizationRecipeStore) LoadJSON(path string) error {
 		s.entries.Put(k, v)
 	}
 	return nil
+}
+
+// applyStoredOptimizationRecipe replays a stored recipe matching req and device
+// when store contains one. It fails closed and returns applied=false if store
+// is nil, no entry matches, or verification/replay fails.
+func applyStoredOptimizationRecipe(
+	ctx context.Context, store *OptimizationRecipeStore, sessionID string,
+	req *pb.DefineFunctionRequest, device string, logApplied bool,
+) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo, bool) {
+	if store == nil {
+		return nil, nil, false
+	}
+	fp := functionGraphSignature(req)
+	if fp == "" {
+		return nil, nil, false
+	}
+	recipe, ok := store.Get(fp, device)
+	if !ok {
+		return nil, nil, false
+	}
+	rewritten, summary, err := ApplyOptimizationRecipe(req, device, recipe)
+	if err != nil {
+		klog.FromContext(ctx).Error(
+			err,
+			"Optimization recipe replay failed; falling back to default DefineFunction rewrites",
+			"session_id", sessionID,
+			"device", device,
+			"name", req.GetName(),
+			"graph_fingerprint", fp,
+		)
+		return nil, nil, false
+	}
+	if logApplied {
+		klog.FromContext(ctx).V(1).Info(
+			"Applied stored optimization recipe to DefineFunction op graph",
+			"session_id", sessionID,
+			"device", device,
+			"name", req.GetName(),
+			"graph_fingerprint", fp,
+			"applied_ops", countRewrites(summary),
+		)
+	}
+	return rewritten, summary, true
 }

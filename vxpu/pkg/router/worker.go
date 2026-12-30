@@ -1145,21 +1145,29 @@ func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionReque
 			"reason", reason,
 		)
 	} else {
-		var rewritten *pb.DefineFunctionRequest
-		hbmBudget, hostRAMBudget := s.resolveAcceleratorMemoryBytes(rs), s.resolveHostMemoryBytes(rs)
-		if pageSize := s.pagedKVPageSize.Load(); pageSize > 0 {
-			rewritten, rewrites, pagedPlan = rewriteDefineFunctionWithPagedKV(fwd, rs.device, activeRewriteRulesForDevice(rs.device, defaultRewriteRules), pageSize, hbmBudget, hostRAMBudget)
-		} else {
-			rewritten, rewrites = rewriteDefineFunctionForDevice(fwd, rs.device, hbmBudget, hostRAMBudget)
+		var (
+			rewritten  *pb.DefineFunctionRequest
+			usedRecipe bool
+		)
+		rewritten, rewrites, usedRecipe = applyStoredOptimizationRecipe(ctx, s.recipeStore.Load(), sessionID, fwd, rs.device, true)
+		if !usedRecipe {
+			hbmBudget, hostRAMBudget := s.resolveAcceleratorMemoryBytes(rs), s.resolveHostMemoryBytes(rs)
+			if pageSize := s.pagedKVPageSize.Load(); pageSize > 0 {
+				rewritten, rewrites, pagedPlan = rewriteDefineFunctionWithPagedKV(fwd, rs.device, activeRewriteRulesForDevice(rs.device, defaultRewriteRules), pageSize, hbmBudget, hostRAMBudget)
+			} else {
+				rewritten, rewrites = rewriteDefineFunctionForDevice(fwd, rs.device, hbmBudget, hostRAMBudget)
+			}
 		}
 		if len(rewrites) > 0 {
-			klog.FromContext(ctx).V(1).Info(
-				"Fused DefineFunction op graph",
-				"session_id", sessionID,
-				"device", rs.device,
-				"name", fwd.GetName(),
-				"fused_ops", countRewrites(rewrites),
-			)
+			if !usedRecipe {
+				klog.FromContext(ctx).V(1).Info(
+					"Fused DefineFunction op graph",
+					"session_id", sessionID,
+					"device", rs.device,
+					"name", fwd.GetName(),
+					"fused_ops", countRewrites(rewrites),
+				)
+			}
 			fwd = rewritten
 			planVariant = planVariantRewritten
 		}
