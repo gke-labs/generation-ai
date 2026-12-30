@@ -85,6 +85,7 @@ func TestExampleNotebooksStructureClearedOutputsAndPythonSyntax(t *testing.T) {
 	for _, required := range []string{
 		"rl-grpo/pure-qwen25-grpo-on-vxpu.ipynb",
 		"rl-grpo/trl-grpo-on-vxpu.ipynb",
+		"sticky-experts/sticky_experts.ipynb",
 	} {
 		if !slices.Contains(notebooks, required) {
 			t.Fatalf("expected %s in discovered notebooks %v", required, notebooks)
