@@ -25,31 +25,18 @@ import torch
 import torch.nn.functional as F
 
 from ..kernels._triton_util import (
-    load_triton_kernel, next_pow2, register_triton_op, require_cuda_triton, wrap_triton,
+    load_triton_kernel, register_triton_op, require_cuda_triton, wrap_triton,
 )
 from ..kernels.fp8_block_linear import (
     DEFAULT_BLOCK_K, DEFAULT_BLOCK_N, inputs, validate_fp8_block_linear_args,
 )
+from ..kernels.fp8_block_linear.gpu_triton import select_matvec_tiles
 
 _matvec_kernel: Any = load_triton_kernel(
     "vxpu.kernels.fp8_block_linear", "fp8_block_matvec_kernel"
 )
 _TRITON_KERNEL_RE = re.compile(r"async_compile\.triton\('([^']+)'")
 _VXPU_EXTERN_RE = re.compile(r"torch\.ops\.vxpu\.fp8_block_linear\.default\(")
-
-
-def _select_b1_tiles(N: int, K: int, block_n: int, block_k: int) -> tuple[int, int, int, int, int]:
-    """Selects (BN, BK, BK_TAIL, num_warps, scale_mode) for b=1 FP8 matvec."""
-    bk = 512 if K >= 512 else min(512, next_pow2(K, minimum=16))
-    scale_mode = 1 if block_k % bk == 0 else (0 if block_k >= 16 and bk % block_k == 0 else 2)
-    rem = K % bk
-    bk_tail = 0
-    if scale_mode == 0 and 0 < rem <= bk // 2:
-        cand = next_pow2(rem, minimum=max(16, block_k))
-        if cand < bk and cand % block_k == 0:
-            bk_tail = cand
-    bn = 4 if (N <= 1536 or (block_n % 8 != 0 and block_n % 4 == 0)) else 8
-    return bn, bk, bk_tail, (2 if scale_mode != 2 else 4), scale_mode
 
 
 def validate_b1_input(x: torch.Tensor, K: int) -> torch.Tensor:
@@ -74,15 +61,14 @@ def _fp8_block_matvec_op(
     sc_c = weight_scale_inv if weight_scale_inv.is_contiguous() else weight_scale_inv.contiguous()
     bias_arg = sc_c if bias is None else (bias if bias.is_contiguous() else bias.contiguous())
     y = torch.empty((1, N), dtype=x.dtype, device=x.device)
-    bn, bk, bk_tail, num_warps, scale_mode = _select_b1_tiles(N, K, block_n, block_k)
-    rem = K % bk
+    bn, bk, _, num_warps, scale_mode, _ = select_matvec_tiles(1, N, K, block_n, block_k)
     kernel: Any = wrap_triton(_matvec_kernel, traced=True)
     kernel[((N + bn - 1) // bn,)](
         x2, w_c, sc_c, bias_arg, y, 1, N, K, int(sc_c.shape[1]),
-        BLOCK_N_SCALE=block_n, BLOCK_K_SCALE=block_k, BN=bn, BK=bk, BK_TAIL=bk_tail,
+        BLOCK_N_SCALE=block_n, BLOCK_K_SCALE=block_k, BN=bn, BK=bk,
         SCALE_MODE=scale_mode, UNIFORM_N_SCALE=(block_n % bn == 0),
-        EVEN_K=(rem == 0), EVEN_TAIL=(bk_tail > 0 and rem == bk_tail),
-        EVEN_N=(N % bn == 0), HAS_BIAS=(bias is not None), num_warps=num_warps, num_stages=2,
+        EVEN_K=(K % bk == 0), EVEN_N=(N % bn == 0),
+        HAS_BIAS=(bias is not None), num_warps=num_warps, num_stages=2,
     )
     return y if x.ndim == 2 else y.reshape(tuple(x.shape[:-1]) + (N,))
 
