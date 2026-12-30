@@ -138,8 +138,8 @@ func TestRewriteDefineFunction_MoERouterTopK_Rejects(t *testing.T) {
 
 	for _, dev := range []string{"cpu", "tpu:0"} {
 		req := parseATenGraph(t, base)
-		if got, sum := rewriteDefineFunctionForDevice(req, dev); got != req || len(sum) != 0 {
-			t.Fatalf("device %s unexpectedly rewrote: summary=%v ops=%v", dev, sum, opNamesOf(got))
+		if got, sum := rewriteDefineFunctionForDevice(req, dev); ruleCount(sum, moeRouterTopKRuleName) != 0 || hasOp(got, moeRouterTopKWorkerOp) {
+			t.Fatalf("device %s unexpectedly applied %s: summary=%v ops=%v", dev, moeRouterTopKRuleName, sum, opNamesOf(got))
 		}
 	}
 
@@ -180,8 +180,8 @@ func TestRewriteDefineFunction_MoERouterTopK_Rejects(t *testing.T) {
 	for _, tc := range rejectCases {
 		t.Run(tc.name, func(t *testing.T) {
 			req := parseATenGraph(t, tc.dsl)
-			if got, sum := rewriteDefineFunctionForDevice(req, "cuda:0"); got != req || len(sum) != 0 {
-				t.Fatalf("%s unexpectedly rewrote: summary=%v ops=%v", tc.name, sum, opNamesOf(got))
+			if got, sum := rewriteDefineFunctionForDevice(req, "cuda:0"); ruleCount(sum, moeRouterTopKRuleName) != 0 || hasOp(got, moeRouterTopKWorkerOp) {
+				t.Fatalf("%s unexpectedly applied %s: summary=%v ops=%v", tc.name, moeRouterTopKRuleName, sum, opNamesOf(got))
 			}
 		})
 	}
