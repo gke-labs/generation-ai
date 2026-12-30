@@ -24,6 +24,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from . import lower, ops, plan, testutil
 from .kernel_tools import check
 from .kernels import hc_mixes as mixes_mod
+from .kernels.hc_mixes import gpu_triton as hc_mixes_triton
 from .models.deepseek_v41 import DeepSeekV41Config, DeepSeekV41DecoderLayer
 
 
@@ -151,6 +152,27 @@ class HCMixesTest(unittest.TestCase):
         res = check.run_check("vxpu::hc_mixes", "reference", "1x2x4x64", device="cpu", repeat=1)
         self.assertTrue(res.passed, check.line(res))
 
+    def test_select_proj_config_sm_aware(self) -> None:
+        # 58-SM L4 b=1 decode: 20 exact single-tile splits of BK=1024 (480 CTAs).
+        self.assertEqual(
+            hc_mixes_triton.select_proj_config(1, 24, 20480, sm_count=58),
+            (1, 1024, 20, 4, 1, True),
+        )
+        # 188-SM Blackwell b=1 decode: 40 exact single-tile splits of BK=512 (960 CTAs).
+        self.assertEqual(
+            hc_mixes_triton.select_proj_config(1, 24, 20480, sm_count=188),
+            (1, 512, 40, 2, 1, True),
+        )
+        # Unaligned k_dim falls back cleanly to multi-tile split-K.
+        bn, bk, sk, warps, stages, single_tile = hc_mixes_triton.select_proj_config(
+            1, 24, 3000, sm_count=188
+        )
+        self.assertEqual((bn, bk, warps, stages, single_tile), (1, 512, 2, 2, False))
+        self.assertGreaterEqual(sk, 1)
+        # Larger batches pack 4 output rows per CTA.
+        bn_b, _, _, _, _, _ = hc_mixes_triton.select_proj_config(16, 24, 20480, sm_count=188)
+        self.assertEqual(bn_b, 4)
+
 
 @testutil.requires_cuda_triton
 class HCMixesCudaTest(unittest.TestCase):
@@ -162,6 +184,10 @@ class HCMixesCudaTest(unittest.TestCase):
 
         shapes = (
             ("1x1x4x5120", 20, 1e-20, 1e-6),
+            ("1x1x4x5120", 1, 1e-20, 1e-6),
+            ("1x1x4x5120", 30, 1e-20, 1e-6),
+            ("1x1x4x5120", 20, 0.0, 0.0),
+            ("1x1x4x750", 20, 1e-20, 1e-6),
             ("2x3x4x5120", 20, 1e-20, 1e-6),
             ("4x8x4x256", 20, 1e-20, 1e-6),
             ("1x1x1x64", 5, 1e-6, 1e-6),
@@ -198,6 +224,23 @@ class HCMixesCudaTest(unittest.TestCase):
             ref_impl.fn(x_nc, hc_fn, hc_scale, hc_base, iters, norm_eps, hc_eps),
         )
         for g, w in zip(got_nc, want_nc):
+            torch.testing.assert_close(g, w, atol=1e-4, rtol=1e-4)
+
+        # Verify the SPLIT_K > 32 chunked reduction path (k_dim=40960 -> split_k=40) and
+        # dual-potential Sinkhorn stability under large logit magnitudes.
+        args_hi = mixes_mod.inputs("1x1x4x10240 bfloat16", "cuda", seed=43)
+        x_hi, fn_hi, sc_hi, bs_hi, it_hi, ne_hi, he_hi = args_hi
+        sc_hi = sc_hi * 50.0
+        bs_hi = bs_hi * 50.0
+        got_hi = cast(
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+            triton_impl.fn(x_hi, fn_hi, sc_hi, bs_hi, it_hi, ne_hi, he_hi),
+        )
+        want_hi = cast(
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+            ref_impl.fn(x_hi, fn_hi, sc_hi, bs_hi, it_hi, ne_hi, he_hi),
+        )
+        for g, w in zip(got_hi, want_hi):
             torch.testing.assert_close(g, w, atol=1e-4, rtol=1e-4)
 
     def test_compile_lower_and_cudagraph_capture(self) -> None:
