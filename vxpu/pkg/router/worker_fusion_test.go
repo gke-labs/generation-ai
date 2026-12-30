@@ -1010,6 +1010,7 @@ func TestRegisterRewriteRule(t *testing.T) {
 			tpAllGatherArgmaxRuleName,
 			horizontalFP8RuleName,
 			horizontalMMRuleName,
+			bf16MatvecRuleName,
 		}
 		gotNames := make([]string, len(defaultRewriteRules))
 		for i, r := range defaultRewriteRules {
@@ -1020,6 +1021,7 @@ func TestRegisterRewriteRule(t *testing.T) {
 		}
 		for _, op := range []string{
 			bf16IndexedMatvecWorkerOp,
+			bf16MatvecWorkerOp,
 			csa2AttentionWorkerOp,
 			fp4GroupedMMWorkerOp,
 			fp4IndexedMatvecWorkerOp,
