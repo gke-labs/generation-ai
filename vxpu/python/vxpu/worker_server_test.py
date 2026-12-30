@@ -6227,6 +6227,139 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 torch.testing.assert_close(out3[1].tensor, 2.0 * (2.0 * w2.t() + w2 + ro))
             fn.close()
 
+    def test_define_function_while_loop_folded_bound_cat_static_cudagraph_inputs(self) -> None:
+        sid = self.stub.CreateSession(worker_pb2.CreateSessionRequest(device="cpu")).session_id
+        sess = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+        arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
+
+        def seq(*slots: int) -> worker_pb2.OpArg:
+            return arg(sequence_val=worker_pb2.OpArgList(items=[arg(value_slot=s) for s in slots]))
+
+        w1 = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
+        w2 = torch.tensor([[5.0, 6.0], [7.0, 8.0]], dtype=torch.float32)
+        s1 = torch.tensor([[0.5, 0.5], [1.0, 1.0]], dtype=torch.float32)
+        s2 = torch.tensor([[1.5, 1.5], [2.0, 2.0]], dtype=torch.float32)
+        mut_w = torch.ones((2, 2), dtype=torch.float32)
+        handles = [int(self._put_tensor(sid, t).handle) for t in (w1, w2, s1, s2, mut_w)]
+
+        # Dynamic: 0=step, 1=acc, 2=dyn_x. Bound: 3=w1, 4=w2, 5=s1, 6=s2, 7=mut_w.
+        # Pre-loop: 8=cat(w1,w2), 9=cat(s1,s2), 10=expand(8), 11=cat(dyn_x,w1),
+        # 12=cat(mut_w,w2), 13=cat(w1,w2) [mutated in body].
+        # Body: 0=step, 1=acc, 2=w_cat, 3=s_cat, 4=w_exp, 5=dyn_cat, 6=mut_src_cat,
+        # 7=mut_cat (mutated), 8=mut_w (mutated).
+        cond = worker_pb2.FunctionSubgraph(
+            num_inputs=9,
+            ops=[op(op="aten.lt.Scalar", args=[arg(value_slot=0), arg(int_val=2)])],
+            output_slots=[9],
+        )
+        body = worker_pb2.FunctionSubgraph(
+            num_inputs=9,
+            ops=[
+                op(op="aten.add_.Tensor", args=[arg(value_slot=7), arg(value_slot=2)]),
+                op(op="aten.add_.Scalar", args=[arg(value_slot=8), arg(float_val=1.0)]),
+                op(op="aten.add.Tensor", args=[arg(value_slot=1), arg(value_slot=2)]),
+                op(op="aten.add.Tensor", args=[arg(value_slot=11), arg(value_slot=3)]),
+                op(op="aten.add.Tensor", args=[arg(value_slot=12), arg(value_slot=4)]),
+                op(op="aten.add.Tensor", args=[arg(value_slot=13), arg(value_slot=5)]),
+                op(op="aten.add.Tensor", args=[arg(value_slot=14), arg(value_slot=6)]),
+                op(op="aten.add.Tensor", args=[arg(value_slot=15), arg(value_slot=9)]),
+                op(op="aten.add.Scalar", args=[arg(value_slot=0), arg(int_val=1)]),
+            ],
+            output_slots=[17, 16],
+        )
+        shape_4x2 = arg(sequence_val=worker_pb2.OpArgList(items=[arg(int_val=4), arg(int_val=2)]))
+        req = worker_pb2.DefineFunctionRequest(
+            session_id=sid,
+            name="folded_bound_cat_while",
+            num_inputs=3,
+            bound_input_handles=handles,
+            compile=True,
+            compile_mode="reduce-overhead",
+            ops=[
+                op(op="aten.cat.default", args=[seq(3, 4), arg(int_val=0)]),
+                op(op="aten.cat.default", args=[seq(5, 6), arg(int_val=0)]),
+                op(op="aten.expand.default", args=[arg(value_slot=8), shape_4x2]),
+                op(op="aten.cat.default", args=[seq(2, 3), arg(int_val=0)]),
+                op(op="aten.cat.default", args=[seq(7, 4), arg(int_val=0)]),
+                op(op="aten.cat.default", args=[seq(3, 4), arg(int_val=0)]),
+                op(
+                    while_loop=worker_pb2.WhileLoopOp(
+                        cond=cond,
+                        body=body,
+                        carried_slots=[0, 1],
+                        invariant_slots=[8, 9, 10, 11, 12, 13, 7],
+                    ),
+                    unpack_outputs=2,
+                ),
+            ],
+            output_slots=[14, 15],
+        )
+
+        observed_static: list[list[object]] = []
+        observed_ptrs: list[tuple[int, int, int, int]] = []
+        compile_count = 0
+
+        def _spy_compile(mod: torch.nn.Module, **_kwargs: object) -> Callable[..., object]:
+            nonlocal compile_count
+            is_body = compile_count == 1
+            compile_count += 1
+
+            def _wrapped(*args: torch.Tensor) -> object:
+                if is_body:
+                    observed_static.append([getattr(t, "_dynamo_static_input_type", None) for t in args])
+                    observed_ptrs.append((id(args[2]), args[2].data_ptr(), args[3].data_ptr(), args[4].data_ptr()))
+                return mod(*args)
+
+            return _wrapped
+
+        def _use_cg(_dev: torch.device, mode: str) -> bool:
+            return mode == "reduce-overhead"
+
+        with (
+            mock.patch.object(worker_server, "_uses_inductor_cudagraphs", side_effect=_use_cg),
+            mock.patch.object(torch, "compile", side_effect=_spy_compile),
+            mock.patch.object(torch.compiler, "cudagraph_mark_step_begin"),
+        ):
+            fn_h = int(self.stub.DefineFunction(req).handle)
+            fn = sess.functions[fn_h]
+            assert isinstance(fn, worker_server._CompiledFunction)  # pyright: ignore[reportPrivateUsage]
+            assert fn.fold_plan is not None
+            self.assertEqual([o.op_name for o in fn.fold_plan.fold_fn.ops], ["aten.cat.default", "aten.cat.default"])
+            res_wl = fn.fold_plan.residual_fn.ops[-1].while_loop
+            assert res_wl is not None
+            self.assertEqual(res_wl.body.static_input_slots, frozenset({2, 3, 4, 8}))
+            self.assertEqual(res_wl.body.dynamic_input_slots, frozenset({0, 1, 5, 6}))
+            # Fallback (unfolded) graph keeps pre-loop cat/expand outputs out of static_input_slots.
+            orig_wl = fn.ops[-1].while_loop
+            assert orig_wl is not None
+            self.assertEqual(orig_wl.body.static_input_slots, frozenset({8}))
+
+            dyn_x = torch.full((2, 2), 2.0, dtype=torch.float32)
+            outs: list[torch.Tensor] = []
+            for _ in range(2):
+                h_step = int(self._put_tensor(sid, torch.tensor(0, dtype=torch.int64)).handle)
+                h_acc = int(self._put_tensor(sid, torch.zeros((4, 2), dtype=torch.float32)).handle)
+                h_dyn = int(self._put_tensor(sid, dyn_x.clone()).handle)
+                resp = self.stub.CallFunction(
+                    worker_pb2.CallFunctionRequest(
+                        session_id=sid, handle=fn_h, input_handles=[h_step, h_acc, h_dyn]
+                    )
+                )
+                outs.append(self._get_tensor(sid, resp.outputs[1].handle))
+
+        # Slots 2, 3, 4 are folded static invariants, 7 and 8 are mutated in-place, and
+        # 0, 1 (carried), 5 (dynamic-input cat), 6 (mutated-bound-source cat) stay dynamic.
+        want_static = [None, None, "unguarded", "unguarded", "unguarded", None, None, "unguarded", "unguarded"]
+        self.assertEqual(observed_static, [want_static] * 4)
+        # Constant-folded cat tensors keep identical objects and device addresses across calls.
+        self.assertEqual(len(set(observed_ptrs)), 1)
+        self.assertEqual(observed_ptrs[0][1], observed_ptrs[0][3])
+        w_cat, s_cat, dyn_cat = torch.cat([w1, w2], 0), torch.cat([s1, s2], 0), torch.cat([dyn_x, w1], 0)
+        for call_idx, got in enumerate(outs):
+            mut_src = torch.cat([mut_w + 2.0 * call_idx, w2], 0)
+            want = 2.0 * (w_cat + s_cat + w_cat + dyn_cat + mut_src) + (2.0 * w_cat + 3.0 * w_cat)
+            torch.testing.assert_close(got, want)
+
     def test_persistent_xla_hlo_cache(self) -> None:
         events: list[tuple[object, ...]] = []
         init_calls: list[tuple[str, bool]] = []
