@@ -1,0 +1,386 @@
+# pyright: strict
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for vxpu::csa2_decode_attention custom op, reference, and Triton CUDA kernel."""
+
+from collections.abc import Callable
+from typing import Any, cast
+import unittest
+
+import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
+
+from . import lower, ops, plan, testutil
+from .kernel_tools import check
+from .kernels import csa2_decode_attention as csa2_dec_mod
+from .models.deepseek_v41 import (
+    DeepSeekV41Attention,
+    DeepSeekV41Cache,
+    DeepSeekV41Config,
+    DeepSeekV41RotaryEmbedding,
+    _SharedAttentionState,  # pyright: ignore[reportPrivateUsage]
+    _apply_tail_rope,  # pyright: ignore[reportPrivateUsage]
+)
+from .models.layers import RMSNorm
+
+_deepseek_apply_tail_rope = cast(
+    Callable[..., torch.Tensor],
+    _apply_tail_rope,
+)
+
+
+def _unfused_deepseek_v41_csa2_decode(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    kv_norm_weight: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    kv_cache: torch.Tensor,
+    cache_pos: torch.Tensor,
+    attn_sink: torch.Tensor,
+    scale: float,
+    window_size: int,
+    eps: float,
+) -> torch.Tensor:
+    """Runs the exact unfused DeepSeekV41Attention sliding-window b=1 decode block."""
+    bsz, _seq, num_heads, head_dim = q.shape
+    norm = RMSNorm(head_dim, eps=eps, zero_centered=False)
+    norm.weight = torch.nn.Parameter(kv_norm_weight, requires_grad=False)
+
+    q_rot = _deepseek_apply_tail_rope(q, cos, sin)
+    kv_cur = _deepseek_apply_tail_rope(cast(torch.Tensor, norm(k)), cos, sin)
+    kv_cache.index_copy_(1, cache_pos, kv_cur.to(kv_cache.dtype))
+
+    win_offsets = torch.arange(window_size, device=q.device, dtype=torch.long)
+    win_pos = cache_pos.unsqueeze(-1) - (window_size - 1) + win_offsets
+    win_valid = ((win_pos >= 0) & (win_pos <= cache_pos.unsqueeze(-1))).unsqueeze(0).expand(bsz, -1, -1)
+    win_rows = kv_cache.index_select(1, win_pos.clamp(0, kv_cache.shape[1] - 1).reshape(-1)).view(
+        bsz, 1, window_size, head_dim
+    )
+
+    rows_f = win_rows.float()
+    scores = torch.einsum("bmhd,bmtd->bmht", q_rot.float(), rows_f) * scale
+    scores = scores.masked_fill(~win_valid.unsqueeze(2), float("-inf"))
+    sink = attn_sink.float().view(1, 1, num_heads, 1)
+    smax = torch.maximum(scores.amax(dim=-1, keepdim=True), sink)
+    p = torch.exp(scores - smax)
+    denom = p.sum(dim=-1, keepdim=True) + torch.exp(sink - smax)
+    o = (torch.einsum("bmht,bmtd->bmhd", p, rows_f) / denom).to(q.dtype)
+    return _deepseek_apply_tail_rope(o, cos, sin, inverse=True)
+
+
+class CSA2DecodeAttentionTest(unittest.TestCase):
+    """Tests CPU reference parity with DeepSeekV41Attention, FakeTensor, and validation."""
+
+    def test_reference_matches_deepseek_v41_positions_and_dtypes(self) -> None:
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            dt = str(dtype).removeprefix("torch.")
+            for pos in (0, 5, 127, 200):
+                for rope in (64, 128):
+                    q, k, kw, cos, sin, kv_cache, pos_t, sink, scale, win, eps = csa2_dec_mod.inputs(
+                        f"2x1 h=8 d=128 rope={rope} w=128 kv=256 pos={pos} {dt}",
+                        "cpu",
+                        seed=pos + rope,
+                    )
+                    cache_ref = kv_cache.clone()
+                    got = cast(
+                        torch.Tensor,
+                        ops.csa2_decode_attention(q, k, kw, cos, sin, kv_cache, pos_t, sink, scale, win, eps),
+                    )
+                    want = _unfused_deepseek_v41_csa2_decode(
+                        q, k, kw, cos, sin, cache_ref, pos_t, sink, scale, win, eps
+                    )
+                    self.assertEqual(got.dtype, dtype)
+                    torch.testing.assert_close(got, want, atol=0.0, rtol=0.0)
+                    torch.testing.assert_close(kv_cache, cache_ref, atol=0.0, rtol=0.0)
+
+    def test_reference_matches_deepseek_v41_attention_module(self) -> None:
+        gen = torch.Generator(device="cpu").manual_seed(42)
+        cfg = DeepSeekV41Config(
+            num_hidden_layers=1,
+            hidden_size=128,
+            num_attention_heads=8,
+            head_dim=64,
+            qk_rope_head_dim=32,
+            q_lora_rank=64,
+            o_lora_rank=32,
+            o_groups=2,
+            sliding_window=8,
+            compress_ratios=(0,),
+            kv_source_layer_ids=(),
+            index_source_layer_ids=(),
+            engram_layer_ids=(),
+        )
+        attn = DeepSeekV41Attention(cfg, layer_idx=0).to(torch.bfloat16).eval()
+        rope = DeepSeekV41RotaryEmbedding(cfg.qk_rope_head_dim, cfg.rope_theta)
+        comp_rope = DeepSeekV41RotaryEmbedding(cfg.qk_rope_head_dim, cfg.compress_rope_theta)
+        cache_ref = DeepSeekV41Cache.allocate(cfg, batch_size=1, max_cache_len=32, dtype=torch.bfloat16)
+        cache_got = DeepSeekV41Cache.allocate(cfg, batch_size=1, max_cache_len=32, dtype=torch.bfloat16)
+
+        with torch.no_grad():
+            attn.attn_sink.copy_(torch.randn(attn.attn_sink.shape, generator=gen, dtype=attn.attn_sink.dtype) * 0.5)
+            for step in range(14):
+                hidden = torch.randn(1, 1, cfg.hidden_size, generator=gen, dtype=torch.bfloat16) * 0.5
+                pos = torch.tensor([step], dtype=torch.long)
+                cos, sin = rope(pos)
+                cos, sin = cos.unsqueeze(0), sin.unsqueeze(0)
+
+                want_out = attn(hidden, cos, sin, comp_rope, pos, _SharedAttentionState(), cache=cache_ref)
+
+                qr = attn.q_norm(attn.wq_a(hidden))
+                q = attn.wq_b(qr).reshape(1, 1, cfg.num_attention_heads, cfg.head_dim)
+                k = attn.wkv(hidden)
+                o = cast(
+                    torch.Tensor,
+                    ops.csa2_decode_attention(
+                        q,
+                        k,
+                        attn.kv_norm.weight,
+                        cos,
+                        sin,
+                        cache_got.window_kv_cache[0],
+                        pos,
+                        attn.attn_sink,
+                        attn.softmax_scale,
+                        attn.window_size,
+                        attn.kv_norm.eps,
+                    ),
+                )
+                o_proj = o.reshape(1, 1, attn.o_groups, -1)
+                w_oa = attn.wo_a.weight.to(o.dtype)
+                o_proj = torch.einsum("bsgd,grd->bsgr", o_proj, w_oa.view(attn.o_groups, attn.o_lora_rank, -1))
+                got_out = attn.wo_b(o_proj.flatten(2))
+
+                torch.testing.assert_close(got_out, want_out, atol=0.0, rtol=0.0)
+                torch.testing.assert_close(
+                    cache_got.window_kv_cache[0], cache_ref.window_kv_cache[0], atol=0.0, rtol=0.0
+                )
+
+    def test_edge_cases_fake_validation_and_kernel_check(self) -> None:
+        # Negative cache_pos leaves kv_cache untouched and returns finite zeros even with -inf sink.
+        args = csa2_dec_mod.inputs("1x1 h=8 d=64 rope=32 w=16 kv=32 pos=-1 float32", "cpu", seed=3)
+        orig_cache = args[5].clone()
+        for sink in (args[7], torch.full_like(args[7], float("-inf"))):
+            out = cast(torch.Tensor, ops.csa2_decode_attention(*args[:7], sink, *args[8:]))
+            self.assertTrue(torch.isfinite(out).all().item())
+            torch.testing.assert_close(out, torch.zeros_like(args[0]), atol=0.0, rtol=0.0)
+            torch.testing.assert_close(args[5], orig_cache, atol=0.0, rtol=0.0)
+
+        with FakeTensorMode():
+            fq = torch.empty(1, 1, 16, 128, dtype=torch.bfloat16)
+            fk = torch.empty(1, 1, 128, dtype=torch.bfloat16)
+            fw = torch.empty(128, dtype=torch.bfloat16)
+            fc = torch.empty(1, 1, 32, dtype=torch.float32)
+            fs = torch.empty(1, 1, 32, dtype=torch.float32)
+            fcache = torch.empty(1, 256, 128, dtype=torch.bfloat16)
+            fpos = torch.empty(1, dtype=torch.int64)
+            fsink = torch.empty(16, dtype=torch.float32)
+            fout = cast(
+                torch.Tensor,
+                torch.ops.vxpu.csa2_decode_attention(fq, fk, fw, fc, fs, fcache, fpos, fsink, 128**-0.5, 128, 1e-20),
+            )
+            self.assertEqual((tuple(fout.shape), fout.dtype), ((1, 1, 16, 128), torch.bfloat16))
+
+        q, k, kw, cos, sin, kv_cache, pos, sink, scale, win, eps = csa2_dec_mod.inputs(
+            "1x1 h=8 d=64 rope=32 w=16 kv=32 pos=5", "cpu"
+        )
+        with self.assertRaises(ValueError):
+            ops.csa2_decode_attention(q.expand(1, 2, 8, 64), k, kw, cos, sin, kv_cache, pos, sink, scale, win, eps)
+        with self.assertRaises(ValueError):
+            ops.csa2_decode_attention(q, k, kw[:32], cos, sin, kv_cache, pos, sink, scale, win, eps)
+        with self.assertRaises(ValueError):
+            ops.csa2_decode_attention(q, k, kw, cos, sin[..., :8], kv_cache, pos, sink, scale, win, eps)
+        with self.assertRaises(ValueError):
+            ops.csa2_decode_attention(q, k, kw, cos, sin, kv_cache, pos.float(), sink, scale, win, eps)
+        with self.assertRaises(ValueError):
+            ops.csa2_decode_attention(q, k, kw, cos, sin, kv_cache, pos, sink[:4], scale, win, eps)
+        with self.assertRaises(ValueError):
+            ops.csa2_decode_attention(q, k, kw, cos, sin, kv_cache, pos, sink, 0.0, win, eps)
+        with self.assertRaises(ValueError):
+            ops.csa2_decode_attention(q, k, kw, cos, sin, kv_cache, pos, sink, scale, 0, eps)
+        with self.assertRaises(ValueError):
+            ops.csa2_decode_attention(q, k, kw, cos, sin, kv_cache, pos, sink, scale, win, -1.0)
+
+        res = check.run_check(
+            "vxpu::csa2_decode_attention",
+            "reference",
+            "1x1 h=8 d=64 rope=32 w=16 kv=32 pos=20",
+            device="cpu",
+            repeat=1,
+        )
+        self.assertTrue(res.passed, check.line(res))
+
+
+@testutil.requires_cuda_triton
+class CSA2DecodeAttentionCudaTest(unittest.TestCase):
+    """Tests CUDA Triton parity, multi-step decode, lowering, torch.compile, and CUDA graphs."""
+
+    def test_triton_matches_reference_positions_dtypes_and_shapes(self) -> None:
+        triton_impl = next(i for i in plan.REGISTRY["vxpu::csa2_decode_attention"] if i.name == "gpu_triton")
+        ref_impl = plan.reference_of("vxpu::csa2_decode_attention")
+        assert ref_impl is not None
+
+        tols = {
+            torch.bfloat16: (2e-2, 2e-2),
+            torch.float16: (5e-3, 5e-3),
+            torch.float32: (1e-4, 1e-4),
+        }
+        for dtype, (atol, rtol) in tols.items():
+            dt = str(dtype).removeprefix("torch.")
+            for pos in (0, 5, 127, 200):
+                for shape in (
+                    f"1x1 h=16 d=128 rope=64 w=128 kv=256 pos={pos} {dt}",
+                    f"2x1 h=64 d=128 rope=64 w=128 kv=256 pos={pos} {dt}",
+                    f"1x1 h=16 d=128 rope=128 w=16 kv=256 pos={pos} {dt}",
+                    f"1x1 h=16 d=64 rope=32 w=1 kv=256 pos={pos} {dt}",
+                ):
+                    args = csa2_dec_mod.inputs(shape, "cuda", seed=pos + 17)
+                    ref_args = tuple(a.clone() if isinstance(a, torch.Tensor) else a for a in args)
+                    got = cast(torch.Tensor, triton_impl.fn(*args))
+                    want = cast(torch.Tensor, ref_impl.fn(*ref_args))
+                    self.assertEqual(got.dtype, dtype)
+                    torch.testing.assert_close(got, want, atol=atol, rtol=rtol)
+                    torch.testing.assert_close(args[5], ref_args[5], atol=atol, rtol=rtol)
+
+        # Verify max supported head_dim=256 and non-contiguous kv_cache stride.
+        args_256 = csa2_dec_mod.inputs("1x1 h=16 d=256 rope=64 w=128 kv=256 pos=200 bfloat16", "cuda", seed=31)
+        ref_256 = tuple(a.clone() if isinstance(a, torch.Tensor) else a for a in args_256)
+        got_256 = cast(torch.Tensor, triton_impl.fn(*args_256))
+        want_256 = cast(torch.Tensor, ref_impl.fn(*ref_256))
+        torch.testing.assert_close(got_256, want_256, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(args_256[5], ref_256[5], atol=2e-2, rtol=2e-2)
+
+        q, k, kw, cos, sin, kv_cache, pos_t, sink, scale, win, eps = csa2_dec_mod.inputs(
+            "1x1 h=16 d=128 rope=64 w=128 kv=256 pos=200 bfloat16", "cuda", seed=37
+        )
+        padded_got = torch.zeros(1, 256, 256, dtype=kv_cache.dtype, device=kv_cache.device)
+        padded_got[:, :, ::2].copy_(kv_cache)
+        padded_ref = padded_got.clone()
+        got_nc = cast(
+            torch.Tensor,
+            triton_impl.fn(q, k, kw, cos, sin, padded_got[:, :, ::2], pos_t, sink, scale, win, eps),
+        )
+        want_nc = cast(
+            torch.Tensor,
+            ref_impl.fn(q, k, kw, cos, sin, padded_ref[:, :, ::2], pos_t, sink, scale, win, eps),
+        )
+        torch.testing.assert_close(got_nc, want_nc, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(padded_got, padded_ref, atol=2e-2, rtol=2e-2)
+
+    def test_edge_cases_and_multistep_decode(self) -> None:
+        triton_impl = next(i for i in plan.REGISTRY["vxpu::csa2_decode_attention"] if i.name == "gpu_triton")
+        ref_impl = plan.reference_of("vxpu::csa2_decode_attention")
+        assert ref_impl is not None
+
+        # Negative cache_pos and -inf sink remain finite zeros and leave kv_cache unchanged.
+        args = csa2_dec_mod.inputs("1x1 h=16 d=128 rope=64 w=128 kv=256 pos=-1 bfloat16", "cuda", seed=5)
+        orig_cache = args[5].clone()
+        for sink in (args[7], torch.full_like(args[7], float("-inf"))):
+            got = cast(torch.Tensor, triton_impl.fn(*args[:7], sink, *args[8:]))
+            self.assertTrue(torch.isfinite(got).all().item())
+            torch.testing.assert_close(got, torch.zeros_like(args[0]), atol=0.0, rtol=0.0)
+            torch.testing.assert_close(args[5], orig_cache, atol=0.0, rtol=0.0)
+
+        # Sequential decode across cache_pos=0 .. window+5 verifies KV writes feed subsequent steps.
+        window = 16
+        max_len = 40
+        base_args = csa2_dec_mod.inputs(
+            f"1x1 h=16 d=128 rope=64 w={window} kv={max_len} pos=0 bfloat16", "cuda", seed=11
+        )
+        kw = base_args[2]
+        sink = base_args[7]
+        scale, eps = base_args[8], base_args[10]
+        cache_got = torch.zeros_like(base_args[5])
+        cache_ref = torch.zeros_like(base_args[5])
+        for step in range(window + 6):
+            step_args = csa2_dec_mod.inputs(
+                f"1x1 h=16 d=128 rope=64 w={window} kv={max_len} pos={step} bfloat16", "cuda", seed=100 + step
+            )
+            q_s, k_s, cos_s, sin_s, pos_s = step_args[0], step_args[1], step_args[3], step_args[4], step_args[6]
+            got = cast(
+                torch.Tensor,
+                triton_impl.fn(q_s, k_s, kw, cos_s, sin_s, cache_got, pos_s, sink, scale, window, eps),
+            )
+            want = cast(
+                torch.Tensor,
+                ref_impl.fn(q_s, k_s, kw, cos_s, sin_s, cache_ref, pos_s, sink, scale, window, eps),
+            )
+            torch.testing.assert_close(got, want, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(cache_got, cache_ref, atol=2e-2, rtol=2e-2)
+
+    def test_lower_compile_and_cudagraph_capture(self) -> None:
+        args = csa2_dec_mod.inputs("1x1 h=16 d=128 rope=64 w=128 kv=256 pos=200 bfloat16", "cuda", seed=19)
+        q, k, kw, cos, sin, kv_cache, pos, sink, scale, win, eps = args
+
+        class _Mod(torch.nn.Module):
+            def forward(
+                self,
+                q_in: torch.Tensor,
+                k_in: torch.Tensor,
+                kw_in: torch.Tensor,
+                cos_in: torch.Tensor,
+                sin_in: torch.Tensor,
+                cache_in: torch.Tensor,
+                pos_in: torch.Tensor,
+                sink_in: torch.Tensor,
+            ) -> torch.Tensor:
+                return cast(
+                    torch.Tensor,
+                    ops.csa2_decode_attention(q_in, k_in, kw_in, cos_in, sin_in, cache_in, pos_in, sink_in, scale, win, eps),
+                )
+
+        # Lowering via torch.export + lower.lower.
+        cache_low = kv_cache.clone()
+        cache_ref = kv_cache.clone()
+        want = _unfused_deepseek_v41_csa2_decode(q, k, kw, cos, sin, cache_ref, pos, sink, scale, win, eps)
+        ep = torch.export.export(_Mod(), (q, k, kw, cos, sin, kv_cache.clone(), pos, sink))
+        gm = ep.module()
+        lower.lower(gm, plan.Plan("cuda"))
+        targets = [str(n.target) for n in gm.graph.nodes]
+        self.assertTrue(any("vxpu_triton.csa2_decode_attention" in t for t in targets), targets)
+        got_low = cast(torch.Tensor, gm(q, k, kw, cos, sin, cache_low, pos, sink))
+        torch.testing.assert_close(got_low, want, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(cache_low, cache_ref, atol=2e-2, rtol=2e-2)
+
+        # torch.compile fullgraph.
+        cache_comp = kv_cache.clone()
+        compiled: Any = torch.compile(_Mod(), fullgraph=True)
+        got_comp = cast(torch.Tensor, compiled(q, k, kw, cos, sin, cache_comp, pos, sink))
+        torch.testing.assert_close(got_comp, want, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(cache_comp, cache_ref, atol=2e-2, rtol=2e-2)
+
+        # CUDA graph capture and replay across changing cache_pos values.
+        cache_cg = kv_cache.clone()
+        pos_cg = torch.tensor([0], dtype=torch.int64, device="cuda")
+        _ = gm(q, k, kw, cos, sin, kv_cache.clone(), pos_cg, sink)
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            captured = cast(torch.Tensor, gm(q, k, kw, cos, sin, cache_cg, pos_cg, sink))
+        for replay_pos in (0, 17, 200):
+            cache_cg.copy_(kv_cache)
+            cache_exp = kv_cache.clone()
+            pos_cg.fill_(replay_pos)
+            g.replay()
+            torch.cuda.synchronize()
+            want_replay = _unfused_deepseek_v41_csa2_decode(
+                q, k, kw, cos, sin, cache_exp, pos_cg, sink, scale, win, eps
+            )
+            torch.testing.assert_close(captured, want_replay, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(cache_cg, cache_exp, atol=2e-2, rtol=2e-2)
+
+
+if __name__ == "__main__":
+    unittest.main()
