@@ -68,8 +68,8 @@ class _CompiledDecoder(nn.Module):
 
         def _forward(
             prompt_ids: torch.Tensor,
-            do_sample: torch.Tensor,
-            temperature: torch.Tensor,
+            do_sample: torch.Tensor | None = None,
+            temperature: torch.Tensor | None = None,
             attention_mask: torch.Tensor | None = None,
         ) -> torch.Tensor:
             return decoder(prompt_ids, do_sample, temperature, attention_mask)
@@ -136,8 +136,16 @@ def _infer_device(model: CausalLM) -> torch.device:
     return torch.device("cpu")
 
 
-def _pick_token(step_logits: torch.Tensor, do_sample: torch.Tensor, temperature: torch.Tensor) -> torch.Tensor:
+def _pick_token(
+    step_logits: torch.Tensor,
+    do_sample: torch.Tensor | None = None,
+    temperature: torch.Tensor | None = None,
+) -> torch.Tensor:
     greedy = torch.argmax(step_logits, dim=-1)
+    if do_sample is None and temperature is None:
+        return greedy
+    if do_sample is None or temperature is None:
+        raise ValueError("do_sample and temperature must either both be provided or both be None")
     safe_temp = temperature.to(step_logits.dtype).clamp(min=1e-6)
     u = torch.rand_like(step_logits).clamp(min=1e-6, max=1.0 - 1e-6)
     sampled = torch.argmax(step_logits / safe_temp - torch.log(-torch.log(u)), dim=-1)
@@ -168,9 +176,17 @@ class WhileLoopDecoder(nn.Module):
     def _is_eos(self, tokens: torch.Tensor) -> torch.Tensor:
         return (tokens.unsqueeze(-1) == self.eos_tensor).any(dim=-1)
 
-    def _validate_inputs(self, prompt_ids: torch.Tensor, attention_mask: torch.Tensor | None) -> tuple[int, int]:
+    def _validate_inputs(
+        self,
+        prompt_ids: torch.Tensor,
+        do_sample: torch.Tensor | None,
+        temperature: torch.Tensor | None,
+        attention_mask: torch.Tensor | None,
+    ) -> tuple[int, int]:
         if prompt_ids.ndim != 2 or prompt_ids.shape[0] < 1 or prompt_ids.shape[1] < 1:
             raise ValueError(f"prompt_ids must have shape [B, P] with B >= 1 and P >= 1, got {tuple(prompt_ids.shape)}")
+        if (do_sample is None) != (temperature is None):
+            raise ValueError("do_sample and temperature must either both be provided or both be None")
         bsz, prompt_len = prompt_ids.shape
         needed = prompt_len + self.max_new_tokens - 1
         if needed > self.cache.max_cache_len:
@@ -180,14 +196,20 @@ class WhileLoopDecoder(nn.Module):
         return bsz, prompt_len
 
     def forward(
-        self, prompt_ids: torch.Tensor, do_sample: torch.Tensor, temperature: torch.Tensor, attention_mask: torch.Tensor | None = None
+        self,
+        prompt_ids: torch.Tensor,
+        do_sample: torch.Tensor | None = None,
+        temperature: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Prefills prompt_ids and generates max_new_tokens tokens in one graph.
 
-        Pass attention_mask=None for unpadded prompts so decode skips per-batch
-        4D masks and preserves the pure causal mask expected by vxpu::gqa_attention.
+        Pass do_sample=None and temperature=None for direct greedy argmax without
+        tracing the stochastic sampling branch. Pass attention_mask=None for
+        unpadded prompts so decode skips per-batch 4D masks and preserves the
+        pure causal mask expected by vxpu::gqa_attention.
         """
-        bsz, prompt_len = self._validate_inputs(prompt_ids, attention_mask)
+        bsz, prompt_len = self._validate_inputs(prompt_ids, do_sample, temperature, attention_mask)
         if self.reset_cache:
             self.cache.reset()
 
@@ -279,8 +301,7 @@ class WhileLoopGenerator:
             self._runner: Callable[..., torch.Tensor] = cast(Callable[..., torch.Tensor], compiled)
         else:
             self._runner = self.decoder
-        self._sample_false = torch.tensor(False, dtype=torch.bool, device=self.device)
-        self._sample_true = torch.tensor(True, dtype=torch.bool, device=self.device)
+        self._sample_true: torch.Tensor | None = None
         self._temp_tensors: dict[float, torch.Tensor] = {}
 
     def _bucket_prompt(
@@ -311,10 +332,12 @@ class WhileLoopGenerator:
             )
         return prompt_ids.contiguous(), mask_bool.contiguous()
 
-    def _temperature_tensor(self, temperature: float) -> torch.Tensor:
+    def _validate_temperature(self, temperature: float) -> float:
         if not math.isfinite(temperature) or temperature < 0.0:
             raise ValueError(f"temperature must be finite and >= 0, got {temperature}")
-        temp_val = float(temperature)
+        return float(temperature)
+
+    def _temperature_tensor(self, temp_val: float) -> torch.Tensor:
         if (cached := self._temp_tensors.get(temp_val)) is not None:
             return cached
         tensor = torch.tensor(temp_val, dtype=torch.float32, device=self.device)
@@ -326,8 +349,14 @@ class WhileLoopGenerator:
         self, prompt_ids: torch.Tensor, *, attention_mask: torch.Tensor | None = None, do_sample: bool = False, temperature: float = 1.0
     ) -> torch.Tensor:
         """Generates max_new_tokens token IDs for each row in prompt_ids."""
-        sample_tensor = self._sample_true if do_sample else self._sample_false
-        temp_tensor = self._temperature_tensor(temperature)
+        temp_val = self._validate_temperature(temperature)
+        if do_sample and temp_val > 0.0:
+            if self._sample_true is None:
+                self._sample_true = torch.tensor(True, dtype=torch.bool, device=self.device)
+            sample_tensor: torch.Tensor | None = self._sample_true
+            temp_tensor: torch.Tensor | None = self._temperature_tensor(temp_val)
+        else:
+            sample_tensor, temp_tensor = None, None
         with torch.no_grad():
             if self.prompt_buckets is not None:
                 prompt_ids, attention_mask = self._bucket_prompt(prompt_ids, attention_mask)
