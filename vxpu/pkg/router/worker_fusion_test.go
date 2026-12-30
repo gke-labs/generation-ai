@@ -618,15 +618,16 @@ func TestRewriteDefineFunction_FusedQKNormRopeRejections(t *testing.T) {
 		}
 	}
 	cases := []struct {
-		name  string
-		build func() *pb.DefineFunctionRequest
+		name             string
+		wantFallbackRope bool
+		build            func() *pb.DefineFunctionRequest
 	}{
-		{"mismatched_eps", func() *pb.DefineFunctionRequest {
+		{"mismatched_eps", true, func() *pb.DefineFunctionRequest {
 			r := baseQKNormRopeReq()
 			r.Ops[10].Args[3] = fltArg(1e-5)
 			return r
 		}},
-		{"odd_head_dim", func() *pb.DefineFunctionRequest {
+		{"odd_head_dim", false, func() *pb.DefineFunctionRequest {
 			r := baseQKNormRopeReq()
 			for _, m := range r.SlotMeta {
 				if m.Shape[len(m.Shape)-1] == 64 {
@@ -636,7 +637,7 @@ func TestRewriteDefineFunction_FusedQKNormRopeRejections(t *testing.T) {
 			r.Ops[2].Args[1], r.Ops[10].Args[1] = seqArg(intArg(63)), seqArg(intArg(63))
 			return r
 		}},
-		{"wrong_unsqueeze_axis_bhsd", func() *pb.DefineFunctionRequest {
+		{"wrong_unsqueeze_axis_bhsd", true, func() *pb.DefineFunctionRequest {
 			b := newFnGraph("wrong_axis",
 				testSlotMeta("bfloat16", 1, 4, 4, 16), testSlotMeta("bfloat16", 1, 4, 4, 16),
 				testSlotMeta("bfloat16", 16), testSlotMeta("bfloat16", 16),
@@ -648,16 +649,16 @@ func TestRewriteDefineFunction_FusedQKNormRopeRejections(t *testing.T) {
 			b.req.OutputSlots = []uint32{qOut, kOut}
 			return b.req
 		}},
-		{"wrong_cat_dim", func() *pb.DefineFunctionRequest { r := baseQKNormRopeReq(); r.Ops[6].Args[1] = intArg(2); return r }},
-		{"wrong_slice_step", func() *pb.DefineFunctionRequest { r := baseQKNormRopeReq(); r.Ops[3].Args[4] = intArg(2); return r }},
-		{"float64_dtype", func() *pb.DefineFunctionRequest {
+		{"wrong_cat_dim", false, func() *pb.DefineFunctionRequest { r := baseQKNormRopeReq(); r.Ops[6].Args[1] = intArg(2); return r }},
+		{"wrong_slice_step", false, func() *pb.DefineFunctionRequest { r := baseQKNormRopeReq(); r.Ops[3].Args[4] = intArg(2); return r }},
+		{"float64_dtype", false, func() *pb.DefineFunctionRequest {
 			r := baseQKNormRopeReq()
 			for _, m := range r.SlotMeta {
 				m.Dtype = "float64"
 			}
 			return r
 		}},
-		{"mutation_barrier_between_q_and_k", func() *pb.DefineFunctionRequest {
+		{"mutation_barrier_between_q_and_k", false, func() *pb.DefineFunctionRequest {
 			b := newFnGraph("qk_barrier",
 				testSlotMeta("bfloat16", 1, 4, 4, 16), testSlotMeta("bfloat16", 1, 4, 2, 16),
 				testSlotMeta("bfloat16", 16), testSlotMeta("bfloat16", 16),
@@ -670,7 +671,7 @@ func TestRewriteDefineFunction_FusedQKNormRopeRejections(t *testing.T) {
 			b.req.OutputSlots = []uint32{qOut, kOut}
 			return b.req
 		}},
-		{"k_defined_after_q_consumer", func() *pb.DefineFunctionRequest {
+		{"k_defined_after_q_consumer", false, func() *pb.DefineFunctionRequest {
 			b := newFnGraph("k_late",
 				testSlotMeta("bfloat16", 1, 4, 4, 16), testSlotMeta("bfloat16", 1, 4, 2, 16),
 				testSlotMeta("bfloat16", 16), testSlotMeta("bfloat16", 16),
@@ -689,8 +690,17 @@ func TestRewriteDefineFunction_FusedQKNormRopeRejections(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := tc.build()
 			orig := proto.CloneOf(req)
-			if got, fused := rewriteDefineFunction(req, "cuda:0"); fused != 0 || got != req || !proto.Equal(req, orig) {
-				t.Fatalf("fused=%d samePtr=%v, want 0 and untouched", fused, got == req)
+			got, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+			if tc.wantFallbackRope {
+				if len(summary) != 1 || summary[0].GetRule() != fusedQKRopeRuleName ||
+					hasOp(got, fusedQKNormRopeWorkerOp) || !hasOp(got, fusedQKRopeWorkerOp) || !proto.Equal(req, orig) {
+					t.Fatalf("summary=%v hasNormRope=%v hasRope=%v, want fused_qk_rope fallback only",
+						summary, hasOp(got, fusedQKNormRopeWorkerOp), hasOp(got, fusedQKRopeWorkerOp))
+				}
+				return
+			}
+			if len(summary) != 0 || got != req || !proto.Equal(req, orig) {
+				t.Fatalf("summary=%v samePtr=%v, want 0 and untouched", summary, got == req)
 			}
 		})
 	}
@@ -1003,6 +1013,7 @@ func TestRegisterRewriteRule(t *testing.T) {
 			fp8BlockLinearRuleName,
 			fusedAddRMSNormRuleName,
 			fusedQKNormRopeRuleName,
+			fusedQKRopeRuleName,
 			gqaAttentionRuleName,
 			hcPostResidualRuleName,
 			hcPreRMSNormRuleName,
@@ -1032,6 +1043,7 @@ func TestRegisterRewriteRule(t *testing.T) {
 			fp8BlockLinearWorkerOp,
 			fusedAddRMSNormWorkerOp,
 			fusedQKNormRopeWorkerOp,
+			fusedQKRopeWorkerOp,
 			gqaAttentionWorkerOp,
 			hcMixesWorkerOp,
 			hcPostResidualWorkerOp,
