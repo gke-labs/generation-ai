@@ -50,7 +50,7 @@ type hcAffineMatch struct {
 }
 
 func matchHCSinkhorn(g *ssaGraph, sm *ssaNode) *ssaRewrite {
-	combShape, hc, combAff, headNodes, ok := matchHCCombHead(g, sm)
+	combShape, hc, combAff, headNodes, ok := matchHCCombHeadWith(g, sm, hcSinkhornMaxMult, true)
 	if !ok {
 		return nil
 	}
@@ -68,7 +68,7 @@ func matchHCSinkhorn(g *ssaGraph, sm *ssaNode) *ssaRewrite {
 	if !ok {
 		return nil
 	}
-	anchor := pickHCSinkhornAnchor(g, sm, combAff, preNode, postNode, combNode)
+	anchor := pickHCOutputsAnchor(g, sm, []uint32{combAff.mixesSlot, combAff.scaleSlot, combAff.baseSlot}, preNode, postNode, combNode)
 	if anchor == nil {
 		return nil
 	}
@@ -90,7 +90,7 @@ func matchHCSinkhorn(g *ssaGraph, sm *ssaNode) *ssaRewrite {
 	return rw
 }
 
-func matchHCCombHead(g *ssaGraph, sm *ssaNode) ([]int64, int64, hcAffineMatch, []*ssaNode, bool) {
+func matchHCCombHeadWith(g *ssaGraph, sm *ssaNode, maxHC int64, requirePow2 bool) ([]int64, int64, hcAffineMatch, []*ssaNode, bool) {
 	combMeta := g.meta(sm.outputs[0])
 	combShape := combMeta.GetShape()
 	combRank := len(combShape)
@@ -98,8 +98,7 @@ func matchHCCombHead(g *ssaGraph, sm *ssaNode) ([]int64, int64, hcAffineMatch, [
 		return nil, 0, hcAffineMatch{}, nil, false
 	}
 	hc := combShape[combRank-1]
-	// Triton hc_split_sinkhorn holds [hc, hc] in registers and requires a small power-of-two hc.
-	if combShape[combRank-2] != hc || hc <= 0 || hc > hcSinkhornMaxMult || (hc&(hc-1)) != 0 {
+	if combShape[combRank-2] != hc || hc <= 0 || hc > maxHC || (requirePow2 && (hc&(hc-1)) != 0) {
 		return nil, 0, hcAffineMatch{}, nil, false
 	}
 	smInSlot, ok := opSlot(sm.op, 0, "self")
@@ -437,9 +436,9 @@ func argFiniteFloat(a *pb.OpArg) (float64, bool) {
 	return 0, false
 }
 
-func pickHCSinkhornAnchor(g *ssaGraph, sm *ssaNode, aff hcAffineMatch, pre, post, comb *ssaNode) *ssaNode {
+func pickHCOutputsAnchor(g *ssaGraph, sm *ssaNode, inputs []uint32, pre, post, comb *ssaNode) *ssaNode {
 	minAnchor, maxAnchor := 0, max(pre.idx, max(post.idx, comb.idx))
-	for _, in := range []uint32{aff.mixesSlot, aff.scaleSlot, aff.baseSlot} {
+	for _, in := range inputs {
 		if p := g.producer(in); p != nil {
 			minAnchor = max(minAnchor, p.idx+1)
 		}
