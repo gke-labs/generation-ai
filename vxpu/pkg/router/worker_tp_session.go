@@ -64,10 +64,11 @@ type TPSessionGroup struct {
 	ranks           []TPRankSession
 	requireSharding bool
 
-	mu            sync.Mutex
-	tensorHandles map[uint64][]uint64
-	functions     map[uint64]*tpFunction
-	closed        bool
+	mu               sync.Mutex
+	speculativeLoops *speculativeLoopController
+	tensorHandles    map[uint64][]uint64
+	functions        map[uint64]*tpFunction
+	closed           bool
 }
 
 // NewTPSessionGroup binds worldSize >= 2 backend TensorWorker rank sessions
@@ -89,7 +90,8 @@ func NewTPSessionGroup(sessionID string, ranks []TPRankSession, device string, r
 	}
 	return &TPSessionGroup{
 		sessionID: sessionID, device: device, ranks: slices.Clone(ranks), requireSharding: requireSharding,
-		tensorHandles: make(map[uint64][]uint64), functions: make(map[uint64]*tpFunction),
+		speculativeLoops: &speculativeLoopController{},
+		tensorHandles:    make(map[uint64][]uint64), functions: make(map[uint64]*tpFunction),
 	}, nil
 }
 
@@ -102,12 +104,51 @@ func (g *TPSessionGroup) Device() string { return g.device }
 // WorldSize returns the number of backend ranks in this group.
 func (g *TPSessionGroup) WorldSize() int { return len(g.ranks) }
 
+func (g *TPSessionGroup) speculativeController() *speculativeLoopController {
+	g.mu.Lock()
+	ctrl := g.speculativeLoops
+	g.mu.Unlock()
+	return ctrl
+}
+
+// chooseSpeculativeFields chooses a single (depth, drafter) pair from ctrl so
+// all ranks in a TP group execute the exact same speculation plan in lockstep.
+func chooseSpeculativeFields(
+	ctrl *speculativeLoopController, sessionID string, handle uint64,
+	reqDepth *uint32, reqDrafter *pb.SpeculationDrafter,
+) (*uint32, *pb.SpeculationDrafter, bool) {
+	needDepth := reqDepth == nil
+	needDrafter := reqDrafter == nil && (needDepth || *reqDepth > 0)
+	if ctrl == nil || (!needDepth && !needDrafter) {
+		return nil, nil, false
+	}
+	depth, drafter, ok := ctrl.choose(sessionID, handle)
+	if !ok {
+		return nil, nil, false
+	}
+	var outDepth *uint32
+	effectiveDepth := depth
+	if needDepth {
+		outDepth = proto.Uint32(depth)
+	} else {
+		effectiveDepth = *reqDepth
+	}
+	var outDrafter *pb.SpeculationDrafter
+	if needDrafter && effectiveDepth > 0 {
+		outDrafter = drafter.Enum()
+	}
+	return outDepth, outDrafter, true
+}
+
 // RegisterTPSession registers a TPSessionGroup under its logical session ID so
 // TensorWorker RPCs addressed to it fan out across all ranks.
 func (s *Server) RegisterTPSession(group *TPSessionGroup) error {
 	if group == nil {
 		return status.Error(codes.InvalidArgument, "tp session group is required")
 	}
+	group.mu.Lock()
+	group.speculativeLoops = &s.speculativeLoops
+	group.mu.Unlock()
 	s.tpSessions.Put(group.sessionID, group)
 	return nil
 }
@@ -447,7 +488,15 @@ func (g *TPSessionGroup) DefineFunction(ctx context.Context, req *pb.DefineFunct
 		return nil, err
 	}
 	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		g.freePartial(ctx, rankHandles, shardHandles)
+		return nil, status.Errorf(codes.NotFound, "session %q not found", g.sessionID)
+	}
 	g.functions[rankHandles[0]] = &tpFunction{rankHandles: rankHandles, shardHandles: shardHandles}
+	if plan := firstSpeculativePlan(rankReqs[0].GetOps()); plan != nil && g.speculativeLoops != nil {
+		g.speculativeLoops.register(g.sessionID, rankHandles[0], int32(plan.GetMaxDraftDepth()), int32(plan.GetInitialDraftDepth()))
+	}
 	g.mu.Unlock()
 	return resps[0], nil
 }
@@ -664,7 +713,10 @@ func (g *TPSessionGroup) sliceBoundWeights(ctx context.Context, specs []WeightSh
 }
 
 // CallFunction fans out function execution across all rank sessions concurrently
-// and returns rank 0's response.
+// and returns rank 0's response. When the function has a registered speculative
+// WhileLoop plan, CallFunction chooses one draft depth and drafter and sends
+// that same choice to every rank in lockstep, then feeds rank 0's stats back to
+// the controller.
 func (g *TPSessionGroup) CallFunction(ctx context.Context, req *pb.CallFunctionRequest) (*pb.CallFunctionResponse, error) {
 	reqs, err := prepareRankReqs(g, func(r int, rs TPRankSession) (*pb.CallFunctionRequest, error) {
 		fn, ok := g.functions[req.GetHandle()]
@@ -683,7 +735,18 @@ func (g *TPSessionGroup) CallFunction(ctx context.Context, req *pb.CallFunctionR
 	if err != nil {
 		return nil, err
 	}
-	return fanOutTracked(ctx, g, func(c context.Context, r int, rs TPRankSession) (*pb.CallFunctionResponse, error) {
+	ctrl := g.speculativeController()
+	if depth, drafter, ok := chooseSpeculativeFields(ctrl, g.sessionID, req.GetHandle(), req.SpeculationDepth, req.SpeculationDrafter); ok {
+		for _, rReq := range reqs {
+			if depth != nil {
+				rReq.SpeculationDepth = proto.Uint32(*depth)
+			}
+			if drafter != nil {
+				rReq.SpeculationDrafter = drafter.Enum()
+			}
+		}
+	}
+	resp, err := fanOutTracked(ctx, g, func(c context.Context, r int, rs TPRankSession) (*pb.CallFunctionResponse, error) {
 		return rs.Client.CallFunction(c, reqs[r])
 	}, func(resp *pb.CallFunctionResponse) []uint64 {
 		hs := make([]uint64, 0, len(resp.GetOutputs()))
@@ -701,6 +764,23 @@ func (g *TPSessionGroup) CallFunction(ctx context.Context, req *pb.CallFunctionR
 		}
 		return nil
 	}, req.GetFreeHandles(), req.GetPrefixOps())
+	if err != nil {
+		return nil, err
+	}
+	if ctrl != nil {
+		if stats := resp.GetSpeculation(); stats != nil {
+			if decision, updated := ctrl.observe(g.sessionID, req.GetHandle(), stats); updated {
+				klog.FromContext(ctx).V(2).Info(
+					"Updated speculative while_loop plan",
+					"session_id", g.sessionID,
+					"handle", req.GetHandle(),
+					"depth", decision.Depth,
+					"reason", decision.Reason,
+				)
+			}
+		}
+	}
+	return resp, nil
 }
 
 // FreeFunctions releases known function handles and their temporary weight-shard handles across all ranks.
@@ -735,6 +815,9 @@ func (g *TPSessionGroup) FreeFunctions(ctx context.Context, req *pb.FreeFunction
 	g.mu.Lock()
 	for _, h := range req.GetHandles() {
 		delete(g.functions, h)
+	}
+	if g.speculativeLoops != nil {
+		g.speculativeLoops.forgetFunctions(g.sessionID, req.GetHandles())
 	}
 	g.mu.Unlock()
 	return resps[0], nil
@@ -780,6 +863,9 @@ func (g *TPSessionGroup) CloseSession(ctx context.Context, _ *pb.CloseSessionReq
 	clear(g.functions)
 	clear(g.tensorHandles)
 	g.closed = true
+	if g.speculativeLoops != nil {
+		g.speculativeLoops.forgetSession(g.sessionID)
+	}
 	g.mu.Unlock()
 
 	resps := make([]*pb.CloseSessionResponse, len(g.ranks))
@@ -1130,6 +1216,17 @@ func (g *TPSessionGroup) prepareStreamFrame(req *pb.StreamRequest) ([]*pb.Stream
 			cf.FunctionHandle, cf.InputHandles, cf.FreeHandles = fn.rankHandles[r], inputs, g.freeHandlesLocked(cf.GetFreeHandles(), r)
 			reqs[r] = rReq
 		}
+		if depth, drafter, ok := chooseSpeculativeFields(g.speculativeLoops, g.sessionID, f.CallFunction.GetFunctionHandle(), f.CallFunction.SpeculationDepth, f.CallFunction.SpeculationDrafter); ok {
+			for _, rReq := range reqs {
+				cf := rReq.GetCallFunction()
+				if depth != nil {
+					cf.SpeculationDepth = proto.Uint32(*depth)
+				}
+				if drafter != nil {
+					cf.SpeculationDrafter = drafter.Enum()
+				}
+			}
+		}
 		recordDrop(f.CallFunction.GetFreeHandles())
 	case *pb.StreamRequest_GetTensor:
 		isBarrier = true
@@ -1352,6 +1449,14 @@ func (p *tpStreamProxy) collectReplies() error {
 			return status.Errorf(codes.Internal, "tp rank %d: stream closed unexpectedly", slices.Index(replies, nil))
 		}
 		p.commitBarrierDrops()
+		if ctrl := p.group.speculativeController(); ctrl != nil {
+			for _, upd := range replies[0].GetGetTensorReply().GetSpeculationUpdates() {
+				ctrl.observe(p.group.sessionID, upd.GetFunctionHandle(), upd.GetStats())
+			}
+			for _, upd := range replies[0].GetSyncReply().GetSpeculationUpdates() {
+				ctrl.observe(p.group.sessionID, upd.GetFunctionHandle(), upd.GetStats())
+			}
+		}
 		if err := p.stream.Send(replies[0]); err != nil {
 			return err
 		}
