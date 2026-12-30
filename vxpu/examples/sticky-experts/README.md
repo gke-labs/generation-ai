@@ -83,9 +83,9 @@ uv pip install torch transformers accelerate matplotlib numpy jupyter
 Or run headless with `nbconvert`:
 
 ```sh
-.venv/bin/jupyter nbconvert --to notebook --execute 
-    --ExecutePreprocessor.timeout=3600 
-    vxpu/examples/sticky-experts/sticky_experts.ipynb 
+.venv/bin/jupyter nbconvert --to notebook --execute \
+    --ExecutePreprocessor.timeout=3600 \
+    vxpu/examples/sticky-experts/sticky_experts.ipynb \
     --output /tmp/sticky_experts.executed.ipynb
 ```
 
@@ -96,5 +96,7 @@ Optional environment variables let you customize a run without editing cells:
 - `STICKY_STAGE1_STEPS` / `STICKY_STAGE2_STEPS`: override Stage 1 (default
   `80`) and Stage 2 (default `200`) training step counts.
 - `STICKY_BUDGET_M`: override the hard expert budget per layer (default `32`).
+- `STICKY_TOP_K_LORA`: override how many hot experts per layer receive Stage 2
+  LoRA fix-up adapters (defaults to `min(16, STICKY_BUDGET_M)`).
 - `STICKY_SKIP_DENSE_ANCHORS=1`: skip loading `Qwen3-4B` and `Qwen3-8B` if you
   only want to iterate on the MoE stages.
