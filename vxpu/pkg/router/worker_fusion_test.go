@@ -1007,6 +1007,7 @@ func TestRegisterRewriteRule(t *testing.T) {
 			hcPreRMSNormRuleName,
 			hcSinkhornRuleName,
 			moeTopKSoftmaxRuleName,
+			tpAllGatherArgmaxRuleName,
 			horizontalFP8RuleName,
 			horizontalMMRuleName,
 		}
@@ -1032,6 +1033,7 @@ func TestRegisterRewriteRule(t *testing.T) {
 			hcPreRMSNormWorkerOp,
 			hcSinkhornWorkerOp,
 			moeTopKSoftmaxWorkerOp,
+			TPAllGatherOp,
 		} {
 			if !isPureOp(&pb.FunctionOp{Op: op}) {
 				t.Fatalf("expected self-registered op %q to be pure", op)
