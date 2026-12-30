@@ -1006,6 +1006,7 @@ func TestRegisterRewriteRule(t *testing.T) {
 			hcPostResidualRuleName,
 			hcPreRMSNormRuleName,
 			hcSinkhornRuleName,
+			moeRouterTopKRuleName,
 			moeTopKSoftmaxRuleName,
 			horizontalFP8RuleName,
 			horizontalMMRuleName,
@@ -1031,6 +1032,7 @@ func TestRegisterRewriteRule(t *testing.T) {
 			hcPostResidualWorkerOp,
 			hcPreRMSNormWorkerOp,
 			hcSinkhornWorkerOp,
+			moeRouterTopKWorkerOp,
 			moeTopKSoftmaxWorkerOp,
 		} {
 			if !isPureOp(&pb.FunctionOp{Op: op}) {

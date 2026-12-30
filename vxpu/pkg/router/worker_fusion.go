@@ -140,10 +140,16 @@ func catalogOpMaxRowsForCatalog(cat *planpb.KernelCatalog, device, catalogOp str
 			continue
 		}
 		supported = true
-		if cond == nil || cond.MaxRows == nil {
+		if cond == nil || (cond.MaxRows == nil && cond.ExactRows == nil) {
 			unbounded = true
-		} else if mr := int64(cond.GetMaxRows()); !hasMaxRows || mr > maxRows {
-			maxRows, hasMaxRows = mr, true
+		} else {
+			mr := int64(cond.GetMaxRows())
+			if cond.ExactRows != nil && (cond.MaxRows == nil || int64(cond.GetExactRows()) < mr) {
+				mr = int64(cond.GetExactRows())
+			}
+			if !hasMaxRows || mr > maxRows {
+				maxRows, hasMaxRows = mr, true
+			}
 		}
 	}
 	return maxRows, hasMaxRows && !unbounded, supported
