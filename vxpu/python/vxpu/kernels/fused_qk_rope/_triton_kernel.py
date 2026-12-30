@@ -82,30 +82,11 @@ def _apply_head_rope(
 
 @triton.jit
 def fused_qk_rope_kernel(
-    q_ptr,
-    k_ptr,
-    cos_ptr,
-    sin_ptr,
-    q_out_ptr,
-    k_out_ptr,
-    S,
-    Hq,
-    stride_qb,
-    stride_qs,
-    stride_qh,
-    stride_kb,
-    stride_ks,
-    stride_kh,
-    stride_csb,
-    stride_css,
-    stride_snb,
-    stride_sns,
-    stride_qob,
-    stride_qos,
-    stride_qoh,
-    stride_kob,
-    stride_kos,
-    stride_koh,
+    q_ptr, k_ptr, cos_ptr, sin_ptr, q_out_ptr, k_out_ptr,
+    S, Hq,
+    q_sb, q_ss, q_sh, k_sb, k_ss, k_sh,
+    cs_sb, cs_ss, sn_sb, sn_ss,
+    qo_sb, qo_ss, qo_sh, ko_sb, ko_ss, ko_sh,
     HALF_R: tl.constexpr,
     BLOCK_HALF: tl.constexpr,
     ROPE_OFF: tl.constexpr,
@@ -121,39 +102,20 @@ def fused_qk_rope_kernel(
     b = row // s64
     s = row % s64
 
-    cos_row = cos_ptr + b * stride_csb + s * stride_css
-    sin_row = sin_ptr + b * stride_snb + s * stride_sns
-
+    cos_row = cos_ptr + b * cs_sb + s * cs_ss
+    sin_row = sin_ptr + b * sn_sb + s * sn_ss
     if head < Hq:
-        in_base = q_ptr + b * stride_qb + s * stride_qs + head * stride_qh
-        out_base = q_out_ptr + b * stride_qob + s * stride_qos + head * stride_qoh
+        in_base = q_ptr + b * q_sb + s * q_ss + head * q_sh
+        out_base = q_out_ptr + b * qo_sb + s * qo_ss + head * qo_sh
         _apply_head_rope(
-            in_base,
-            out_base,
-            cos_row,
-            sin_row,
-            HALF_R,
-            BLOCK_HALF,
-            ROPE_OFF,
-            NOPE,
-            NOPE_OFF,
-            BLOCK_COPY,
-            INTERLEAVED,
+            in_base, out_base, cos_row, sin_row,
+            HALF_R, BLOCK_HALF, ROPE_OFF, NOPE, NOPE_OFF, BLOCK_COPY, INTERLEAVED,
         )
     else:
         kh = head - tl.cast(Hq, tl.int64)
-        in_base = k_ptr + b * stride_kb + s * stride_ks + kh * stride_kh
-        out_base = k_out_ptr + b * stride_kob + s * stride_kos + kh * stride_koh
+        in_base = k_ptr + b * k_sb + s * k_ss + kh * k_sh
+        out_base = k_out_ptr + b * ko_sb + s * ko_ss + kh * ko_sh
         _apply_head_rope(
-            in_base,
-            out_base,
-            cos_row,
-            sin_row,
-            HALF_R,
-            BLOCK_HALF,
-            ROPE_OFF,
-            NOPE,
-            NOPE_OFF,
-            BLOCK_COPY,
-            INTERLEAVED,
+            in_base, out_base, cos_row, sin_row,
+            HALF_R, BLOCK_HALF, ROPE_OFF, NOPE, NOPE_OFF, BLOCK_COPY, INTERLEAVED,
         )

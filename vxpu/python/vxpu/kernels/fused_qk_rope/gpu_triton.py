@@ -45,11 +45,65 @@ def _ensure_last_dim_contiguous(t: torch.Tensor) -> torch.Tensor:
     return t if t.stride(-1) == 1 else t.contiguous()
 
 
+def _bsh_strides(t: torch.Tensor, unsqueeze_dim: int) -> tuple[int, int, int]:
+    s0, s1, s2, _ = t.stride()
+    return (s0, s2, s1) if unsqueeze_dim == 1 else (s0, s1, s2)
+
+
 def _cos_strides(t: torch.Tensor) -> tuple[int, int]:
     if t.ndim == 2:
         return 0, t.stride(0)
-    sb = 0 if t.shape[0] == 1 else t.stride(0)
-    return sb, t.stride(1)
+    return (0 if t.shape[0] == 1 else t.stride(0)), t.stride(1)
+
+
+def _launch(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    cos_in: torch.Tensor,
+    sin_in: torch.Tensor,
+    q_out: torch.Tensor,
+    k_out: torch.Tensor,
+    rows: int,
+    s: int,
+    hq: int,
+    hk: int,
+    d: int,
+    r: int,
+    unsqueeze_dim: int,
+    interleaved: bool,
+    tail: bool,
+    *,
+    traced: bool,
+) -> None:
+    """Launches the fused Q/K RoPE Triton kernel across all (row, head) pairs."""
+    half_r = r // 2
+    block_half = next_pow2(half_r, minimum=16)
+    nope = d - r
+    block_copy = min(1024, next_pow2(nope, minimum=16)) if nope > 0 else 16
+    max_block = max(block_half * (2 if interleaved else 1), block_copy if nope > 0 else 0)
+    num_warps = 1 if max_block <= 64 else (2 if max_block <= 256 else 4)
+
+    strides = (
+        *_bsh_strides(q_in, unsqueeze_dim),
+        *_bsh_strides(k_in, unsqueeze_dim),
+        *_cos_strides(cos_in),
+        *_cos_strides(sin_in),
+        *_bsh_strides(q_out, unsqueeze_dim),
+        *_bsh_strides(k_out, unsqueeze_dim),
+    )
+    kern: Any = wrap_triton(_kernel, traced=traced)
+    kern[(rows, hq + hk)](
+        q_in, k_in, cos_in, sin_in, q_out, k_out,
+        s, hq, *strides,
+        HALF_R=half_r,
+        BLOCK_HALF=block_half,
+        ROPE_OFF=(nope if tail else 0),
+        NOPE=nope,
+        NOPE_OFF=(0 if tail else r),
+        BLOCK_COPY=block_copy,
+        INTERLEAVED=interleaved,
+        num_warps=num_warps,
+    )
 
 
 def _run_fused_qk_rope(
@@ -75,78 +129,17 @@ def _run_fused_qk_rope(
     k_in = _ensure_last_dim_contiguous(k)
     cos_in = _ensure_last_dim_contiguous(cos)
     sin_in = _ensure_last_dim_contiguous(sin)
-
     q_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     k_out = torch.empty(k.shape, dtype=k.dtype, device=k.device)
 
     b = q_in.shape[0]
-    if unsqueeze_dim == 1:
-        s = q_in.shape[2]
-        q_sb, q_sh, q_ss, _ = q_in.stride()
-        k_sb, k_sh, k_ss, _ = k_in.stride()
-        qo_sb, qo_sh, qo_ss, _ = q_out.stride()
-        ko_sb, ko_sh, ko_ss, _ = k_out.stride()
-    else:
-        s = q_in.shape[1]
-        q_sb, q_ss, q_sh, _ = q_in.stride()
-        k_sb, k_ss, k_sh, _ = k_in.stride()
-        qo_sb, qo_ss, qo_sh, _ = q_out.stride()
-        ko_sb, ko_ss, ko_sh, _ = k_out.stride()
-
-    cs_sb, cs_ss = _cos_strides(cos_in)
-    sn_sb, sn_ss = _cos_strides(sin_in)
-
+    s = q_in.shape[2] if unsqueeze_dim == 1 else q_in.shape[1]
     rows = b * s
     if rows > 0:
-        half_r = r // 2
-        block_half = next_pow2(half_r, minimum=16)
-        nope = d - r
-        rope_off = nope if tail else 0
-        nope_off = 0 if tail else r
-        block_copy = min(1024, next_pow2(nope, minimum=16)) if nope > 0 else 16
-        max_block = max(block_half * (2 if interleaved else 1), block_copy if nope > 0 else 0)
-        if max_block <= 64:
-            num_warps = 1
-        elif max_block <= 256:
-            num_warps = 2
-        else:
-            num_warps = 4
-
-        kern: Any = wrap_triton(_kernel, traced=traced)
         with launch_device_context(q.device, traced=traced):
-            kern[(rows, hq + hk)](
-                q_in,
-                k_in,
-                cos_in,
-                sin_in,
-                q_out,
-                k_out,
-                s,
-                hq,
-                q_sb,
-                q_ss,
-                q_sh,
-                k_sb,
-                k_ss,
-                k_sh,
-                cs_sb,
-                cs_ss,
-                sn_sb,
-                sn_ss,
-                qo_sb,
-                qo_ss,
-                qo_sh,
-                ko_sb,
-                ko_ss,
-                ko_sh,
-                HALF_R=half_r,
-                BLOCK_HALF=block_half,
-                ROPE_OFF=rope_off,
-                NOPE=nope,
-                NOPE_OFF=nope_off,
-                BLOCK_COPY=block_copy,
-                INTERLEAVED=interleaved,
-                num_warps=num_warps,
+            _launch(
+                q_in, k_in, cos_in, sin_in, q_out, k_out,
+                rows, s, hq, hk, d, r, unsqueeze_dim, interleaved, tail, traced=traced,
             )
     return q_out, k_out
 
@@ -184,8 +177,6 @@ def gpu_triton(
         op_ns: Any = getattr(torch.ops, "vxpu_triton")
         return cast(
             tuple[torch.Tensor, torch.Tensor],
-            op_ns.fused_qk_rope(
-                q, k, cos, sin, int(unsqueeze_dim), bool(interleaved), bool(tail)
-            ),
+            op_ns.fused_qk_rope(q, k, cos, sin, int(unsqueeze_dim), bool(interleaved), bool(tail)),
         )
     return _run_fused_qk_rope(q, k, cos, sin, unsqueeze_dim, interleaved, tail, traced=False)
