@@ -363,6 +363,96 @@ class GenerateTest(unittest.TestCase):
                 sdpa_mask_shapes.append(tuple(mask_val.shape))
         self.assertEqual(sdpa_mask_shapes, [(1, 1, 1, 16), (1, 1, 1, 16)])
 
+    def test_greedy_traces_direct_argmax_without_sampling_ops(self) -> None:
+        model = _tiny_qwen25(seed=19)
+        prompt = torch.tensor([[3, 7, 11, 19], [5, 13, 17, 23]], dtype=torch.long)
+        ref = _step_by_step_greedy(model, prompt, max_new_tokens=5, max_cache_len=16)
+        captured_graphs: list[torch.fx.GraphModule] = []
+
+        def _capture_backend(gm: torch.fx.GraphModule, example_inputs: list[Any]) -> Callable[..., Any]:
+            del example_inputs
+            captured_graphs.append(gm)
+            return gm.forward
+
+        gen = generate.WhileLoopGenerator(
+            model, max_new_tokens=5, eos_token_ids=(), batch_size=2, max_cache_len=16, compile=False
+        )
+        setattr(
+            gen,
+            "_runner",
+            cast(
+                Callable[..., torch.Tensor],
+                torch.compile(gen.decoder, backend=_capture_backend, fullgraph=True, dynamic=False),
+            ),
+        )
+
+        # Greedy (do_sample=False) and temperature=0 share one graph with direct argmax only.
+        got_greedy = gen.generate(prompt, do_sample=False)
+        got_zero_temp = gen.generate(prompt, do_sample=True, temperature=0.0)
+        self.assertEqual(len(captured_graphs), 1)
+        self.assertTrue(torch.equal(got_greedy, ref))
+        self.assertTrue(torch.equal(got_zero_temp, ref))
+
+        greedy_gm = captured_graphs[0]
+        body_gms = [
+            mod
+            for name, mod in greedy_gm.named_children()
+            if isinstance(mod, torch.fx.GraphModule) and "body" in name
+        ]
+        self.assertEqual(len(body_gms), 1)
+        for gm in (greedy_gm, body_gms[0]):
+            op_names = [
+                getattr(node.target, "__name__", str(node.target))
+                for node in gm.graph.nodes
+                if node.op in ("call_function", "call_method")
+            ]
+            self.assertNotIn("rand_like", op_names)
+            self.assertNotIn("log", op_names)
+            self.assertNotIn("where", op_names)
+            argmax_nodes = [
+                node
+                for node in gm.graph.nodes
+                if node.op in ("call_function", "call_method")
+                and getattr(node.target, "__name__", "") == "argmax"
+            ]
+            self.assertEqual(len(argmax_nodes), 1)
+            dim_arg = argmax_nodes[0].kwargs.get("dim", argmax_nodes[0].args[1] if len(argmax_nodes[0].args) > 1 else None)
+            self.assertEqual(dim_arg, -1)
+            logits_node = argmax_nodes[0].args[0]
+            self.assertIsInstance(logits_node, torch.fx.Node)
+            assert isinstance(logits_node, torch.fx.Node)
+            self.assertEqual(len(logits_node.users), 1)
+
+        # Stochastic sampling compiles one shared sampling graph reused across temperatures.
+        _manual_seed(77)
+        sampled_a = gen.generate(prompt, do_sample=True, temperature=0.8)
+        sampled_b = gen.generate(prompt, do_sample=True, temperature=1.2)
+        self.assertEqual(len(captured_graphs), 2)
+        self.assertEqual(tuple(sampled_a.shape), (2, 5))
+        self.assertEqual(tuple(sampled_b.shape), (2, 5))
+        sampled_body = [
+            mod
+            for name, mod in captured_graphs[1].named_children()
+            if isinstance(mod, torch.fx.GraphModule) and "body" in name
+        ]
+        self.assertEqual(len(sampled_body), 1)
+        sampled_ops = [
+            getattr(node.target, "__name__", str(node.target))
+            for node in sampled_body[0].graph.nodes
+            if node.op in ("call_function", "call_method")
+        ]
+        self.assertIn("rand_like", sampled_ops)
+        self.assertIn("where", sampled_ops)
+
+        # Switching back to greedy reuses the direct-argmax graph without recompiling.
+        self.assertTrue(torch.equal(gen.generate(prompt, do_sample=False), ref))
+        self.assertEqual(len(captured_graphs), 2)
+
+        # Direct WhileLoopDecoder greedy call omits sampling tensors cleanly.
+        direct_decoder = generate.WhileLoopDecoder(model, model.allocate_cache(2, 16), max_new_tokens=5, eos_token_ids=())
+        with torch.no_grad():
+            self.assertTrue(torch.equal(direct_decoder(prompt), ref))
+
     def test_qwen4_protocol_eager_aot_eager_and_repeated_reset(self) -> None:
         model = _tiny_qwen4(seed=17)
         prompt = torch.tensor([[3, 5, 7, 9], [4, 6, 8, 10]], dtype=torch.long)
@@ -428,6 +518,10 @@ class GenerateTest(unittest.TestCase):
             generate.WhileLoopGenerator(model, max_new_tokens=6, batch_size=1, max_cache_len=7, compile=False).generate(prompt)
         with self.assertRaisesRegex(ValueError, "attention_mask shape"):
             one_tok_gen.generate(prompt, attention_mask=torch.ones((1, 2), dtype=torch.long))
+        with self.assertRaisesRegex(ValueError, "do_sample and temperature"):
+            one_tok_gen.decoder(prompt, torch.tensor(True))
+        with self.assertRaisesRegex(ValueError, "do_sample and temperature"):
+            one_tok_gen.decoder(prompt, temperature=torch.tensor(1.0))
 
     def test_local_cuda_cudagraph_mark_and_clone_behavior(self) -> None:
         model = _tiny_qwen25(seed=23)
