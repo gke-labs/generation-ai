@@ -282,3 +282,129 @@ func TestTPSessionDefineFunction_OptimizationRecipeStore(t *testing.T) {
 	}
 	checkRanks("fallback", fbResp.GetHandle(), true, true)
 }
+
+func TestDefineFunction_OptimizationRecipePreservesNonSSAPasses(t *testing.T) {
+	ctx := t.Context()
+
+	// Single-GPU: matching recipe must still run paged KV and register the paged plan.
+	srv, worker, client, sid := newTestPlanFeedbackRouter(t)
+	srv.UsePagedKVPageSize(16)
+	store := NewOptimizationRecipeStore()
+	srv.UseOptimizationRecipeStore(store)
+
+	req := parseATenGraph(t, `%q: bf16[2, 8, 1, 64]
+%k: bf16[2, 2, 1, 64]
+%v: bf16[2, 2, 1, 64]
+%kc: bf16[2, 2, 64, 64]
+%vc: bf16[2, 2, 64, 64]
+%pos: i64[1]
+%x: bf16[2, 64]
+%y: bf16[2, 64]
+%nw: bf16[64]
+bound %w1: bf16[64, 32]
+bound %w2: bf16[64, 32]
+%kc1: bf16[2, 2, 64, 64] = aten.index_copy.default(%kc, 2, %pos, %k)
+%vc1: bf16[2, 2, 64, 64] = aten.index_copy.default(%vc, 2, %pos, %v)
+%a: bf16[2, 8, 1, 64] = vxpu.gqa_attention.default(%q, %kc1, %vc1, %pos, 0.125)
+%h: bf16[2, 64] = aten.add.Tensor(%x, %y)
+%n: bf16[2, 64] = aten.rms_norm.default(%h, [64], %nw, 1e-6)
+%o1: bf16[2, 32] = aten.mm.default(%n, %w1)
+%o2: bf16[2, 32] = aten.mm.default(%n, %w2)
+return %a, %o1, %o2`)
+	req.SessionId = sid
+	if err := store.Put(OptimizationRecipe{
+		GraphFingerprint: functionGraphSignature(req), Device: "cuda",
+		Steps: []OptimizationStep{
+			{Rule: fusedAddRMSNormRuleName, Enabled: true},
+			{Rule: horizontalMMRuleName, Enabled: false},
+		},
+	}); err != nil {
+		t.Fatalf("Put(paged recipe): %v", err)
+	}
+	defResp, err := client.DefineFunction(ctx, req)
+	if err != nil {
+		t.Fatalf("DefineFunction(paged recipe): %v", err)
+	}
+	got := worker.definedReqs[0]
+	if !hasOp(got, fusedAddRMSNormWorkerOp) || hasOp(got, "aten.split_with_sizes.default") || !hasOp(got, pagedGQAAttentionWorkerOp) {
+		t.Fatalf("single-GPU recipe+non-SSA mismatch: fused=%v horiz=%v paged=%v",
+			hasOp(got, fusedAddRMSNormWorkerOp), hasOp(got, "aten.split_with_sizes.default"), hasOp(got, pagedGQAAttentionWorkerOp))
+	}
+	if pagedSess := srv.pagedKV.getSession(sid); pagedSess == nil || pagedSess.functions[defResp.GetHandle()] == nil {
+		t.Fatalf("paged KV function plan was not registered on recipe hit")
+	}
+	if plan, ok := srv.functionPlans.Get(functionPlanKey{sessionID: sid, handle: defResp.GetHandle()}); !ok ||
+		!slices.Equal(ruleNames(plan.Rewrites), []string{fusedAddRMSNormRuleName, pagedKVRuleName}) {
+		t.Fatalf("recorded merged summary = (%v, %v), want [%s %s]", ok, ruleNames(plan.Rewrites), fusedAddRMSNormRuleName, pagedKVRuleName)
+	}
+
+	// TP: matching recipe must still run non-SSA TP all-reduce coalescing on every rank.
+	r0, r1 := newMockTPRank("r0-nonssa", 100), newMockTPRank("r1-nonssa", 200)
+	group, err := NewTPSessionGroup("tp-recipe-nonssa", []TPRankSession{
+		{Client: r0, SessionID: r0.sid},
+		{Client: r1, SessionID: r1.sid},
+	}, "cuda:0", false)
+	if err != nil {
+		t.Fatalf("NewTPSessionGroup: %v", err)
+	}
+	tpSrv := NewServer(nil, "", "", "nvidia-l4")
+	if err := tpSrv.RegisterTPSession(group); err != nil {
+		t.Fatalf("RegisterTPSession: %v", err)
+	}
+	tpStore := NewOptimizationRecipeStore()
+	tpSrv.UseOptimizationRecipeStore(tpStore)
+
+	putW := func() uint64 {
+		resp, err := tpSrv.PutTensor(ctx, &pb.PutTensorRequest{SessionId: group.SessionID(), Shape: []int64{64, 32}, Dtype: "bfloat16"})
+		if err != nil {
+			t.Fatalf("PutTensor: %v", err)
+		}
+		return resp.GetTensor().GetHandle()
+	}
+	tpReq := parseATenGraph(t, `%a: bf16[2, 64]
+%b: bf16[2, 64]
+%res: bf16[2, 64]
+%nw: bf16[64]
+bound %w1: bf16[64, 32]
+bound %w2: bf16[64, 32]
+%ar1: bf16[2, 64] = vxpu.tp_all_reduce_sum.default(%a)
+%ar2: bf16[2, 64] = vxpu.tp_all_reduce_sum.default(%b)
+%sum: bf16[2, 64] = aten.add.Tensor(%ar1, %ar2)
+%h: bf16[2, 64] = aten.add.Tensor(%sum, %res)
+%n: bf16[2, 64] = aten.rms_norm.default(%h, [64], %nw, 1e-6)
+%o1: bf16[2, 32] = aten.mm.default(%n, %w1)
+%o2: bf16[2, 32] = aten.mm.default(%n, %w2)
+return %o1, %o2`)
+	tpReq.SessionId = group.SessionID()
+	tpReq.BoundInputHandles = []uint64{putW(), putW()}
+	if err := tpStore.Put(OptimizationRecipe{
+		GraphFingerprint: functionGraphSignature(tpReq), Device: "cuda",
+		Steps: []OptimizationStep{
+			{Rule: fusedAddRMSNormRuleName, Enabled: true},
+			{Rule: horizontalMMRuleName, Enabled: false},
+		},
+	}); err != nil {
+		t.Fatalf("Put(tp recipe): %v", err)
+	}
+	tpDef, err := tpSrv.DefineFunction(ctx, tpReq)
+	if err != nil {
+		t.Fatalf("TP DefineFunction(non-SSA recipe): %v", err)
+	}
+	for i, rank := range []*mockTPRank{r0, r1} {
+		h := tpDef.GetHandle()
+		if i == 1 {
+			h = group.functions[h].rankHandles[1]
+		}
+		gotRank := rank.funcs[h]
+		arCount := 0
+		for _, op := range gotRank.GetOps() {
+			if op.GetOp() == TPAllReduceSumOp {
+				arCount++
+			}
+		}
+		if !hasOp(gotRank, fusedAddRMSNormWorkerOp) || hasOp(gotRank, "aten.split_with_sizes.default") || arCount != 1 {
+			t.Fatalf("TP rank %d recipe+non-SSA mismatch: fused=%v horiz=%v all_reduce_count=%d",
+				i, hasOp(gotRank, fusedAddRMSNormWorkerOp), hasOp(gotRank, "aten.split_with_sizes.default"), arCount)
+		}
+	}
+}

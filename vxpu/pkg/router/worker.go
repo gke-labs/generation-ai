@@ -1149,14 +1149,17 @@ func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionReque
 			rewritten  *pb.DefineFunctionRequest
 			usedRecipe bool
 		)
+		hbmBudget, hostRAMBudget := s.resolveAcceleratorMemoryBytes(rs), s.resolveHostMemoryBytes(rs)
+		pageSize := s.pagedKVPageSize.Load()
 		rewritten, rewrites, usedRecipe = applyStoredOptimizationRecipe(ctx, s.recipeStore.Load(), sessionID, fwd, rs.device, true)
-		if !usedRecipe {
-			hbmBudget, hostRAMBudget := s.resolveAcceleratorMemoryBytes(rs), s.resolveHostMemoryBytes(rs)
-			if pageSize := s.pagedKVPageSize.Load(); pageSize > 0 {
-				rewritten, rewrites, pagedPlan = rewriteDefineFunctionWithPagedKV(fwd, rs.device, activeRewriteRulesForDevice(rs.device, defaultRewriteRules), pageSize, hbmBudget, hostRAMBudget)
-			} else {
-				rewritten, rewrites = rewriteDefineFunctionForDevice(fwd, rs.device, hbmBudget, hostRAMBudget)
-			}
+		if usedRecipe {
+			var postRewrites []*pb.FunctionRewriteRuleInfo
+			rewritten, postRewrites, pagedPlan = rewriteDefineFunctionWithPagedKV(rewritten, rs.device, nil, pageSize, hbmBudget, hostRAMBudget)
+			rewrites = append(rewrites, postRewrites...)
+		} else if pageSize > 0 {
+			rewritten, rewrites, pagedPlan = rewriteDefineFunctionWithPagedKV(fwd, rs.device, activeRewriteRulesForDevice(rs.device, defaultRewriteRules), pageSize, hbmBudget, hostRAMBudget)
+		} else {
+			rewritten, rewrites = rewriteDefineFunctionForDevice(fwd, rs.device, hbmBudget, hostRAMBudget)
 		}
 		if len(rewrites) > 0 {
 			if !usedRecipe {
