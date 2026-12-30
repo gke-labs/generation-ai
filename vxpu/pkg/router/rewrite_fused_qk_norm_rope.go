@@ -68,7 +68,7 @@ func matchFusedQKNormRope(g *ssaGraph, add *ssaNode) *ssaRewrite {
 		return nil
 	}
 	qm, qs := g.meta(q.xSlot), g.meta(q.xSlot).GetShape()
-	for _, kAdd := range findCosRopeAdds(g, q.cosSlot, add) {
+	for _, kAdd := range findCosRopeTerms(g, q.cosSlot, add, nil, []string{"aten.add.Tensor"}) {
 		k, ok := parseNormRopeBranch(g, kAdd)
 		if !ok || k.cosSlot != q.cosSlot || k.sinSlot != q.sinSlot || k.eps != q.eps {
 			continue
@@ -77,7 +77,7 @@ func matchFusedQKNormRope(g *ssaGraph, add *ssaNode) *ssaRewrite {
 		if km.GetDtype() != qm.GetDtype() || ks[0] != qs[0] || ks[1] != qs[1] || ks[3] != qs[3] {
 			continue
 		}
-		anchor := pickQKRopeAnchor(g, q, k)
+		anchor := pickQKRopeAnchor(g, q.add, k.add, min(q.norm.idx, k.norm.idx), q.xSlot, k.xSlot, q.wSlot, k.wSlot, q.cosSlot, q.sinSlot)
 		if anchor == nil {
 			continue
 		}
@@ -99,61 +99,60 @@ func matchFusedQKNormRope(g *ssaGraph, add *ssaNode) *ssaRewrite {
 }
 
 func parseNormRopeBranch(g *ssaGraph, add *ssaNode) (normRopeBranch, bool) {
-	aSlot, bSlot, ok := matchResidualAdd(add.op)
 	shape, dtype := g.meta(add.outputs[0]).GetShape(), g.meta(add.outputs[0]).GetDtype()
-	if !ok || len(shape) != 4 || !fusedAddRMSNormDtypes[dtype] ||
+	if len(shape) != 4 || !fusedAddRMSNormDtypes[dtype] ||
 		shape[0] < 0 || shape[1] < 0 || shape[2] <= 0 || shape[3] <= 0 || shape[3]%2 != 0 {
 		return normRopeBranch{}, false
 	}
-	for _, pair := range [2][2]uint32{{aSlot, bSlot}, {bSlot, aSlot}} {
-		if br, ok := parseNormRopePair(g, add, pair[0], pair[1], shape, dtype); ok {
-			return br, true
-		}
+	normOut, cosSlot, sinSlot, branchNodes, cosSinNodes, ok := parseRotateHalfAdd(g, add, shape, dtype, 2, shape[0], shape[1], shape[2])
+	if !ok {
+		return normRopeBranch{}, false
 	}
-	return normRopeBranch{}, false
+	norm := g.producer(normOut)
+	if !g.noBarrierBetween(norm, add) {
+		return normRopeBranch{}, false
+	}
+	xSlot, normDim, wSlot, eps, okN := parseRMSNorm(norm.op)
+	if !okN || normDim != shape[3] || !metaMatches(g.meta(xSlot), shape, dtype) ||
+		!metaMatches(g.meta(normOut), shape, dtype) || !metaMatches(g.meta(wSlot), []int64{shape[3]}, dtype) {
+		return normRopeBranch{}, false
+	}
+	return normRopeBranch{add, norm, xSlot, wSlot, cosSlot, sinSlot, eps, slices.Concat(branchNodes, []*ssaNode{norm}, cosSinNodes)}, true
 }
 
-func parseNormRopePair(g *ssaGraph, add *ssaNode, cosMulSlot, sinMulSlot uint32, shape []int64, dtype string) (normRopeBranch, bool) {
-	cosMul, cAl := resolveOp(g, cosMulSlot, add, shape, dtype)
-	sinMul, sAl := resolveOp(g, sinMulSlot, add, shape, dtype)
-	if cosMul == nil || sinMul == nil {
-		return normRopeBranch{}, false
+func parseRotateHalfAdd(g *ssaGraph, add *ssaNode, shape []int64, dtype string, layout, b, s, h int64) (uint32, uint32, uint32, []*ssaNode, []*ssaNode, bool) {
+	aSlot, bSlot, ok := matchResidualAdd(add.op)
+	if !ok {
+		return 0, 0, 0, nil, nil, false
 	}
-	cm0, cm1, okC := matchBinaryOp(cosMul.op, "aten.mul.Tensor")
-	sm0, sm1, okS := matchBinaryOp(sinMul.op, "aten.mul.Tensor")
-	if !okC || !okS {
-		return normRopeBranch{}, false
+	for _, pair := range [2][2]uint32{{aSlot, bSlot}, {bSlot, aSlot}} {
+		cosMul, cAl := resolveOp(g, pair[0], add, shape, dtype)
+		sinMul, sAl := resolveOp(g, pair[1], add, shape, dtype)
+		if cosMul == nil || sinMul == nil {
+			continue
+		}
+		cm0, cm1, okC := matchBinaryOp(cosMul.op, "aten.mul.Tensor")
+		sm0, sm1, okS := matchBinaryOp(sinMul.op, "aten.mul.Tensor")
+		if !okC || !okS {
+			continue
+		}
+		for _, sp := range [2][2]uint32{{sm0, sm1}, {sm1, sm0}} {
+			xSlot, rotNodes, okRot := parseRotateHalf(g, sp[0], add, shape, dtype)
+			if !okRot {
+				continue
+			}
+			cSlot, xAl, okX := matchOtherMulOperand(g, add, cm0, cm1, xSlot)
+			if !okX {
+				continue
+			}
+			cosSlot, cosP, okCos := peelCosSinForLayout(g, cSlot, add, b, s, h, shape[3], layout, false, dtype, "")
+			sinSlot, sinP, okSin := peelCosSinForLayout(g, sp[1], add, b, s, h, shape[3], layout, false, dtype, "")
+			if okCos && okSin && metaMatches(g.meta(cosSlot), g.meta(sinSlot).GetShape(), g.meta(sinSlot).GetDtype()) {
+				return xSlot, cosSlot, sinSlot, slices.Concat([]*ssaNode{add, cosMul, sinMul}, cAl, sAl, xAl, rotNodes), slices.Concat(cosP, sinP), true
+			}
+		}
 	}
-	b, s, h, d := shape[0], shape[1], shape[2], shape[3]
-	for _, sp := range [2][2]uint32{{sm0, sm1}, {sm1, sm0}} {
-		normOut, rotNodes, ok := parseRotateHalf(g, sp[0], add, shape, dtype)
-		if !ok {
-			continue
-		}
-		cSlot, xAl := cm1, []*ssaNode(nil)
-		if base, al := g.stripTransparent(cm0, add, peelAliases); base == normOut {
-			xAl = al
-		} else if base, al := g.stripTransparent(cm1, add, peelAliases); base == normOut {
-			cSlot, xAl = cm0, al
-		} else {
-			continue
-		}
-		norm := g.producer(normOut)
-		if !g.noBarrierBetween(norm, add) {
-			continue
-		}
-		xSlot, normDim, wSlot, eps, ok := parseRMSNorm(norm.op)
-		cosSlot, cosP, okCos := peelCosSin(g, cSlot, add, b, s, h, d, dtype)
-		sinSlot, sinP, okSin := peelCosSin(g, sp[1], add, b, s, h, d, dtype)
-		if !ok || normDim != d || !okCos || !okSin ||
-			!metaMatches(g.meta(xSlot), shape, dtype) || !metaMatches(g.meta(normOut), shape, dtype) ||
-			!metaMatches(g.meta(wSlot), []int64{d}, dtype) || !slices.Equal(g.meta(cosSlot).GetShape(), g.meta(sinSlot).GetShape()) {
-			continue
-		}
-		matched := slices.Concat([]*ssaNode{add, cosMul, sinMul, norm}, cAl, sAl, xAl, rotNodes, cosP, sinP)
-		return normRopeBranch{add, norm, xSlot, wSlot, cosSlot, sinSlot, eps, matched}, true
-	}
-	return normRopeBranch{}, false
+	return 0, 0, 0, nil, nil, false
 }
 
 func parseRotateHalf(g *ssaGraph, slot uint32, at *ssaNode, shape []int64, dtype string) (uint32, []*ssaNode, bool) {
@@ -162,18 +161,10 @@ func parseRotateHalf(g *ssaGraph, slot uint32, at *ssaNode, shape []int64, dtype
 		return 0, nil, false
 	}
 	catArgs, okC := bindOp(cat.op, "aten.cat.default", 0, "tensors", "dim")
-	if !okC || !isLastDimArg(catArgs[1], len(shape)) {
-		return 0, nil, false
-	}
-	items := catArgs[0].GetSequenceVal().GetItems()
-	if _, okSeq := catArgs[0].GetKind().(*pb.OpArg_SequenceVal); !okSeq || len(items) != 2 {
-		return 0, nil, false
-	}
-	negHiSlot, okA := argSlot(items[0])
-	loSlot, okB := argSlot(items[1])
+	negHiSlot, loSlot, okPair := parseTwoSlotSeq(catArgs)
 	half := []int64{shape[0], shape[1], shape[2], shape[3] / 2}
 	neg, negAl := resolveOp(g, negHiSlot, at, half, dtype)
-	if !okA || !okB || neg == nil {
+	if !okC || !okPair || !isLastDimArg(catArgs[1], len(shape)) || neg == nil {
 		return 0, nil, false
 	}
 	negArgs, okN := bindOp(neg.op, "aten.neg.default", 0, "self")
@@ -181,30 +172,92 @@ func parseRotateHalf(g *ssaGraph, slot uint32, at *ssaNode, shape []int64, dtype
 		return 0, nil, false
 	}
 	hiArg, okH := argSlot(negArgs[0])
-	hiSlice, hiAl := resolveOp(g, hiArg, at, half, dtype)
-	loSlice, loAl := resolveOp(g, loSlot, at, half, dtype)
-	if !okH || hiSlice == nil || loSlice == nil {
+	if !okH {
 		return 0, nil, false
 	}
-	hiIn, okHi := parseSliceLastDim(hiSlice.op, len(shape), shape[3], shape[3]/2, shape[3])
-	loIn, okLo := parseSliceLastDim(loSlice.op, len(shape), shape[3], 0, shape[3]/2)
-	hiNorm, hiNAl := g.stripTransparent(hiIn, at, peelAliases)
-	loNorm, loNAl := g.stripTransparent(loIn, at, peelAliases)
-	if !okHi || !okLo || hiNorm != loNorm {
+	xSlot, splitNodes, okSp := parseLastDimPartition(g, loSlot, hiArg, at, shape, dtype, shape[3]/2, shape[3]/2)
+	if !okSp {
 		return 0, nil, false
 	}
-	return hiNorm, slices.Concat([]*ssaNode{cat, neg, hiSlice, loSlice}, catAl, negAl, hiAl, loAl, hiNAl, loNAl), true
+	return xSlot, slices.Concat([]*ssaNode{cat, neg}, catAl, negAl, splitNodes), true
 }
 
-func peelCosSin(g *ssaGraph, slot uint32, at *ssaNode, b, s, h, d int64, dtype string) (uint32, []*ssaNode, bool) {
-	if !isAligned4DShape(g.meta(slot).GetShape(), b, s, h, d) || g.meta(slot).GetDtype() != dtype {
+func parseLastDimPartition(g *ssaGraph, firstSlot, secondSlot uint32, at *ssaNode, fullShape []int64, dtype string, firstLen, secondLen int64) (uint32, []*ssaNode, bool) {
+	rank, d := len(fullShape), fullShape[len(fullShape)-1]
+	p0, al0 := resolveOp(g, firstSlot, at, append(slices.Clone(fullShape[:rank-1]), firstLen), dtype)
+	p1, al1 := resolveOp(g, secondSlot, at, append(slices.Clone(fullShape[:rank-1]), secondLen), dtype)
+	if p0 == nil || p1 == nil {
 		return 0, nil, false
 	}
-	cur := slot
+	if p0 == p1 {
+		b0, _ := g.stripTransparent(firstSlot, at, peelAliases)
+		b1, _ := g.stripTransparent(secondSlot, at, peelAliases)
+		if len(p0.outputs) != 2 || b0 != p0.outputs[0] || b1 != p0.outputs[1] {
+			return 0, nil, false
+		}
+		var src uint32
+		var ok bool
+		switch p0.op.GetOp() {
+		case "aten.chunk.default":
+			if a, okB := bindOp(p0.op, "aten.chunk.default", 2, "self", "chunks", "dim"); okB && isLastDimArg(a[2], rank) {
+				v, okV := argInt(a[1])
+				src, ok = argSlot(a[0])
+				ok = ok && okV && v == 2 && firstLen == secondLen
+			}
+		case "aten.split_with_sizes.default":
+			if a, okB := bindOp(p0.op, "aten.split_with_sizes.default", 2, "self", "split_sizes", "dim"); okB && isLastDimArg(a[2], rank) {
+				if sz := a[1].GetSequenceVal().GetItems(); len(sz) == 2 {
+					s0, ok0 := argInt(sz[0])
+					s1, ok1 := argInt(sz[1])
+					src, ok = argSlot(a[0])
+					ok = ok && ok0 && ok1 && s0 == firstLen && s1 == secondLen
+				}
+			}
+		}
+		if !ok || !metaMatches(g.meta(src), fullShape, dtype) {
+			return 0, nil, false
+		}
+		base, al := g.stripTransparent(src, at, peelAliases)
+		return base, slices.Concat([]*ssaNode{p0}, al0, al1, al), true
+	}
+	in0, ok0 := parseSliceLastDim(p0.op, rank, d, 0, firstLen)
+	in1, ok1 := parseSliceLastDim(p1.op, rank, d, firstLen, d)
+	if !ok0 || !ok1 || !metaMatches(g.meta(in0), fullShape, dtype) || !metaMatches(g.meta(in1), fullShape, dtype) {
+		return 0, nil, false
+	}
+	b0, bAl0 := g.stripTransparent(in0, at, peelAliases)
+	b1, bAl1 := g.stripTransparent(in1, at, peelAliases)
+	return b0, slices.Concat([]*ssaNode{p0, p1}, al0, al1, bAl0, bAl1), b0 == b1
+}
+
+func parseTwoSlotSeq(args []*pb.OpArg) (uint32, uint32, bool) {
+	if len(args) == 0 || args[0] == nil {
+		return 0, 0, false
+	}
+	seq, ok := args[0].GetKind().(*pb.OpArg_SequenceVal)
+	if !ok || len(seq.SequenceVal.GetItems()) != 2 {
+		return 0, 0, false
+	}
+	a, okA := argSlot(seq.SequenceVal.GetItems()[0])
+	b, okB := argSlot(seq.SequenceVal.GetItems()[1])
+	return a, b, okA && okB
+}
+
+func peelCosSinForLayout(g *ssaGraph, slot uint32, at *ssaNode, b, s, h, d, layout int64, rank3 bool, curDtype, castToDtype string) (uint32, []*ssaNode, bool) {
+	if !isAlignedCosShape(g.meta(slot).GetShape(), b, s, h, d, layout, rank3) || g.meta(slot).GetDtype() != curDtype {
+		return 0, nil, false
+	}
+	cur, dtype := slot, curDtype
 	var peeled []*ssaNode
 	for range len(g.nodes) {
 		curShape := g.meta(cur).GetShape()
 		if isCosBaseShape(curShape, b, s, d) {
+			if castToDtype != "" && dtype != castToDtype {
+				if src, cn, ok := peelCastOp(g, cur, at, curShape, castToDtype); ok {
+					base, al := g.stripTransparent(src, at, peelAliases)
+					return base, slices.Concat(peeled, cn, al), true
+				}
+			}
 			base, al := g.stripTransparent(cur, at, peelAliases)
 			return base, append(peeled, al...), true
 		}
@@ -212,8 +265,14 @@ func peelCosSin(g *ssaGraph, slot uint32, at *ssaNode, b, s, h, d int64, dtype s
 		if !g.noBarrierBetween(p, at) || p.op.GetUnpackOutputs() != 0 {
 			return 0, nil, false
 		}
+		if castToDtype != "" && dtype != castToDtype {
+			if src, ok := parsePureCast(p.op); ok && metaMatches(g.meta(src), curShape, castToDtype) {
+				cur, dtype, peeled = src, castToDtype, append(peeled, p)
+				continue
+			}
+		}
 		src, ok := firstSlotArg(p.op)
-		if !ok || g.meta(src).GetDtype() != dtype || !stepCosSinView(p.op, curShape, g.meta(src).GetShape(), b, s, h, d) {
+		if !ok || g.meta(src).GetDtype() != dtype || !stepCosSinViewForLayout(p.op, curShape, g.meta(src).GetShape(), b, s, h, d, layout) {
 			return 0, nil, false
 		}
 		cur, peeled = src, append(peeled, p)
@@ -221,7 +280,14 @@ func peelCosSin(g *ssaGraph, slot uint32, at *ssaNode, b, s, h, d int64, dtype s
 	return 0, nil, false
 }
 
-func isAligned4DShape(sh []int64, b, s, h, d int64) bool {
+func isAlignedCosShape(sh []int64, b, s, h, d, layout int64, rank3 bool) bool {
+	if rank3 {
+		return isCosBaseShape(sh, b, s, d)
+	}
+	if layout == 1 {
+		return (len(sh) == 2 && sh[0] == s && sh[1] == d) || (len(sh) == 3 && sh[0] == 1 && sh[1] == s && sh[2] == d) ||
+			(len(sh) == 4 && (sh[0] == 1 || sh[0] == b) && (sh[1] == 1 || sh[1] == h) && sh[2] == s && sh[3] == d)
+	}
 	return (len(sh) == 3 && sh[0] == s && sh[1] == 1 && sh[2] == d) ||
 		(len(sh) == 4 && (sh[0] == 1 || sh[0] == b) && sh[1] == s && (sh[2] == 1 || sh[2] == h) && sh[3] == d)
 }
@@ -231,22 +297,38 @@ func isCosBaseShape(sh []int64, b, s, d int64) bool {
 		(len(sh) == 3 && (sh[0] == 1 || sh[0] == b) && sh[1] == s && sh[2] == d)
 }
 
-func stepCosSinView(op *pb.FunctionOp, cur, src []int64, b, s, h, d int64) bool {
+func stepCosSinViewForLayout(op *pb.FunctionOp, cur, src []int64, b, s, h, d, layout int64) bool {
 	switch op.GetOp() {
 	case "aten.alias.default", "aten.detach.default", "aten.contiguous.default":
 		return len(op.GetArgs()) == 1 && len(op.GetKwargs()) == 0 && slices.Equal(cur, src)
 	case "aten.expand.default":
 		a, ok := bindOp(op, "aten.expand.default", 0, "self", "size", "implicit")
-		return ok && a[1] != nil && len(src) <= len(cur) && isAligned4DShape(src, b, s, h, d) &&
-			(len(src) == 3 || ((src[0] == 1 || src[0] == cur[0]) && (src[2] == 1 || src[2] == cur[2])))
+		return ok && a[1] != nil && len(src) <= len(cur) && isAlignedCosShape(src, b, s, h, d, layout, false) &&
+			(len(src) < 4 || ((src[0] == 1 || src[0] == cur[0]) && (src[layout] == 1 || src[layout] == cur[layout])))
 	case "aten.unsqueeze.default":
 		a, ok := bindOp(op, "aten.unsqueeze.default", 0, "self", "dim")
 		if !ok {
 			return false
 		}
 		dim, okD := argNormDim(a[1], len(src)+1)
-		return okD && ((len(src) == 3 && len(cur) == 4 && dim == 0 && isAligned4DShape(src, b, s, h, d)) ||
-			(isCosBaseShape(src, b, s, d) && ((len(src) == 2 && len(cur) == 3 && dim == 1) || (len(src) == 3 && len(cur) == 4 && dim == 2 && cur[2] == 1))))
+		if !okD {
+			return false
+		}
+		if len(src) == 2 && len(cur) == 3 && isCosBaseShape(src, b, s, d) {
+			return (layout == 1 && dim == 0) || (layout == 2 && dim == 1)
+		}
+		if len(src) == 3 && len(cur) == 4 {
+			if layout == 2 && dim == 0 && isAlignedCosShape(src, b, s, h, d, 2, false) {
+				return true
+			}
+			if isCosBaseShape(src, b, s, d) && cur[layout] == 1 {
+				if layout == 1 {
+					return dim == 1 || (dim == 0 && src[0] == 1 && cur[0] == 1) || (s == 1 && dim == 2)
+				}
+				return dim == 2 || (s == 1 && dim == 1)
+			}
+		}
+		return false
 	case "aten.view.default", "aten.reshape.default":
 		if len(op.GetArgs()) != 2 || len(op.GetKwargs()) != 0 {
 			return false
@@ -254,10 +336,11 @@ func stepCosSinView(op *pb.FunctionOp, cur, src []int64, b, s, h, d int64) bool 
 		if slices.Equal(cur, src) {
 			return true
 		}
-		if len(cur) == 4 && cur[2] != 1 {
+		if len(cur) == 4 && cur[layout] != 1 {
 			return false
 		}
-		if isAligned4DShape(src, b, s, h, d) && (len(src) == 3 || (src[0] == 1 && src[2] == 1)) && (len(cur) == 3 || cur[0] == 1) {
+		if isAlignedCosShape(src, b, s, h, d, layout, false) &&
+			(len(src) < 4 || (src[0] == 1 && src[layout] == 1)) && (len(cur) < 4 || cur[0] == 1) {
 			return true
 		}
 		curB, srcB := int64(1), int64(1)
@@ -272,40 +355,41 @@ func stepCosSinView(op *pb.FunctionOp, cur, src []int64, b, s, h, d int64) bool 
 	return false
 }
 
-func findCosRopeAdds(g *ssaGraph, cosSlot uint32, qAdd *ssaNode) []*ssaNode {
-	q, seen, seenAdd := []uint32{cosSlot}, map[uint32]bool{cosSlot: true}, map[int]bool{}
-	var adds []*ssaNode
-	for ; len(q) > 0; q = q[1:] {
-		for _, u := range g.uses(q[0]) {
-			if !g.noBarrierBetween(u, qAdd) || len(u.outputs) != 1 {
+func findCosRopeTerms(g *ssaGraph, cosSlot uint32, qTerm *ssaNode, extraTraverse map[string]bool, termOps []string) []*ssaNode {
+	queue, seen, seenTerm := []uint32{cosSlot}, map[uint32]bool{cosSlot: true}, map[int]bool{}
+	var terms []*ssaNode
+	for ; len(queue) > 0; queue = queue[1:] {
+		for _, u := range g.uses(queue[0]) {
+			if !g.noBarrierBetween(u, qTerm) || len(u.outputs) != 1 {
 				continue
 			}
-			out := u.outputs[0]
-			if (cosSinViewOps[u.op.GetOp()] || u.op.GetOp() == "aten.mul.Tensor") && !seen[out] {
-				seen[out], q = true, append(q, out)
-			} else if u.op.GetOp() == "aten.add.Tensor" && u.idx > qAdd.idx && !seenAdd[u.idx] {
-				seenAdd[u.idx], adds = true, append(adds, u)
+			op, out := u.op.GetOp(), u.outputs[0]
+			if u.idx > qTerm.idx && slices.Contains(termOps, op) && !seenTerm[u.idx] {
+				seenTerm[u.idx], terms = true, append(terms, u)
+			}
+			if !seen[out] && (cosSinViewOps[op] || op == "aten.mul.Tensor" || extraTraverse[op]) {
+				seen[out], queue = true, append(queue, out)
 			}
 		}
 	}
-	slices.SortFunc(adds, func(a, b *ssaNode) int { return cmp.Compare(a.idx, b.idx) })
-	return adds
+	slices.SortFunc(terms, func(a, b *ssaNode) int { return cmp.Compare(a.idx, b.idx) })
+	return terms
 }
 
-func pickQKRopeAnchor(g *ssaGraph, q, k normRopeBranch) *ssaNode {
-	minAnchor, maxAnchor := 0, max(q.add.idx, k.add.idx)
-	for _, in := range []uint32{q.xSlot, k.xSlot, q.wSlot, k.wSlot, q.cosSlot, q.sinSlot} {
+func pickQKRopeAnchor(g *ssaGraph, qTerm, kTerm *ssaNode, preferredIdx int, inputs ...uint32) *ssaNode {
+	minAnchor, maxAnchor := 0, max(qTerm.idx, kTerm.idx)
+	for _, in := range inputs {
 		if p := g.producer(in); p != nil {
 			minAnchor = max(minAnchor, p.idx+1)
 		}
 	}
-	for _, out := range []uint32{q.add.outputs[0], k.add.outputs[0]} {
+	for _, out := range []uint32{qTerm.outputs[0], kTerm.outputs[0]} {
 		for _, u := range g.uses(out) {
 			maxAnchor = min(maxAnchor, u.idx)
 		}
 	}
-	idx := max(min(q.norm.idx, k.norm.idx), minAnchor)
-	if idx > maxAnchor || !g.noBarrierBetween(&g.nodes[idx], q.add) {
+	idx := max(preferredIdx, minAnchor)
+	if idx > maxAnchor || !g.noBarrierBetween(&g.nodes[idx], qTerm) {
 		return nil
 	}
 	return &g.nodes[idx]
