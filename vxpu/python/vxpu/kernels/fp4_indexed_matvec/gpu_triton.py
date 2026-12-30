@@ -22,7 +22,7 @@ import torch
 from .. import variant
 from .._triton_util import (
     launch_device_context,
-    load_triton_kernel,
+    load_triton_kernels,
     make_triton_applies,
     next_pow2,
     register_triton_op,
@@ -31,11 +31,22 @@ from .._triton_util import (
 )
 from . import validate_fp4_indexed_matvec_args
 
-_kernel: Any = load_triton_kernel(__package__, "fp4_indexed_matvec_kernel")
+_MIN_U32_CAPABILITY: tuple[int, int] = (8, 0)
+
+_u32_kernel, _kernel = load_triton_kernels(
+    __package__, "fp4_indexed_matvec_u32_kernel", "fp4_indexed_matvec_kernel"
+)
 
 
-def _select_tiles(N: int, K: int, block_size: int, top_k: int) -> tuple[int, int, int, int, int]:
-    """Chooses (BN, BK, BK_TAIL, num_warps, scale_mode) for the Triton FP4 indexed matvec kernel."""
+def _supports_u32_kernel(device: torch.device) -> bool:
+    """Returns True when the target CUDA device supports fma.rn.bf16x2 (SM >= 8.0)."""
+    if not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability(device) >= _MIN_U32_CAPABILITY
+
+
+def _select_tiles(N: int, K: int, block_size: int, top_k: int) -> tuple[int, int, int, int, int, bool]:
+    """Chooses (BN, BK, BK_TAIL, num_warps, scale_mode, use_u32) for FP4 indexed matvec."""
     if K >= 512:
         bk = 512
     else:
@@ -66,14 +77,22 @@ def _select_tiles(N: int, K: int, block_size: int, top_k: int) -> tuple[int, int
         if cand < bk and cand % block_size == 0:
             bk_tail = cand
 
-    if scale_mode in (0, 1) and N >= 2048 and ((N + 15) // 16) * top_k >= 1024 and K <= 2304:
+    use_u32 = scale_mode == 0 and block_size % 8 == 0 and K % 8 == 0 and bk >= 16
+
+    if use_u32 and N >= 2048 and ((N + 31) // 32) * top_k >= 512 and K <= 2304:
+        bn = 32
+        num_warps = 4 if bk >= 512 else 2
+    elif use_u32 and N >= 1024 and ((N + 15) // 16) * top_k >= 256:
+        bn = 16
+        num_warps = 4
+    elif scale_mode in (0, 1) and N >= 2048 and ((N + 15) // 16) * top_k >= 1024 and K <= 2304:
         bn = 16
         num_warps = 2
     else:
         bn = 8
         num_warps = 4 if bk >= 128 else 2
 
-    return bn, bk, bk_tail, num_warps, scale_mode
+    return bn, bk, bk_tail, num_warps, scale_mode, use_u32
 
 
 def _run_fp4_indexed_matvec(
@@ -106,10 +125,60 @@ def _run_fp4_indexed_matvec(
     stride_xr = x_c.stride(1) if x_c.ndim == 3 else 0
 
     block_size = K // num_blocks
-    bn, bk, bk_tail, num_warps, scale_mode = _select_tiles(N, K, block_size, top_k)
+    bn, bk, bk_tail, num_warps, scale_mode, use_u32 = _select_tiles(N, K, block_size, top_k)
     rem = K % bk
+    can_u32 = (
+        use_u32
+        and _u32_kernel is not None
+        and w_c.stride(1) % 4 == 0
+        and w_c.stride(0) % 4 == 0
+        and w_c.storage_offset() % 4 == 0
+        and _supports_u32_kernel(x.device)
+    )
+    if can_u32:
+        w_i32 = w_c.view(torch.int32)
+        n_blocks = (N + bn - 1) // bn
+        single_main = (K // bk == 1) if bk_tail > 0 else (K <= bk)
+        align4 = w_i32.stride(1) % 4 == 0 and w_i32.stride(0) % 4 == 0
+        kern: Any = wrap_triton(_u32_kernel, traced=traced)
+        with launch_device_context(x.device, traced=traced):
+            kern[(n_blocks * m * top_k,)](
+                x_c,
+                w_i32,
+                s_c,
+                idx_c,
+                y,
+                E,
+                N,
+                K,
+                num_blocks,
+                top_k,
+                stride_xm,
+                stride_xr,
+                w_i32.stride(0),
+                w_i32.stride(1),
+                s_c.stride(0),
+                s_c.stride(1),
+                BLOCK_SIZE=block_size,
+                BN=bn,
+                BK=bk,
+                BK_TAIL=bk_tail,
+                IS_E8M0=is_e8m0,
+                EVEN_K=(rem == 0),
+                EVEN_TAIL=(bk_tail > 0 and rem == bk_tail),
+                EVEN_N=(N % bn == 0),
+                ALIGN4=align4,
+                SINGLE_MAIN=single_main,
+                num_warps=num_warps,
+                num_stages=1 if single_main else 2,
+            )
+        return y
+
+    if use_u32 and bn > 16:
+        bn = 16
+        num_warps = 2
     n_blocks = (N + bn - 1) // bn
-    kern: Any = wrap_triton(_kernel, traced=traced)
+    kern = wrap_triton(_kernel, traced=traced)
     with launch_device_context(x.device, traced=traced):
         kern[(n_blocks * m * top_k,)](
             x_c,
@@ -155,7 +224,7 @@ def _fp4_indexed_matvec_triton_op(
 
 @variant(
     when="fused Triton CUDA FP4 E2M1 indexed matvec for packed MoE decode without weight materialization",
-    applies=make_triton_applies(_kernel),
+    applies=make_triton_applies(_u32_kernel, _kernel),
 )
 def gpu_triton(
     x: torch.Tensor,

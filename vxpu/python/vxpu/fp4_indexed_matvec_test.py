@@ -201,14 +201,15 @@ class FP4IndexedMatvecTest(unittest.TestCase):
 
     def test_select_tiles_tp4_decode_and_non_pow2_k(self) -> None:
         select_tiles = getattr(fp4_matvec_triton, "_select_tiles")
-        self.assertEqual(select_tiles(1152, 5120, 32, 6), (8, 512, 0, 4, 0))
-        self.assertEqual(select_tiles(5120, 576, 32, 6), (16, 512, 64, 2, 0))
-        self.assertEqual(select_tiles(5120, 1152, 32, 6), (16, 512, 128, 2, 0))
-        self.assertEqual(select_tiles(5120, 288, 32, 6), (16, 256, 32, 2, 0))
-        self.assertEqual(select_tiles(5120, 608, 32, 6), (16, 512, 128, 2, 0))
-        self.assertEqual(select_tiles(5120, 896, 32, 6), (16, 512, 0, 2, 0))
-        self.assertEqual(select_tiles(1152, 5120, 512, 6), (8, 512, 0, 4, 1))
-        self.assertEqual(select_tiles(97, 170, 10, 4), (8, 256, 0, 4, 2))
+        self.assertEqual(select_tiles(1152, 5120, 32, 6), (16, 512, 0, 4, 0, True))
+        self.assertEqual(select_tiles(5120, 576, 32, 6), (32, 512, 64, 4, 0, True))
+        self.assertEqual(select_tiles(5120, 1152, 32, 6), (32, 512, 128, 4, 0, True))
+        self.assertEqual(select_tiles(5120, 288, 32, 6), (32, 256, 32, 2, 0, True))
+        self.assertEqual(select_tiles(5120, 608, 32, 6), (32, 512, 128, 4, 0, True))
+        self.assertEqual(select_tiles(5120, 896, 32, 6), (32, 512, 0, 4, 0, True))
+        self.assertEqual(select_tiles(1152, 5120, 512, 6), (8, 512, 0, 4, 1, False))
+        self.assertEqual(select_tiles(97, 170, 10, 4), (8, 256, 0, 4, 2, False))
+        self.assertEqual(select_tiles(128, 576, 4, 6), (8, 512, 64, 4, 0, False))
 
     @testutil.requires_cuda_triton
     def test_gpu_triton_matches_naive_and_reference(self) -> None:
@@ -218,7 +219,9 @@ class FP4IndexedMatvecTest(unittest.TestCase):
 
         cases = (
             "1x5120->1152 e=384 k=6",  # TP=4 gate_up decode (block_size=32, 2D)
-            "1x576->5120 e=384 k=6 3d",  # TP=4 down decode (non-pow2 K=576, BK_TAIL=64, BN=16)
+            "1x576->5120 e=384 k=6 3d",  # TP=4 down decode (non-pow2 K=576, BK_TAIL=64, BN=32)
+            "4x5120->1152 e=64 k=6",  # TP=4 gate_up m > 1
+            "4x576->5120 e=64 k=6 3d",  # TP=4 down m > 1
             "1x5120->2304 e=384 k=6",
             "8x5120->2304 e=384 k=6",
             "1x2304->5120 e=384 k=6 3d",
@@ -249,22 +252,49 @@ class FP4IndexedMatvecTest(unittest.TestCase):
             dispatched = cast(torch.Tensor, torch.ops.vxpu.fp4_indexed_matvec.default(x, w, s, idx))
             torch.testing.assert_close(dispatched, got, rtol=0.0, atol=0.0)
 
-        # Direct kernel parity for float16 and float32 activations on non-pow2 K=576.
-        x_bf16, w_dt, s_dt, idx_dt = op_mod.inputs("2x576->128 e=16 k=6 3d", device="cuda", seed=55)
+        # Direct kernel parity for float16 and float32 activations on non-pow2 K=576 and K=5120.
         kern = getattr(fp4_matvec_triton, "_kernel")
-        s_u8 = s_dt.view(torch.uint8)
-        for act_dtype, tol in ((torch.float16, 2e-2), (torch.float32, 1e-3)):
-            x_dt = x_bf16.to(act_dtype)
-            y_dt = torch.empty((2, 6, 128), dtype=act_dtype, device="cuda")
-            kern[((128 // 8) * 2 * 6,)](
-                x_dt, w_dt, s_u8, idx_dt, y_dt, 16, 128, 576, 18, 6,
-                x_dt.stride(0), x_dt.stride(1), w_dt.stride(0), w_dt.stride(1), s_u8.stride(0), s_u8.stride(1),
-                BLOCK_SIZE=32, BN=8, BK=512, BK_TAIL=64, IS_E8M0=True, SCALE_MODE=0,
-                EVEN_K=False, EVEN_TAIL=True, EVEN_N=True, num_warps=4, num_stages=2,
+        u32_kern = getattr(fp4_matvec_triton, "_u32_kernel")
+        for spec, bk_tail, single_main in (
+            ("2x576->128 e=16 k=6 3d", 64, True),
+            ("2x5120->128 e=16 k=6", 0, False),
+        ):
+            x_bf16, w_dt, s_dt, idx_dt = op_mod.inputs(spec, device="cuda", seed=55)
+            E_dt, N_dt, K_dt, nb_dt, tk_dt = op_mod.validate_fp4_indexed_matvec_args(x_bf16, w_dt, s_dt, idx_dt)
+            s_u8 = s_dt.view(torch.uint8)
+            w_i32 = w_dt.view(torch.int32)
+            w_f32 = layers.dequantize_fp4(
+                w_dt.index_select(0, idx_dt.reshape(-1)),
+                s_dt.index_select(0, idx_dt.reshape(-1)),
+                torch.float32,
             )
-            w_f32 = layers.dequantize_fp4(w_dt.index_select(0, idx_dt.reshape(-1)), s_dt.index_select(0, idx_dt.reshape(-1)), torch.float32)
-            want_dt = torch.bmm(w_f32, x_dt.reshape(-1, 576).to(torch.float32).unsqueeze(-1)).squeeze(-1).reshape(2, 6, 128).to(act_dtype)
-            torch.testing.assert_close(y_dt, want_dt, rtol=tol, atol=tol)
+            for act_dtype, tol in ((torch.float16, 2e-2), (torch.float32, 1e-3)):
+                x_dt = x_bf16.to(act_dtype)
+                x_flat = x_dt.repeat_interleave(tk_dt, dim=0) if x_dt.ndim == 2 else x_dt.reshape(-1, K_dt)
+                want_dt = torch.bmm(w_f32, x_flat.to(torch.float32).unsqueeze(-1)).squeeze(-1).reshape(
+                    x_dt.shape[0], tk_dt, N_dt
+                ).to(act_dtype)
+                sxr = x_dt.stride(1) if x_dt.ndim == 3 else 0
+
+                y_dt = torch.empty((x_dt.shape[0], tk_dt, N_dt), dtype=act_dtype, device="cuda")
+                kern[((N_dt // 8) * x_dt.shape[0] * tk_dt,)](
+                    x_dt, w_dt, s_u8, idx_dt, y_dt, E_dt, N_dt, K_dt, nb_dt, tk_dt,
+                    x_dt.stride(0), sxr, w_dt.stride(0), w_dt.stride(1), s_u8.stride(0), s_u8.stride(1),
+                    BLOCK_SIZE=32, BN=8, BK=512, BK_TAIL=bk_tail, IS_E8M0=True, SCALE_MODE=0,
+                    EVEN_K=(K_dt % 512 == 0), EVEN_TAIL=(bk_tail > 0), EVEN_N=True, num_warps=4, num_stages=2,
+                )
+                torch.testing.assert_close(y_dt, want_dt, rtol=tol, atol=tol)
+
+                if torch.cuda.get_device_capability(x_dt.device) >= (8, 0):
+                    y_u32 = torch.empty((x_dt.shape[0], tk_dt, N_dt), dtype=act_dtype, device="cuda")
+                    u32_kern[((N_dt // 16) * x_dt.shape[0] * tk_dt,)](
+                        x_dt, w_i32, s_u8, idx_dt, y_u32, E_dt, N_dt, K_dt, nb_dt, tk_dt,
+                        x_dt.stride(0), sxr, w_i32.stride(0), w_i32.stride(1), s_u8.stride(0), s_u8.stride(1),
+                        BLOCK_SIZE=32, BN=16, BK=512, BK_TAIL=bk_tail, IS_E8M0=True,
+                        EVEN_K=(K_dt % 512 == 0), EVEN_TAIL=(bk_tail > 0), EVEN_N=True,
+                        ALIGN4=True, SINGLE_MAIN=single_main, num_warps=4, num_stages=1 if single_main else 2,
+                    )
+                    torch.testing.assert_close(y_u32, want_dt, rtol=tol, atol=tol)
 
         # Exhaustive check of all 16 E2M1 nibbles (both low and high positions) and e8m0 subnormal byte 0x00.
         all_nibbles = torch.arange(16, dtype=torch.uint8, device="cuda")
