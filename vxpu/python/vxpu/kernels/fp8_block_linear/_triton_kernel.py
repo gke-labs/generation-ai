@@ -62,6 +62,116 @@ def _load_w_1d(ptr, row_valid, offs, lim, EVEN_K: tl.constexpr, EVEN_N: tl.const
 
 
 @triton.jit
+def _load_vec16_w(ptr, row_valid, k_offs, chunk_mask, EVEN_K: tl.constexpr, EVEN_N: tl.constexpr):
+    """Loads a (T, 16) FP8 weight tile with streaming eviction policy as float32."""
+    if EVEN_K and EVEN_N:
+        return tl.load(ptr + k_offs, eviction_policy="evict_first").to(tl.float32)
+    if EVEN_K:
+        return tl.load(ptr + k_offs, mask=row_valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    if EVEN_N:
+        return tl.load(ptr + k_offs, mask=chunk_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    return tl.load(
+        ptr + k_offs, mask=row_valid & chunk_mask, other=0.0, eviction_policy="evict_first"
+    ).to(tl.float32)
+
+
+@triton.jit
+def fp8_block_matvec_vec16_kernel(
+    x_ptr, w_ptr, s_ptr, bias_ptr, y_ptr, N, K, SK,
+    BLOCK_N_SCALE: tl.constexpr, BLOCK_K_SCALE: tl.constexpr,
+    BN: tl.constexpr, T: tl.constexpr,
+    EVEN_K: tl.constexpr, EVEN_N: tl.constexpr, SINGLE_TILE: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+):
+    """128-bit vectorized M=1 FP8 matvec with thread-local 16-element dot and post-scaling.
+
+    Each thread loads a contiguous 16-byte FP8 slice (ld.global.v4.b32) inside one
+    BLOCK_K_SCALE block, reduces the 16 products in registers, and scales once per chunk.
+    Holding one scalar accumulator per row cuts register usage and supports single-tile
+    execution without a K-loop on short projections.
+    """
+    V: tl.constexpr = 16
+    BK: tl.constexpr = T * V
+    V_PER_SCALE: tl.constexpr = BLOCK_K_SCALE // V
+
+    pid_n = tl.program_id(0).to(tl.int64)
+    n0 = pid_n * BN
+    k64, sk64 = tl.cast(K, tl.int64), tl.cast(SK, tl.int64)
+    s_row = s_ptr + (n0 // BLOCK_N_SCALE) * sk64
+    w0_base, w1_base = w_ptr + n0 * k64, w_ptr + (n0 + 1) * k64
+
+    t_offs = tl.arange(0, T)
+    kv_offs = t_offs[:, None] * V + tl.arange(0, V)[None, :]
+    k_chunks = K // V
+
+    a0 = tl.zeros((T,), dtype=tl.float32)
+    a1 = tl.zeros((T,), dtype=tl.float32)
+
+    if SINGLE_TILE:
+        s_offs = t_offs // V_PER_SCALE
+        tm = (t_offs < k_chunks)[:, None]
+        if EVEN_K:
+            s_vec = tl.load(s_row + s_offs, eviction_policy="evict_last").to(tl.float32)
+            x_vec = tl.load(x_ptr + kv_offs, eviction_policy="evict_last").to(tl.float32)
+        else:
+            s_vec = tl.load(
+                s_row + s_offs, mask=s_offs < SK, other=0.0, eviction_policy="evict_last"
+            ).to(tl.float32)
+            x_vec = tl.load(
+                x_ptr + kv_offs, mask=tm, other=0.0, eviction_policy="evict_last"
+            ).to(tl.float32)
+        w0 = _load_vec16_w(w0_base, n0 < N, kv_offs, tm, EVEN_K, EVEN_N)
+        a0 = s_vec * tl.sum(w0 * x_vec, axis=1)
+        if BN == 2:
+            w1 = _load_vec16_w(w1_base, n0 + 1 < N, kv_offs, tm, EVEN_K, EVEN_N)
+            a1 = s_vec * tl.sum(w1 * x_vec, axis=1)
+    else:
+        k_full_end = (K // BK) * BK
+        dummy_mask = t_offs[:, None] >= 0
+        for k_start in range(0, K if EVEN_K else k_full_end, BK):
+            k_offs = k_start + kv_offs
+            s_offs = (k_start // BLOCK_K_SCALE) + (t_offs // V_PER_SCALE)
+            s_vec = tl.load(s_row + s_offs, eviction_policy="evict_last").to(tl.float32)
+            x_vec = tl.load(x_ptr + k_offs, eviction_policy="evict_last").to(tl.float32)
+            w0 = _load_vec16_w(w0_base, n0 < N, k_offs, dummy_mask, True, EVEN_N)
+            a0 += s_vec * tl.sum(w0 * x_vec, axis=1)
+            if BN == 2:
+                w1 = _load_vec16_w(w1_base, n0 + 1 < N, k_offs, dummy_mask, True, EVEN_N)
+                a1 += s_vec * tl.sum(w1 * x_vec, axis=1)
+        if not EVEN_K:
+            k_offs = k_full_end + kv_offs
+            s_offs = (k_full_end // BLOCK_K_SCALE) + (t_offs // V_PER_SCALE)
+            tm = ((k_full_end // V) + t_offs < k_chunks)[:, None]
+            s_vec = tl.load(
+                s_row + s_offs, mask=s_offs < SK, other=0.0, eviction_policy="evict_last"
+            ).to(tl.float32)
+            x_vec = tl.load(
+                x_ptr + k_offs, mask=tm, other=0.0, eviction_policy="evict_last"
+            ).to(tl.float32)
+            w0 = _load_vec16_w(w0_base, n0 < N, k_offs, tm, False, EVEN_N)
+            a0 += s_vec * tl.sum(w0 * x_vec, axis=1)
+            if BN == 2:
+                w1 = _load_vec16_w(w1_base, n0 + 1 < N, k_offs, tm, False, EVEN_N)
+                a1 += s_vec * tl.sum(w1 * x_vec, axis=1)
+
+    if BN == 1:
+        out = tl.sum(a0, axis=0)
+        if EVEN_N or (n0 < N):
+            if HAS_BIAS:
+                out += tl.load(bias_ptr + n0).to(tl.float32)
+            tl.store(y_ptr + n0, out.to(y_ptr.dtype.element_ty))
+    else:
+        out = tl.sum(tl.join(a0, a1), axis=0)
+        n_offs = n0 + tl.arange(0, 2)
+        if HAS_BIAS:
+            out += _load_vec_f32(bias_ptr, n_offs, N, EVEN_N, "")
+        if EVEN_N:
+            tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty))
+        else:
+            tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty), mask=n_offs < N)
+
+
+@triton.jit
 def _scale_k_vec(vec, s_vec, BLOCK_K_SCALE: tl.constexpr, BK: tl.constexpr):
     """Scales a 1D (BK,) float32 vector by its per-block K scales in registers."""
     S_PER_BK: tl.constexpr = BK // BLOCK_K_SCALE
