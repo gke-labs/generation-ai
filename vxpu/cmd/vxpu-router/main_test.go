@@ -17,6 +17,8 @@ package main
 import (
 	"flag"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -63,6 +65,9 @@ func TestParseRouterOptionsDefaults(t *testing.T) {
 	if opts.FunctionTraceDir != "" {
 		t.Errorf("FunctionTraceDir = %q, want empty", opts.FunctionTraceDir)
 	}
+	if opts.RecipeFile != "" {
+		t.Errorf("RecipeFile = %q, want empty", opts.RecipeFile)
+	}
 	if pricing != machines.DefaultPricingOptions() {
 		t.Errorf("pricing = %+v, want %+v", pricing, machines.DefaultPricingOptions())
 	}
@@ -83,6 +88,7 @@ func TestParseRouterOptionsEnv(t *testing.T) {
 		"VXPU_AGENT":                   "  127.0.0.1:60051  ",
 		"VXPU_TLS_DIR":                 "/var/run/vxpu/tls",
 		"VXPU_FUNCTION_TRACE_DIR":      "  /var/lib/vxpu/traces  ",
+		"VXPU_RECIPE_FILE":             "  /var/lib/vxpu/recipes.json  ",
 		"VXPU_HARDWARE_LIFETIME_YEARS": "4.5",
 		"VXPU_ELECTRICITY_USD_PER_KWH": "0.15",
 	}
@@ -124,6 +130,9 @@ func TestParseRouterOptionsEnv(t *testing.T) {
 	if opts.FunctionTraceDir != "/var/lib/vxpu/traces" {
 		t.Errorf("FunctionTraceDir = %q, want %q", opts.FunctionTraceDir, "/var/lib/vxpu/traces")
 	}
+	if opts.RecipeFile != "/var/lib/vxpu/recipes.json" {
+		t.Errorf("RecipeFile = %q, want %q", opts.RecipeFile, "/var/lib/vxpu/recipes.json")
+	}
 	if pricing.LifetimeYears != 4.5 || pricing.ElectricityUSDPerKWh != 0.15 {
 		t.Errorf("pricing = %+v, want {LifetimeYears:4.5 ElectricityUSDPerKWh:0.15}", pricing)
 	}
@@ -144,6 +153,7 @@ func TestParseRouterOptionsPrecedence(t *testing.T) {
 		"VXPU_AGENT":                   "env-agent:50051",
 		"VXPU_TLS_DIR":                 "/env/tls",
 		"VXPU_FUNCTION_TRACE_DIR":      "/env/traces",
+		"VXPU_RECIPE_FILE":             "/env/recipes.json",
 		"VXPU_HARDWARE_LIFETIME_YEARS": "5",
 		"VXPU_ELECTRICITY_USD_PER_KWH": "0.35",
 	}
@@ -164,6 +174,7 @@ func TestParseRouterOptionsPrecedence(t *testing.T) {
 		"--agent=cli-agent:50051",
 		"--tls-dir=/cli/tls",
 		"--function-trace-dir=/cli/traces",
+		"--recipe-file=/cli/recipes.json",
 		"--hardware-lifetime-years=3",
 		"--electricity-usd-per-kwh=0.2",
 	}
@@ -204,6 +215,9 @@ func TestParseRouterOptionsPrecedence(t *testing.T) {
 	}
 	if opts.FunctionTraceDir != "/cli/traces" {
 		t.Errorf("FunctionTraceDir = %q, want %q", opts.FunctionTraceDir, "/cli/traces")
+	}
+	if opts.RecipeFile != "/cli/recipes.json" {
+		t.Errorf("RecipeFile = %q, want %q", opts.RecipeFile, "/cli/recipes.json")
 	}
 	if pricing != machines.DefaultPricingOptions() {
 		t.Errorf("pricing = %+v, want %+v (explicit default CLI flags must override env)", pricing, machines.DefaultPricingOptions())
@@ -419,5 +433,33 @@ func TestParseRouterOptions_WorkerMultiplexPolicy(t *testing.T) {
 		})); err == nil {
 			t.Errorf("parseRouterOptions(%v) unexpectedly succeeded, want validation error", badArgs)
 		}
+	}
+}
+
+func TestLoadOptimizationRecipeStore(t *testing.T) {
+	if store, err := loadOptimizationRecipeStore(""); err != nil || store != nil {
+		t.Fatalf("loadOptimizationRecipeStore(empty) = (%v, %v), want (nil, nil)", store, err)
+	}
+	dir := t.TempDir()
+	validPath := filepath.Join(dir, "recipes.json")
+	if err := os.WriteFile(validPath, []byte(`[{"graph_fingerprint":"abc123","device":"cuda","steps":[{"rule":"fused_add_rmsnorm","enabled":true}]}]`), 0o644); err != nil {
+		t.Fatalf("WriteFile(valid): %v", err)
+	}
+	store, err := loadOptimizationRecipeStore(validPath)
+	if err != nil {
+		t.Fatalf("loadOptimizationRecipeStore(valid): %v", err)
+	}
+	if _, ok := store.Get("abc123", "cuda:0"); !ok {
+		t.Fatalf("loaded store missing expected recipe")
+	}
+	if _, err := loadOptimizationRecipeStore(filepath.Join(dir, "missing.json")); err == nil {
+		t.Fatalf("loadOptimizationRecipeStore(missing) succeeded, want error")
+	}
+	badPath := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(badPath, []byte(`[{"graph_fingerprint":"abc123","device":"cuda","unknown_field":1}]`), 0o644); err != nil {
+		t.Fatalf("WriteFile(bad): %v", err)
+	}
+	if _, err := loadOptimizationRecipeStore(badPath); err == nil {
+		t.Fatalf("loadOptimizationRecipeStore(bad JSON) succeeded, want error")
 	}
 }

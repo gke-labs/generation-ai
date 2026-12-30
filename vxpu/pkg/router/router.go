@@ -199,6 +199,8 @@ type Server struct {
 	pagedKVPageSize atomic.Int64
 	// pagedKV tracks router-managed paged KV pools, block allocators, and block tables per session.
 	pagedKV pagedKVManager
+	// recipeStore holds verified optimization recipes replayed in DefineFunction when non-nil.
+	recipeStore atomic.Pointer[OptimizationRecipeStore]
 	// pricingOptions holds the default owned-hardware pricing assumptions used in hardware estimates.
 	pricingOptions machines.PricingOptions
 	// pkgBuildDedup deduplicates concurrent local-agent package compilations.
@@ -229,6 +231,13 @@ func (s *Server) UsePagedKVPageSize(pageSize int64) {
 		pageSize = 0
 	}
 	s.pagedKVPageSize.Store(pageSize)
+}
+
+// UseOptimizationRecipeStore configures the store consulted during
+// DefineFunction to replay verified optimization recipes. Passing nil disables
+// recipe replay.
+func (s *Server) UseOptimizationRecipeStore(store *OptimizationRecipeStore) {
+	s.recipeStore.Store(store)
 }
 
 func (s *Server) pricingOptionsSnapshot() machines.PricingOptions {
