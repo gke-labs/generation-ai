@@ -1,0 +1,899 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package router
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"testing"
+
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+)
+
+type csa2DecodeTestOpts struct {
+	b, s, h, d, ropeDim, win, maxCache int64
+	qDtype, kDtype, cacheDtype         string
+	cosSinDtype, weightDtype           string
+	scale, eps                         float64
+	useFusedRMSNorm                    bool
+	useSelectUnbind                    bool
+	useCatStack                        bool
+	usePreFusedCSA2                    bool
+	readCopyOut                        bool
+	elideKVCast                        bool
+	narrowWeightCast                   bool
+	narrowCosSinCast                   bool
+	commuteRopeWithAlias               bool
+	elideWin1PosArith                  bool
+	perBatchWeightView                 bool
+	snapshotMutatedPos                 bool
+	zeroCenteredKNorm                  bool
+	wrongKNormPow                      bool
+	negativeEps                        bool
+	aliasKFromCache                    bool
+	skipInverseSign                    bool
+	wrongClampMax                      bool
+	wrongWinOffset                     bool
+	addAttnMask                        bool
+	addCompRows                        bool
+	extraInterveningCopy               bool
+	extraCacheRead                     bool
+	mismatchedQCos                     bool
+	mismatchedValidPos                 bool
+	exportSlot                         string
+	provID                             uint32
+}
+
+func defaultCSA2DecodeOpts() csa2DecodeTestOpts {
+	return csa2DecodeTestOpts{
+		b: 1, s: 1, h: 16, d: 128, ropeDim: 64, win: 128, maxCache: 256,
+		qDtype: "bfloat16", kDtype: "bfloat16", cacheDtype: "bfloat16",
+		cosSinDtype: "float32", weightDtype: "bfloat16",
+		scale: 1.0 / math.Sqrt(128), eps: 1e-6,
+	}
+}
+
+type csa2DecodeInputs struct {
+	q, k, kvNormWeight, cos, sin, kvCache, cachePos, attnSink uint32
+	extraCos, extraPos, attnMask, compRows, compValid         uint32
+	dummyBuf                                                  uint32
+}
+
+func buildCSA2DecodeBlock(b *gqaGraphBuilder, in csa2DecodeInputs, opt csa2DecodeTestOpts) (uint32, map[string]uint32) {
+	exported := make(map[string]uint32)
+	half, nonRope := opt.ropeDim/2, opt.d-opt.ropeDim
+	qShape, kShape := []int64{opt.b, opt.s, opt.h, opt.d}, []int64{opt.b, opt.s, opt.d}
+
+	emitOp := func(op string, meta *pb.SlotMeta, args []*pb.OpArg, kwargs ...*pb.NamedOpArg) uint32 {
+		s := b.op(op, meta, args, kwargs...)
+		if opt.provID != 0 {
+			b.req.Ops[len(b.req.Ops)-1].ProvenanceId = opt.provID
+		}
+		return s
+	}
+
+	posSrc := in.cachePos
+	if opt.snapshotMutatedPos {
+		// Snapshot int32 cache_pos -> int64, then mutate cache_pos in place before attention.
+		posSrc = emitOp("aten._to_copy.default", testSlotMeta("int64", opt.s), []*pb.OpArg{slotArg(in.cachePos)},
+			&pb.NamedOpArg{Name: "dtype", Value: dtArg("int64")})
+		_ = emitOp("aten.add_.Scalar", testSlotMeta("int32", opt.s), []*pb.OpArg{slotArg(in.cachePos), intArg(1)})
+		exported["pos_snapshot"] = posSrc
+	}
+
+	// Optionally narrow fp32 cos/sin -> bf16 before promoting back to fp32 in RoPE.
+	cosSrc, sinSrc, cosSinDtype := in.cos, in.sin, opt.cosSinDtype
+	if opt.narrowCosSinCast {
+		cosSrc = emitOp("aten._to_copy.default", testSlotMeta("bfloat16", 1, opt.s, half), []*pb.OpArg{slotArg(in.cos)},
+			&pb.NamedOpArg{Name: "dtype", Value: dtArg("bfloat16")})
+		sinSrc = emitOp("aten._to_copy.default", testSlotMeta("bfloat16", 1, opt.s, half), []*pb.OpArg{slotArg(in.sin)},
+			&pb.NamedOpArg{Name: "dtype", Value: dtArg("bfloat16")})
+		cosSinDtype = "bfloat16"
+		exported["cos_narrow"] = cosSrc
+		exported["sin_narrow"] = sinSrc
+	}
+
+	emitTailRope := func(x uint32, rank int, dtype string, cosSlot, sinSlot uint32, inverse bool) uint32 {
+		prefix := []int64{opt.b, opt.s}
+		if rank == 4 {
+			prefix = append(prefix, opt.h)
+		}
+		rotShape := append(slices.Clone(prefix), opt.ropeDim)
+		pairShape := append(slices.Clone(prefix), half, 2)
+		halfShape := append(slices.Clone(prefix), half)
+		unsqHalfShape := append(slices.Clone(prefix), half, 1)
+
+		var head uint32
+		tail := x
+		if opt.ropeDim < opt.d {
+			head = emitOp("aten.slice.Tensor", testSlotMeta(dtype, append(slices.Clone(prefix), nonRope)...), []*pb.OpArg{
+				slotArg(x), intArg(int64(rank - 1)), intArg(0), intArg(nonRope), intArg(1),
+			})
+			tail = emitOp("aten.slice.Tensor", testSlotMeta(dtype, rotShape...), []*pb.OpArg{
+				slotArg(x), intArg(int64(rank - 1)), intArg(nonRope), intArg(opt.d), intArg(1),
+			})
+		}
+		tailF := tail
+		if dtype != "float32" {
+			tailF = emitOp("aten._to_copy.default", testSlotMeta("float32", rotShape...), []*pb.OpArg{slotArg(tail)},
+				&pb.NamedOpArg{Name: "dtype", Value: dtArg("float32")})
+		}
+		pair := emitOp("aten.reshape.default", testSlotMeta("float32", pairShape...), []*pb.OpArg{slotArg(tailF), intSeqArg(pairShape...)})
+		var x0, x1 uint32
+		if opt.useSelectUnbind {
+			x0 = emitOp("aten.select.int", testSlotMeta("float32", halfShape...), []*pb.OpArg{slotArg(pair), intArg(-1), intArg(0)})
+			x1 = emitOp("aten.select.int", testSlotMeta("float32", halfShape...), []*pb.OpArg{slotArg(pair), intArg(-1), intArg(1)})
+		} else {
+			outs := b.opMulti("aten.unbind.int", []*pb.SlotMeta{testSlotMeta("float32", halfShape...), testSlotMeta("float32", halfShape...)},
+				[]*pb.OpArg{slotArg(pair), intArg(-1)})
+			x0, x1 = outs[0], outs[1]
+		}
+		c, s := cosSlot, sinSlot
+		if inverse {
+			s = emitOp("aten.neg.default", testSlotMeta(cosSinDtype, 1, opt.s, half), []*pb.OpArg{slotArg(s)})
+		}
+		if cosSinDtype != "float32" {
+			c = emitOp("aten._to_copy.default", testSlotMeta("float32", 1, opt.s, half), []*pb.OpArg{slotArg(c)},
+				&pb.NamedOpArg{Name: "dtype", Value: dtArg("float32")})
+			s = emitOp("aten._to_copy.default", testSlotMeta("float32", 1, opt.s, half), []*pb.OpArg{slotArg(s)},
+				&pb.NamedOpArg{Name: "dtype", Value: dtArg("float32")})
+		}
+		if rank == 4 {
+			c = emitOp("aten.unsqueeze.default", testSlotMeta("float32", 1, opt.s, 1, half), []*pb.OpArg{slotArg(c), intArg(-2)})
+			s = emitOp("aten.unsqueeze.default", testSlotMeta("float32", 1, opt.s, 1, half), []*pb.OpArg{slotArg(s), intArg(-2)})
+		}
+		var x0c, x1s, x0s, x1c uint32
+		if opt.commuteRopeWithAlias {
+			x0 = emitOp("aten.alias.default", testSlotMeta("float32", halfShape...), []*pb.OpArg{slotArg(x0)})
+			x1 = emitOp("aten.alias.default", testSlotMeta("float32", halfShape...), []*pb.OpArg{slotArg(x1)})
+			x0c = emitOp("aten.mul.Tensor", testSlotMeta("float32", halfShape...), []*pb.OpArg{slotArg(c), slotArg(x0)})
+			x1s = emitOp("aten.mul.Tensor", testSlotMeta("float32", halfShape...), []*pb.OpArg{slotArg(s), slotArg(x1)})
+			x0s = emitOp("aten.mul.Tensor", testSlotMeta("float32", halfShape...), []*pb.OpArg{slotArg(x0), slotArg(s)})
+			x1c = emitOp("aten.mul.Tensor", testSlotMeta("float32", halfShape...), []*pb.OpArg{slotArg(x1), slotArg(c)})
+		} else {
+			x0c = emitOp("aten.mul.Tensor", testSlotMeta("float32", halfShape...), []*pb.OpArg{slotArg(x0), slotArg(c)})
+			x1s = emitOp("aten.mul.Tensor", testSlotMeta("float32", halfShape...), []*pb.OpArg{slotArg(x1), slotArg(s)})
+			x0s = emitOp("aten.mul.Tensor", testSlotMeta("float32", halfShape...), []*pb.OpArg{slotArg(x0), slotArg(s)})
+			x1c = emitOp("aten.mul.Tensor", testSlotMeta("float32", halfShape...), []*pb.OpArg{slotArg(x1), slotArg(c)})
+		}
+		r0 := emitOp("aten.sub.Tensor", testSlotMeta("float32", halfShape...), []*pb.OpArg{slotArg(x0c), slotArg(x1s)})
+		r1 := emitOp("aten.add.Tensor", testSlotMeta("float32", halfShape...), []*pb.OpArg{slotArg(x0s), slotArg(x1c)})
+
+		var stk uint32
+		if opt.useCatStack {
+			u0 := emitOp("aten.unsqueeze.default", testSlotMeta("float32", unsqHalfShape...), []*pb.OpArg{slotArg(r0), intArg(-1)})
+			u1 := emitOp("aten.unsqueeze.default", testSlotMeta("float32", unsqHalfShape...), []*pb.OpArg{slotArg(r1), intArg(-1)})
+			stk = emitOp("aten.cat.default", testSlotMeta("float32", pairShape...), []*pb.OpArg{seqArg(slotArg(u0), slotArg(u1)), intArg(-1)})
+		} else {
+			stk = emitOp("aten.stack.default", testSlotMeta("float32", pairShape...), []*pb.OpArg{seqArg(slotArg(r0), slotArg(r1)), intArg(-1)})
+		}
+		flat := emitOp("aten.flatten.using_ints", testSlotMeta("float32", rotShape...), []*pb.OpArg{slotArg(stk), intArg(-2)})
+		rot := flat
+		if dtype != "float32" {
+			rot = emitOp("aten._to_copy.default", testSlotMeta(dtype, rotShape...), []*pb.OpArg{slotArg(flat)},
+				&pb.NamedOpArg{Name: "dtype", Value: dtArg(dtype)})
+		}
+		if opt.ropeDim == opt.d {
+			return rot
+		}
+		return emitOp("aten.cat.default", testSlotMeta(dtype, append(slices.Clone(prefix), opt.d)...), []*pb.OpArg{
+			seqArg(slotArg(head), slotArg(rot)), intArg(-1),
+		})
+	}
+
+	qCos := cosSrc
+	if opt.mismatchedQCos {
+		qCos = in.extraCos
+	}
+	qRope := emitTailRope(in.q, 4, opt.qDtype, qCos, sinSrc, false)
+	exported["q_rope"] = qRope
+
+	var kNorm uint32
+	if opt.useFusedRMSNorm {
+		wArg := in.kvNormWeight
+		if opt.weightDtype != opt.kDtype {
+			wArg = emitOp("aten._to_copy.default", testSlotMeta(opt.kDtype, opt.d), []*pb.OpArg{slotArg(wArg)},
+				&pb.NamedOpArg{Name: "dtype", Value: dtArg(opt.kDtype)})
+		}
+		kNorm = emitOp("aten.rms_norm.default", testSlotMeta(opt.kDtype, kShape...), []*pb.OpArg{
+			slotArg(in.k), intSeqArg(opt.d), slotArg(wArg), fltArg(opt.eps),
+		})
+	} else {
+		kInput := in.k
+		if opt.aliasKFromCache {
+			kInput = emitOp("aten.slice.Tensor", testSlotMeta(opt.kDtype, opt.b, opt.s, opt.d), []*pb.OpArg{
+				slotArg(in.kvCache), intArg(1), intArg(0), intArg(opt.s), intArg(1),
+			})
+		}
+		kh := kInput
+		if opt.kDtype != "float32" {
+			kh = emitOp("aten._to_copy.default", testSlotMeta("float32", kShape...), []*pb.OpArg{slotArg(kInput)},
+				&pb.NamedOpArg{Name: "dtype", Value: dtArg("float32")})
+		}
+		powExp := int64(2)
+		if opt.wrongKNormPow {
+			powExp = 3
+		}
+		sq := emitOp("aten.pow.Tensor_Scalar", testSlotMeta("float32", kShape...), []*pb.OpArg{slotArg(kh), intArg(powExp)})
+		mean := emitOp("aten.mean.dim", testSlotMeta("float32", opt.b, opt.s, 1), []*pb.OpArg{slotArg(sq), intSeqArg(-1), boolArg(true)})
+		epsVal := opt.eps
+		if opt.negativeEps {
+			epsVal = -1e-6
+		}
+		varEps := emitOp("aten.add.Scalar", testSlotMeta("float32", opt.b, opt.s, 1), []*pb.OpArg{slotArg(mean), fltArg(epsVal)})
+		inv := emitOp("aten.rsqrt.default", testSlotMeta("float32", opt.b, opt.s, 1), []*pb.OpArg{slotArg(varEps)})
+		normed := emitOp("aten.mul.Tensor", testSlotMeta("float32", kShape...), []*pb.OpArg{slotArg(kh), slotArg(inv)})
+		wf := in.kvNormWeight
+		wDtype := opt.weightDtype
+		if opt.narrowWeightCast {
+			wf = emitOp("aten._to_copy.default", testSlotMeta("bfloat16", opt.d), []*pb.OpArg{slotArg(wf)},
+				&pb.NamedOpArg{Name: "dtype", Value: dtArg("bfloat16")})
+			wDtype = "bfloat16"
+			exported["weight_narrow"] = wf
+		}
+		if wDtype != "float32" {
+			wf = emitOp("aten._to_copy.default", testSlotMeta("float32", opt.d), []*pb.OpArg{slotArg(wf)},
+				&pb.NamedOpArg{Name: "dtype", Value: dtArg("float32")})
+		}
+		if opt.perBatchWeightView {
+			wf = emitOp("aten.view.default", testSlotMeta("float32", opt.b, 1, 1), []*pb.OpArg{slotArg(wf), intSeqArg(opt.b, 1, 1)})
+		}
+		if opt.zeroCenteredKNorm {
+			wf = emitOp("aten.add.Scalar", testSlotMeta("float32", opt.d), []*pb.OpArg{slotArg(wf), fltArg(1.0)})
+		}
+		scaled := emitOp("aten.mul.Tensor", testSlotMeta("float32", kShape...), []*pb.OpArg{slotArg(normed), slotArg(wf)})
+		kNorm = scaled
+		if opt.kDtype != "float32" {
+			kNorm = emitOp("aten._to_copy.default", testSlotMeta(opt.kDtype, kShape...), []*pb.OpArg{slotArg(scaled)},
+				&pb.NamedOpArg{Name: "dtype", Value: dtArg(opt.kDtype)})
+		}
+	}
+	exported["k_norm"] = kNorm
+
+	kvCur := emitTailRope(kNorm, 3, opt.kDtype, cosSrc, sinSrc, false)
+	exported["kv_cur"] = kvCur
+	kvCurCast := kvCur
+	if !opt.elideKVCast || opt.kDtype != opt.cacheDtype {
+		kvCurCast = emitOp("aten._to_copy.default", testSlotMeta(opt.cacheDtype, kShape...), []*pb.OpArg{slotArg(kvCur)},
+			&pb.NamedOpArg{Name: "dtype", Value: dtArg(opt.cacheDtype)})
+	}
+	copyOut := emitOp("aten.index_copy_.default", testSlotMeta(opt.cacheDtype, opt.b, opt.maxCache, opt.d), []*pb.OpArg{
+		slotArg(in.kvCache), intArg(1), slotArg(posSrc), slotArg(kvCurCast),
+	})
+	exported["copy_out"] = copyOut
+
+	if opt.extraInterveningCopy {
+		_ = emitOp("aten.copy_.default", testSlotMeta("float32", 4), []*pb.OpArg{slotArg(in.dummyBuf), slotArg(in.dummyBuf)})
+	}
+	if opt.extraCacheRead {
+		exported["cache_read"] = emitOp("aten.slice.Tensor", testSlotMeta(opt.cacheDtype, opt.b, 1, opt.d), []*pb.OpArg{
+			slotArg(in.kvCache), intArg(1), intArg(0), intArg(1), intArg(1),
+		})
+	}
+
+	var winPos uint32
+	if opt.elideWin1PosArith {
+		winPos = emitOp("aten.unsqueeze.default", testSlotMeta("int64", opt.s, 1), []*pb.OpArg{slotArg(posSrc), intArg(-1)})
+	} else {
+		winOffsets := emitOp("aten.arange.default", testSlotMeta("int64", opt.win), []*pb.OpArg{intArg(opt.win)},
+			&pb.NamedOpArg{Name: "dtype", Value: dtArg("int64")})
+		cpUnsq1 := emitOp("aten.unsqueeze.default", testSlotMeta("int64", opt.s, 1), []*pb.OpArg{slotArg(posSrc), intArg(-1)})
+		winSubOff := opt.win - 1
+		if opt.wrongWinOffset {
+			winSubOff = opt.win
+		}
+		cpSub := emitOp("aten.sub.Scalar", testSlotMeta("int64", opt.s, 1), []*pb.OpArg{slotArg(cpUnsq1), intArg(winSubOff)})
+		winPos = emitOp("aten.add.Tensor", testSlotMeta("int64", opt.s, opt.win), []*pb.OpArg{slotArg(cpSub), slotArg(winOffsets)})
+	}
+	exported["win_pos"] = winPos
+
+	geZero := emitOp("aten.ge.Scalar", testSlotMeta("bool", opt.s, opt.win), []*pb.OpArg{slotArg(winPos), intArg(0)})
+	validPosSrc := posSrc
+	if opt.mismatchedValidPos {
+		validPosSrc = in.extraPos
+	}
+	cpUnsq2 := emitOp("aten.unsqueeze.default", testSlotMeta("int64", opt.s, 1), []*pb.OpArg{slotArg(validPosSrc), intArg(-1)})
+	leCP := emitOp("aten.le.Tensor", testSlotMeta("bool", opt.s, opt.win), []*pb.OpArg{slotArg(winPos), slotArg(cpUnsq2)})
+	valid2D := emitOp("aten.bitwise_and.Tensor", testSlotMeta("bool", opt.s, opt.win), []*pb.OpArg{slotArg(geZero), slotArg(leCP)})
+	valid3D := emitOp("aten.unsqueeze.default", testSlotMeta("bool", 1, opt.s, opt.win), []*pb.OpArg{slotArg(valid2D), intArg(0)})
+	winValid := emitOp("aten.expand.default", testSlotMeta("bool", opt.b, opt.s, opt.win), []*pb.OpArg{slotArg(valid3D), intSeqArg(opt.b, -1, -1)})
+	exported["win_valid"] = winValid
+
+	if opt.addAttnMask {
+		winValid = emitOp("aten.bitwise_and.Tensor", testSlotMeta("bool", opt.b, opt.s, opt.win), []*pb.OpArg{slotArg(winValid), slotArg(in.attnMask)})
+	}
+
+	clampMax := opt.maxCache - 1
+	if opt.wrongClampMax {
+		clampMax = opt.maxCache - 2
+	}
+	clamped := emitOp("aten.clamp.default", testSlotMeta("int64", opt.s, opt.win), []*pb.OpArg{slotArg(winPos), intArg(0), intArg(clampMax)})
+	flatIdx := emitOp("aten.reshape.default", testSlotMeta("int64", opt.s*opt.win), []*pb.OpArg{slotArg(clamped), intSeqArg(-1)})
+	selSrc := in.kvCache
+	if opt.readCopyOut {
+		selSrc = copyOut
+	}
+	gathered := emitOp("aten.index_select.default", testSlotMeta(opt.cacheDtype, opt.b, opt.s*opt.win, opt.d), []*pb.OpArg{
+		slotArg(selSrc), intArg(1), slotArg(flatIdx),
+	})
+	winRows := emitOp("aten.view.default", testSlotMeta(opt.cacheDtype, opt.b, opt.s, opt.win, opt.d), []*pb.OpArg{
+		slotArg(gathered), intSeqArg(opt.b, opt.s, opt.win, opt.d),
+	})
+	exported["win_rows"] = winRows
+
+	rowsSlot, validSlot, tLen := winRows, winValid, opt.win
+	if opt.addCompRows {
+		tLen = opt.win + 8
+		rowsSlot = emitOp("aten.cat.default", testSlotMeta(opt.cacheDtype, opt.b, opt.s, tLen, opt.d), []*pb.OpArg{
+			seqArg(slotArg(winRows), slotArg(in.compRows)), intArg(2),
+		})
+		validSlot = emitOp("aten.cat.default", testSlotMeta("bool", opt.b, opt.s, tLen), []*pb.OpArg{
+			seqArg(slotArg(winValid), slotArg(in.compValid)), intArg(2),
+		})
+	}
+
+	var oCore uint32
+	if opt.usePreFusedCSA2 {
+		oCore = emitOp(csa2AttentionWorkerOp, testSlotMeta(opt.qDtype, qShape...), []*pb.OpArg{
+			slotArg(qRope), slotArg(rowsSlot), slotArg(validSlot), slotArg(in.attnSink), fltArg(opt.scale),
+		})
+	} else {
+		rowsF := rowsSlot
+		if opt.cacheDtype != "float32" {
+			rowsF = emitOp("aten._to_copy.default", testSlotMeta("float32", opt.b, opt.s, tLen, opt.d), []*pb.OpArg{slotArg(rowsSlot)},
+				&pb.NamedOpArg{Name: "dtype", Value: dtArg("float32")})
+		}
+		qF := qRope
+		if opt.qDtype != "float32" {
+			qF = emitOp("aten._to_copy.default", testSlotMeta("float32", qShape...), []*pb.OpArg{slotArg(qRope)},
+				&pb.NamedOpArg{Name: "dtype", Value: dtArg("float32")})
+		}
+		scoresRaw := emitOp("aten.einsum.default", testSlotMeta("float32", opt.b, opt.s, opt.h, tLen), []*pb.OpArg{
+			{Kind: &pb.OpArg_StringVal{StringVal: "bmhd,bmtd->bmht"}},
+			seqArg(slotArg(qF), slotArg(rowsF)),
+		})
+		scScaled := emitOp("aten.mul.Scalar", testSlotMeta("float32", opt.b, opt.s, opt.h, tLen), []*pb.OpArg{slotArg(scoresRaw), fltArg(opt.scale)})
+		valid4 := emitOp("aten.unsqueeze.default", testSlotMeta("bool", opt.b, opt.s, 1, tLen), []*pb.OpArg{slotArg(validSlot), intArg(2)})
+		invMask := emitOp("aten.bitwise_not.default", testSlotMeta("bool", opt.b, opt.s, 1, tLen), []*pb.OpArg{slotArg(valid4)})
+		scores := emitOp("aten.masked_fill.Scalar", testSlotMeta("float32", opt.b, opt.s, opt.h, tLen), []*pb.OpArg{
+			slotArg(scScaled), slotArg(invMask), fltArg(math.Inf(-1)),
+		})
+		exported["scores"] = scores
+		sinkV := emitOp("aten.view.default", testSlotMeta("float32", 1, 1, opt.h, 1), []*pb.OpArg{slotArg(in.attnSink), intSeqArg(1, 1, opt.h, 1)})
+		amax := emitOp("aten.amax.default", testSlotMeta("float32", opt.b, opt.s, opt.h, 1), []*pb.OpArg{slotArg(scores), intSeqArg(-1), boolArg(true)})
+		smax := emitOp("aten.maximum.default", testSlotMeta("float32", opt.b, opt.s, opt.h, 1), []*pb.OpArg{slotArg(amax), slotArg(sinkV)})
+		shift := emitOp("aten.sub.Tensor", testSlotMeta("float32", opt.b, opt.s, opt.h, tLen), []*pb.OpArg{slotArg(scores), slotArg(smax)})
+		p := emitOp("aten.exp.default", testSlotMeta("float32", opt.b, opt.s, opt.h, tLen), []*pb.OpArg{slotArg(shift)})
+		pSum := emitOp("aten.sum.dim_IntList", testSlotMeta("float32", opt.b, opt.s, opt.h, 1), []*pb.OpArg{slotArg(p), intSeqArg(-1), boolArg(true)})
+		sDiff := emitOp("aten.sub.Tensor", testSlotMeta("float32", opt.b, opt.s, opt.h, 1), []*pb.OpArg{slotArg(sinkV), slotArg(smax)})
+		sExp := emitOp("aten.exp.default", testSlotMeta("float32", opt.b, opt.s, opt.h, 1), []*pb.OpArg{slotArg(sDiff)})
+		denom := emitOp("aten.add.Tensor", testSlotMeta("float32", opt.b, opt.s, opt.h, 1), []*pb.OpArg{slotArg(pSum), slotArg(sExp)})
+		pv := emitOp("aten.einsum.default", testSlotMeta("float32", qShape...), []*pb.OpArg{
+			{Kind: &pb.OpArg_StringVal{StringVal: "bmht,bmtd->bmhd"}},
+			seqArg(slotArg(p), slotArg(rowsF)),
+		})
+		oF := emitOp("aten.div.Tensor", testSlotMeta("float32", qShape...), []*pb.OpArg{slotArg(pv), slotArg(denom)})
+		oCore = oF
+		if opt.qDtype != "float32" {
+			oCore = emitOp("aten._to_copy.default", testSlotMeta(opt.qDtype, qShape...), []*pb.OpArg{slotArg(oF)},
+				&pb.NamedOpArg{Name: "dtype", Value: dtArg(opt.qDtype)})
+		}
+	}
+	exported["o_core"] = oCore
+
+	out := emitTailRope(oCore, 4, opt.qDtype, cosSrc, sinSrc, !opt.skipInverseSign)
+	return out, exported
+}
+
+func makeCSA2DecodeReq(opt csa2DecodeTestOpts) (*pb.DefineFunctionRequest, csa2DecodeInputs) {
+	b := newGQAGraphBuilder("csa2_decode_test")
+	half := opt.ropeDim / 2
+	posDtype := "int64"
+	if opt.snapshotMutatedPos {
+		posDtype = "int32"
+	}
+	in := csa2DecodeInputs{
+		q:            b.input(opt.qDtype, opt.b, opt.s, opt.h, opt.d),
+		k:            b.input(opt.kDtype, opt.b, opt.s, opt.d),
+		kvNormWeight: b.input(opt.weightDtype, opt.d),
+		cos:          b.input(opt.cosSinDtype, 1, opt.s, half),
+		sin:          b.input(opt.cosSinDtype, 1, opt.s, half),
+		kvCache:      b.input(opt.cacheDtype, opt.b, opt.maxCache, opt.d),
+		cachePos:     b.input(posDtype, opt.s),
+		attnSink:     b.input("float32", opt.h),
+	}
+	if opt.mismatchedQCos {
+		in.extraCos = b.input(opt.cosSinDtype, 1, opt.s, half)
+	}
+	if opt.mismatchedValidPos {
+		in.extraPos = b.input("int64", opt.s)
+	}
+	if opt.addAttnMask {
+		in.attnMask = b.input("bool", opt.b, opt.s, opt.win)
+	}
+	if opt.addCompRows {
+		in.compRows = b.input(opt.cacheDtype, opt.b, opt.s, 8, opt.d)
+		in.compValid = b.input("bool", opt.b, opt.s, 8)
+	}
+	if opt.extraInterveningCopy {
+		in.dummyBuf = b.input("float32", 4)
+	}
+
+	out, exported := buildCSA2DecodeBlock(b, in, opt)
+	outputs := []uint32{out}
+	if opt.exportSlot != "" {
+		outputs = append(outputs, exported[opt.exportSlot])
+	}
+	if opt.extraCacheRead {
+		outputs = append(outputs, exported["cache_read"])
+	}
+	req := b.build(outputs...)
+	if opt.provID != 0 {
+		req.Provenance = testProvenance()
+	}
+	return req, in
+}
+
+func assertCSA2DecodeOp(t *testing.T, op *pb.FunctionOp, in csa2DecodeInputs, opt csa2DecodeTestOpts) {
+	t.Helper()
+	if op.GetOp() != csa2DecodeAttentionWorkerOp {
+		t.Fatalf("op = %q, want %q", op.GetOp(), csa2DecodeAttentionWorkerOp)
+	}
+	args := op.GetArgs()
+	if len(args) != 11 {
+		t.Fatalf("len(args) = %d, want 11", len(args))
+	}
+	wantSlots := []uint32{in.q, in.k, in.kvNormWeight, in.cos, in.sin, in.kvCache, in.cachePos, in.attnSink}
+	for i, want := range wantSlots {
+		if got := args[i].GetValueSlot(); got != want {
+			t.Fatalf("arg[%d] slot = %d, want %d", i, got, want)
+		}
+	}
+	if math.Abs(args[8].GetFloatVal()-opt.scale) > 1e-7 {
+		t.Fatalf("scale = %v, want %v", args[8].GetFloatVal(), opt.scale)
+	}
+	if args[9].GetIntVal() != opt.win {
+		t.Fatalf("window_size = %d, want %d", args[9].GetIntVal(), opt.win)
+	}
+	if math.Abs(args[10].GetFloatVal()-opt.eps) > 1e-12 {
+		t.Fatalf("eps = %v, want %v", args[10].GetFloatVal(), opt.eps)
+	}
+}
+
+func TestRewriteCSA2DecodeAttention_PositiveVariants(t *testing.T) {
+	cases := []struct {
+		name string
+		mod  func(*csa2DecodeTestOpts)
+	}{
+		{
+			name: "default_b1_bf16_partial_rope_einsum",
+			mod:  func(o *csa2DecodeTestOpts) { o.provID = 2 },
+		},
+		{
+			name: "decomposed_select_cat_stack",
+			mod: func(o *csa2DecodeTestOpts) {
+				o.useSelectUnbind = true
+				o.useCatStack = true
+			},
+		},
+		{
+			name: "fused_aten_rms_norm_read_copy_out",
+			mod: func(o *csa2DecodeTestOpts) {
+				o.useFusedRMSNorm = true
+				o.readCopyOut = true
+				o.elideKVCast = true
+			},
+		},
+		{
+			name: "full_dim_rope_fp32",
+			mod: func(o *csa2DecodeTestOpts) {
+				o.d, o.ropeDim, o.scale = 64, 64, 1.0/math.Sqrt(64)
+				o.qDtype, o.kDtype, o.cacheDtype, o.weightDtype = "float32", "float32", "float32", "float32"
+			},
+		},
+		{
+			name: "mixed_k_fp32_cos_bf16_batch2",
+			mod: func(o *csa2DecodeTestOpts) {
+				o.b, o.h = 2, 8
+				o.kDtype = "float32"
+				o.cosSinDtype = "bfloat16"
+			},
+		},
+		{
+			name: "fp16_window_1_max_head_dim_256",
+			mod: func(o *csa2DecodeTestOpts) {
+				o.d, o.ropeDim, o.win, o.scale = 256, 64, 1, 1.0/math.Sqrt(256)
+				o.qDtype, o.kDtype, o.cacheDtype, o.weightDtype = "float16", "float16", "float16", "float16"
+			},
+		},
+		{
+			name: "already_fused_csa2_attention_mixed_cache_fp32",
+			mod: func(o *csa2DecodeTestOpts) {
+				o.usePreFusedCSA2 = true
+				o.cacheDtype = "float32"
+			},
+		},
+		{
+			name: "window_1_elided_win_pos_arith_in_same_epoch",
+			mod: func(o *csa2DecodeTestOpts) {
+				o.win = 1
+				o.elideWin1PosArith = true
+			},
+		},
+		{
+			name: "commuted_rope_mul_with_alias",
+			mod: func(o *csa2DecodeTestOpts) {
+				o.commuteRopeWithAlias = true
+				o.useCatStack = true
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := defaultCSA2DecodeOpts()
+			tc.mod(&opt)
+			req, in := makeCSA2DecodeReq(opt)
+			orig := proto.CloneOf(req)
+
+			got, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+			if !proto.Equal(req, orig) {
+				t.Fatalf("input request mutated")
+			}
+			rules := ruleNames(summary)
+			if len(rules) == 0 || rules[len(rules)-1] != csa2DecodeAttentionRuleName {
+				t.Fatalf("summary rules = %v, want final rule %s", rules, csa2DecodeAttentionRuleName)
+			}
+			if !slices.Equal(opNamesOf(got), []string{csa2DecodeAttentionWorkerOp}) {
+				t.Fatalf("ops = %v, want [%s]", opNamesOf(got), csa2DecodeAttentionWorkerOp)
+			}
+			assertCSA2DecodeOp(t, got.GetOps()[0], in, opt)
+			if opt.provID != 0 && got.GetOps()[0].GetProvenanceId() != opt.provID {
+				t.Fatalf("provenance = %d, want %d", got.GetOps()[0].GetProvenanceId(), opt.provID)
+			}
+			if !metaMatches(got.GetSlotMeta()[got.GetOutputSlots()[0]], []int64{opt.b, 1, opt.h, opt.d}, opt.qDtype) {
+				t.Fatalf("output meta = %v, want %s[%d, 1, %d, %d]", got.GetSlotMeta()[got.GetOutputSlots()[0]], opt.qDtype, opt.b, opt.h, opt.d)
+			}
+			if _, ok := newSSAGraph(got); !ok {
+				t.Fatalf("rewritten graph failed SSA validation")
+			}
+			for _, dev := range []string{"cpu", "tpu:0"} {
+				if out, sum := rewriteDefineFunctionForDevice(req, dev); out != req || len(sum) != 0 {
+					t.Fatalf("device %s unexpectedly rewrote: summary=%v", dev, sum)
+				}
+			}
+		})
+	}
+}
+
+func TestRewriteCSA2DecodeAttention_NarrowingAndBarrierCastsPreserved(t *testing.T) {
+	t.Run("kv_norm_weight_narrowing_cast_not_peeled", func(t *testing.T) {
+		opt := defaultCSA2DecodeOpts()
+		opt.weightDtype = "float32"
+		opt.narrowWeightCast = true
+		req, in := makeCSA2DecodeReq(opt)
+		got, _ := rewriteDefineFunctionForDevice(req, "cuda:0")
+		if !slices.Equal(opNamesOf(got), []string{"aten._to_copy.default", csa2DecodeAttentionWorkerOp}) {
+			t.Fatalf("ops = %v, want narrowing cast + %s", opNamesOf(got), csa2DecodeAttentionWorkerOp)
+		}
+		if wSlot := got.GetOps()[1].GetArgs()[2].GetValueSlot(); wSlot == in.kvNormWeight {
+			t.Fatalf("narrowing cast on kv_norm_weight was unexpectedly peeled")
+		}
+	})
+
+	t.Run("cos_sin_narrowing_casts_not_peeled", func(t *testing.T) {
+		opt := defaultCSA2DecodeOpts()
+		opt.cosSinDtype = "float32"
+		opt.narrowCosSinCast = true
+		req, in := makeCSA2DecodeReq(opt)
+		got, _ := rewriteDefineFunctionForDevice(req, "cuda:0")
+		if !slices.Equal(opNamesOf(got), []string{"aten._to_copy.default", "aten._to_copy.default", csa2DecodeAttentionWorkerOp}) {
+			t.Fatalf("ops = %v, want two narrowing casts + %s", opNamesOf(got), csa2DecodeAttentionWorkerOp)
+		}
+		args := got.GetOps()[2].GetArgs()
+		if args[3].GetValueSlot() == in.cos || args[4].GetValueSlot() == in.sin {
+			t.Fatalf("narrowing casts on cos/sin were unexpectedly peeled")
+		}
+	})
+
+	t.Run("cache_pos_snapshot_before_inplace_add_not_peeled", func(t *testing.T) {
+		opt := defaultCSA2DecodeOpts()
+		opt.snapshotMutatedPos = true
+		req, in := makeCSA2DecodeReq(opt)
+		got, _ := rewriteDefineFunctionForDevice(req, "cuda:0")
+		if !slices.Equal(opNamesOf(got), []string{"aten._to_copy.default", "aten.add_.Scalar", csa2DecodeAttentionWorkerOp}) {
+			t.Fatalf("ops = %v, want snapshot cast + add_ + %s", opNamesOf(got), csa2DecodeAttentionWorkerOp)
+		}
+		if posArg := got.GetOps()[2].GetArgs()[6].GetValueSlot(); posArg == in.cachePos {
+			t.Fatalf("cache_pos snapshot was peeled past in-place add_ mutation")
+		}
+	})
+
+	t.Run("cos_sin_2d_unsqueezed_before_index_copy_composes_with_fused_qk_rope", func(t *testing.T) {
+		opt := defaultCSA2DecodeOpts()
+		opt.h, opt.d, opt.ropeDim, opt.win, opt.maxCache, opt.scale = 4, 64, 32, 16, 32, 1.0/math.Sqrt(64)
+		half := opt.ropeDim / 2
+
+		b := newGQAGraphBuilder("deepseek_v41_2d_cos_sin")
+		q := b.input(opt.qDtype, 1, 1, opt.h, opt.d)
+		k := b.input(opt.kDtype, 1, 1, opt.d)
+		w0 := b.input(opt.weightDtype, opt.d)
+		w1 := b.input(opt.weightDtype, opt.d)
+		cos2D := b.input(opt.cosSinDtype, 1, half)
+		sin2D := b.input(opt.cosSinDtype, 1, half)
+		kv0 := b.input(opt.cacheDtype, 1, opt.maxCache, opt.d)
+		kv1 := b.input(opt.cacheDtype, 1, opt.maxCache, opt.d)
+		cachePos := b.input("int64", 1)
+		sink0 := b.input("float32", opt.h)
+		sink1 := b.input("float32", opt.h)
+
+		// Mirror DeepSeekV41Model.forward: unsqueeze 2D [1, half] cos/sin to 3D [1, 1, half] once before layer 0.
+		cos3D := b.op("aten.unsqueeze.default", testSlotMeta(opt.cosSinDtype, 1, 1, half), []*pb.OpArg{slotArg(cos2D), intArg(0)})
+		sin3D := b.op("aten.unsqueeze.default", testSlotMeta(opt.cosSinDtype, 1, 1, half), []*pb.OpArg{slotArg(sin2D), intArg(0)})
+
+		q1, _ := buildCSA2DecodeBlock(b, csa2DecodeInputs{
+			q: q, k: k, kvNormWeight: w0, cos: cos3D, sin: sin3D, kvCache: kv0, cachePos: cachePos, attnSink: sink0,
+		}, opt)
+		out, _ := buildCSA2DecodeBlock(b, csa2DecodeInputs{
+			q: q1, k: k, kvNormWeight: w1, cos: cos3D, sin: sin3D, kvCache: kv1, cachePos: cachePos, attnSink: sink1,
+		}, opt)
+		req := b.build(out)
+
+		got, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+		wantRules := []string{csa2AttentionRuleName, fusedQKRopeRuleName, csa2DecodeAttentionRuleName}
+		if !slices.Equal(ruleNames(summary), wantRules) {
+			t.Fatalf("summary rules = %v, want %v", ruleNames(summary), wantRules)
+		}
+		wantOps := []string{"aten.unsqueeze.default", "aten.unsqueeze.default", csa2DecodeAttentionWorkerOp, csa2DecodeAttentionWorkerOp}
+		if !slices.Equal(opNamesOf(got), wantOps) {
+			t.Fatalf("ops = %v, want %v", opNamesOf(got), wantOps)
+		}
+		for _, opIdx := range []int{2, 3} {
+			args := got.GetOps()[opIdx].GetArgs()
+			if args[3].GetValueSlot() != cos3D || args[4].GetValueSlot() != sin3D {
+				t.Fatalf("layer %d cos/sin slots = (%d, %d), want 3D (%d, %d)", opIdx-2, args[3].GetValueSlot(), args[4].GetValueSlot(), cos3D, sin3D)
+			}
+		}
+		if _, ok := newSSAGraph(got); !ok {
+			t.Fatalf("rewritten graph failed SSA validation")
+		}
+	})
+}
+
+func TestRewriteCSA2DecodeAttention_WhileLoopPrefillFallbackAndMultiLayer(t *testing.T) {
+	t.Run("while_loop_decode_rewrites_while_prefill_falls_back_to_csa2_attention", func(t *testing.T) {
+		prefillOpt := defaultCSA2DecodeOpts()
+		prefillOpt.s = 4
+		prefillReq, _ := makeCSA2DecodeReq(prefillOpt)
+
+		decodeOpt := defaultCSA2DecodeOpts()
+		decodeReq, decodeIn := makeCSA2DecodeReq(decodeOpt)
+
+		nIn := decodeReq.GetNumInputs()
+		cond := &pb.FunctionSubgraph{
+			NumInputs:   nIn,
+			OutputSlots: []uint32{nIn},
+			SlotMeta:    append(slices.Clone(decodeReq.GetSlotMeta()[:nIn]), testSlotMeta("bool")),
+			Ops:         []*pb.FunctionOp{{Op: "aten.lt.Scalar", Args: []*pb.OpArg{slotArg(decodeIn.cachePos), intArg(8)}}},
+		}
+		body := &pb.FunctionSubgraph{
+			NumInputs:   nIn,
+			Ops:         decodeReq.GetOps(),
+			OutputSlots: decodeReq.GetOutputSlots(),
+			SlotMeta:    decodeReq.GetSlotMeta(),
+		}
+		loopReq := &pb.DefineFunctionRequest{
+			Name:        "deepseek_v41_decode_loop",
+			NumInputs:   nIn,
+			SlotMeta:    append(slices.Clone(decodeReq.GetSlotMeta()[:nIn]), testSlotMeta(decodeOpt.qDtype, decodeOpt.b, 1, decodeOpt.h, decodeOpt.d)),
+			OutputSlots: []uint32{nIn},
+			Ops: []*pb.FunctionOp{{
+				WhileLoop: &pb.WhileLoopOp{
+					CarriedSlots:   []uint32{0},
+					InvariantSlots: []uint32{1, 2, 3, 4, 5, 6, 7},
+					Cond:           cond,
+					Body:           body,
+				},
+			}},
+		}
+
+		preGot, preSum := rewriteDefineFunctionForDevice(prefillReq, "cuda:0")
+		if hasOp(preGot, csa2DecodeAttentionWorkerOp) || !hasOp(preGot, csa2AttentionWorkerOp) {
+			t.Fatalf("prefill (S=4) ops = %v summary = %v, want fallback to %s", opNamesOf(preGot), preSum, csa2AttentionWorkerOp)
+		}
+
+		loopGot, loopSum := rewriteDefineFunctionForDevice(loopReq, "cuda:0")
+		if !slices.Equal(ruleNames(loopSum), []string{csa2AttentionRuleName, fusedQKRopeRuleName, csa2DecodeAttentionRuleName}) {
+			t.Fatalf("while_loop summary = %v, want [%s %s %s]", ruleNames(loopSum), csa2AttentionRuleName, fusedQKRopeRuleName, csa2DecodeAttentionRuleName)
+		}
+		gotBody := loopGot.GetOps()[0].GetWhileLoop().GetBody()
+		if len(gotBody.GetOps()) != 1 || gotBody.GetOps()[0].GetOp() != csa2DecodeAttentionWorkerOp {
+			t.Fatalf("while_loop body ops = %v, want single %s", gotBody.GetOps(), csa2DecodeAttentionWorkerOp)
+		}
+		assertCSA2DecodeOp(t, gotBody.GetOps()[0], decodeIn, decodeOpt)
+	})
+
+	t.Run("multi_layer_exceeding_max_passes_and_mixed_compressed_layers", func(t *testing.T) {
+		const numWindowLayers = 12 // Exceeds maxRewritePasses (8) for both pure and replacedImpure passes.
+		opt := defaultCSA2DecodeOpts()
+		opt.h, opt.d, opt.ropeDim, opt.win, opt.maxCache, opt.scale = 4, 64, 32, 16, 32, 1.0/math.Sqrt(64)
+
+		b := newGQAGraphBuilder("multi_layer_decode")
+		cos := b.input(opt.cosSinDtype, 1, 1, opt.ropeDim/2)
+		sin := b.input(opt.cosSinDtype, 1, 1, opt.ropeDim/2)
+		cachePos := b.input("int64", 1)
+		q := b.input(opt.qDtype, 1, 1, opt.h, opt.d)
+		k := b.input(opt.kDtype, 1, 1, opt.d)
+		compRows := b.input(opt.cacheDtype, 1, 1, 8, opt.d)
+		compValid := b.input("bool", 1, 1, 8)
+		totalLayers := numWindowLayers + 1
+		weights, caches, sinks := make([]uint32, totalLayers), make([]uint32, totalLayers), make([]uint32, totalLayers)
+		for layer := range totalLayers {
+			weights[layer] = b.input(opt.weightDtype, opt.d)
+			caches[layer] = b.input(opt.cacheDtype, 1, opt.maxCache, opt.d)
+			sinks[layer] = b.input("float32", opt.h)
+		}
+
+		curQ := q
+		for layer := range totalLayers {
+			layerOpt := opt
+			if layer == numWindowLayers {
+				layerOpt.addCompRows = true
+			}
+			curQ, _ = buildCSA2DecodeBlock(b, csa2DecodeInputs{
+				q: curQ, k: k, kvNormWeight: weights[layer], cos: cos, sin: sin, kvCache: caches[layer], cachePos: cachePos, attnSink: sinks[layer],
+				compRows: compRows, compValid: compValid,
+			}, layerOpt)
+		}
+		req := b.build(curQ)
+
+		got, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+		decodeCount, csa2Count := 0, 0
+		for _, op := range got.GetOps() {
+			switch op.GetOp() {
+			case csa2DecodeAttentionWorkerOp:
+				decodeCount++
+			case csa2AttentionWorkerOp:
+				csa2Count++
+			}
+		}
+		if decodeCount != numWindowLayers || csa2Count != 1 {
+			t.Fatalf("got decode=%d csa2=%d (summary=%v), want decode=%d csa2=1", decodeCount, csa2Count, summary, numWindowLayers)
+		}
+		if _, ok := newSSAGraph(got); !ok {
+			t.Fatalf("multi-layer rewritten graph failed SSA validation")
+		}
+	})
+}
+
+func TestRewriteCSA2DecodeAttention_OptimizationRecipeReplay(t *testing.T) {
+	opt := defaultCSA2DecodeOpts()
+	req, in := makeCSA2DecodeReq(opt)
+
+	wantRewritten, defaultSummary := rewriteDefineFunctionForDevice(req, "cuda:0")
+	recipe := RecordOptimizationRecipe(req, "cuda:0", defaultSummary)
+	wantSteps := []string{csa2AttentionRuleName, fusedQKRopeRuleName, csa2DecodeAttentionRuleName}
+	if !slices.Equal(ruleNames(defaultSummary), wantSteps) || len(recipe.Steps) != len(wantSteps) {
+		t.Fatalf("recorded recipe steps = %+v, want %v", recipe.Steps, wantSteps)
+	}
+
+	replayed, summary, err := ApplyOptimizationRecipe(req, "cuda:0", recipe)
+	if err != nil {
+		t.Fatalf("ApplyOptimizationRecipe: %v", err)
+	}
+	if !slices.Equal(ruleNames(summary), wantSteps) || !proto.Equal(replayed, wantRewritten) {
+		t.Fatalf("replayed mismatch: summary=%v ops=%v", ruleNames(summary), opNamesOf(replayed))
+	}
+	assertCSA2DecodeOp(t, replayed.GetOps()[0], in, opt)
+
+	// Replaying csa2_attention + csa2_decode_attention without fused_qk_rope also succeeds.
+	noFusedRopeRecipe := OptimizationRecipe{
+		GraphFingerprint: recipe.GraphFingerprint,
+		Device:           "cuda",
+		Steps: []OptimizationStep{
+			{Rule: csa2AttentionRuleName, Enabled: true},
+			{Rule: csa2DecodeAttentionRuleName, Enabled: true},
+		},
+	}
+	noFR, noFRSum, err := ApplyOptimizationRecipe(req, "cuda:0", noFusedRopeRecipe)
+	if err != nil {
+		t.Fatalf("no-fused-rope ApplyOptimizationRecipe: %v", err)
+	}
+	if !slices.Equal(ruleNames(noFRSum), []string{csa2AttentionRuleName, csa2DecodeAttentionRuleName}) ||
+		!slices.Equal(opNamesOf(noFR), []string{csa2DecodeAttentionWorkerOp}) {
+		t.Fatalf("no-fused-rope replay got summary=%v ops=%v", ruleNames(noFRSum), opNamesOf(noFR))
+	}
+
+	// Disabling csa2_decode_attention cleanly falls back to csa2_attention.
+	fallbackRecipe := OptimizationRecipe{
+		GraphFingerprint: recipe.GraphFingerprint,
+		Device:           "cuda",
+		Steps: []OptimizationStep{
+			{Rule: csa2AttentionRuleName, Enabled: true},
+			{Rule: csa2DecodeAttentionRuleName, Enabled: false},
+		},
+	}
+	fallback, fbSum, err := ApplyOptimizationRecipe(req, "cuda:0", fallbackRecipe)
+	if err != nil {
+		t.Fatalf("fallback ApplyOptimizationRecipe: %v", err)
+	}
+	if !slices.Equal(ruleNames(fbSum), []string{csa2AttentionRuleName}) || hasOp(fallback, csa2DecodeAttentionWorkerOp) || !hasOp(fallback, csa2AttentionWorkerOp) {
+		t.Fatalf("fallback replay got summary=%v ops=%v", ruleNames(fbSum), opNamesOf(fallback))
+	}
+}
+
+func TestRewriteCSA2DecodeAttention_FailClosedCases(t *testing.T) {
+	type failCase struct {
+		name               string
+		mod                func(*csa2DecodeTestOpts)
+		wantFallbackToCSA2 bool
+	}
+	cases := []failCase{
+		{"prefill_seq_gt_1", func(o *csa2DecodeTestOpts) { o.s = 4 }, true},
+		{"compressed_layer_cat_rows", func(o *csa2DecodeTestOpts) { o.addCompRows = true }, true},
+		{"attention_mask_present", func(o *csa2DecodeTestOpts) { o.addAttnMask = true }, true},
+		{"head_dim_exceeds_256", func(o *csa2DecodeTestOpts) { o.d = 512; o.scale = 1.0 / math.Sqrt(512) }, false},
+		{"per_batch_weight_view_b_eq_d", func(o *csa2DecodeTestOpts) { o.b = 64; o.d = 64; o.ropeDim = 32; o.perBatchWeightView = true }, true},
+		{"wrong_k_rmsnorm_pow_exponent", func(o *csa2DecodeTestOpts) { o.wrongKNormPow = true }, true},
+		{"negative_k_rmsnorm_eps", func(o *csa2DecodeTestOpts) { o.negativeEps = true }, true},
+		{"k_aliases_kv_cache", func(o *csa2DecodeTestOpts) { o.aliasKFromCache = true }, true},
+		{"missing_inverse_rope_sign", func(o *csa2DecodeTestOpts) { o.skipInverseSign = true }, true},
+		{"mismatched_q_cos", func(o *csa2DecodeTestOpts) { o.mismatchedQCos = true }, true},
+		{"mismatched_valid_cache_pos", func(o *csa2DecodeTestOpts) { o.mismatchedValidPos = true }, true},
+		{"wrong_clamp_max", func(o *csa2DecodeTestOpts) { o.wrongClampMax = true }, true},
+		{"wrong_window_offset", func(o *csa2DecodeTestOpts) { o.wrongWinOffset = true }, true},
+		{"intervening_impure_barrier", func(o *csa2DecodeTestOpts) { o.extraInterveningCopy = true }, true},
+		{"intervening_kv_cache_read", func(o *csa2DecodeTestOpts) { o.extraCacheRead = true }, true},
+	}
+	for _, exportName := range []string{"q_rope", "k_norm", "kv_cur", "copy_out", "win_pos", "win_valid", "win_rows", "scores", "o_core"} {
+		name := exportName
+		cases = append(cases, failCase{
+			name: fmt.Sprintf("external_use_%s", name),
+			mod:  func(o *csa2DecodeTestOpts) { o.exportSlot = name },
+		})
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := defaultCSA2DecodeOpts()
+			tc.mod(&opt)
+			req, _ := makeCSA2DecodeReq(opt)
+
+			got, _ := rewriteDefineFunctionForDevice(req, "cuda:0")
+			if hasOp(got, csa2DecodeAttentionWorkerOp) {
+				t.Fatalf("unexpectedly emitted %s for %s", csa2DecodeAttentionWorkerOp, tc.name)
+			}
+			if tc.wantFallbackToCSA2 && !hasOp(got, csa2AttentionWorkerOp) {
+				t.Fatalf("expected fallback to %s for %s, ops=%v", csa2AttentionWorkerOp, tc.name, opNamesOf(got))
+			}
+		})
+	}
+
+	t.Run("zero_centered_k_rmsnorm_preserves_shifted_weight", func(t *testing.T) {
+		opt := defaultCSA2DecodeOpts()
+		opt.zeroCenteredKNorm = true
+		req, in := makeCSA2DecodeReq(opt)
+		got, _ := rewriteDefineFunctionForDevice(req, "cuda:0")
+		if !slices.Equal(opNamesOf(got), []string{"aten._to_copy.default", "aten.add.Scalar", csa2DecodeAttentionWorkerOp}) {
+			t.Fatalf("ops = %v, want cast + add.Scalar(1.0) + %s", opNamesOf(got), csa2DecodeAttentionWorkerOp)
+		}
+		if wArg := got.GetOps()[2].GetArgs()[2].GetValueSlot(); wArg == in.kvNormWeight {
+			t.Fatalf("kv_norm_weight arg unexpectedly bypassed add.Scalar(1.0)")
+		}
+	})
+}
