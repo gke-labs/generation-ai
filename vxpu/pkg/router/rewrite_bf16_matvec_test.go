@@ -19,6 +19,8 @@ import (
 	"testing"
 
 	"google.golang.org/protobuf/proto"
+
+	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
 )
 
 func TestRewriteBF16Matvec_Positive(t *testing.T) {
@@ -72,6 +74,78 @@ return %y
 		mv := got.GetOps()[0]
 		if mv.GetArgs()[0].GetValueSlot() != 0 || mv.GetArgs()[1].GetValueSlot() != 1 || !isNoneArg(mv.GetArgs()[2]) {
 			t.Fatalf("args = %v, want (slot 0, slot 1, None)", mv.GetArgs())
+		}
+	})
+
+	t.Run("bound_3d_wo_a_without_transpose", func(t *testing.T) {
+		req := parseATenGraph(t, `
+%x: bf16[2, 1, 1024]
+bound %wo_a: bf16[2, 1024, 1536]
+%y: bf16[2, 1, 1536] = aten.bmm.default(%x, %wo_a)
+return %y
+`)
+		got, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+		if ruleCount(summary, bf16MatvecRuleName) != 1 || !slices.Equal(opNamesOf(got), []string{"aten.transpose.int", bf16MatvecWorkerOp}) {
+			t.Fatalf("summary=%v ops=%v, want [aten.transpose.int %s]", summary, opNamesOf(got), bf16MatvecWorkerOp)
+		}
+		tr, mv := got.GetOps()[0], got.GetOps()[1]
+		if tr.GetArgs()[0].GetValueSlot() != 1 || tr.GetArgs()[1].GetIntVal() != 1 || tr.GetArgs()[2].GetIntVal() != 2 ||
+			!metaMatches(got.GetSlotMeta()[2], []int64{2, 1536, 1024}, "bfloat16") ||
+			mv.GetArgs()[0].GetValueSlot() != 0 || mv.GetArgs()[1].GetValueSlot() != 2 || !isNoneArg(mv.GetArgs()[2]) {
+			t.Fatalf("unexpected transpose/matvec ops: tr=%v mv=%v meta=%v", tr, mv, got.GetSlotMeta()[2])
+		}
+		if _, ok := newSSAGraph(got); !ok {
+			t.Fatal("rewritten graph failed SSA validation")
+		}
+	})
+
+	t.Run("deepseek_v41_wo_a_while_loop_invariant", func(t *testing.T) {
+		req := bmmWhileLoopReq(true)
+		got, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+		if ruleCount(summary, bf16MatvecRuleName) != 1 || ruleCount(summary, whileLoopLICMRuleName) != 1 {
+			t.Fatalf("summary = %v, want %s=1 and %s=1", summary, bf16MatvecRuleName, whileLoopLICMRuleName)
+		}
+		wantOuter := []string{"aten.view.default", "aten.permute.default", "aten.transpose.int", ""}
+		if ops := opNamesOf(got); !slices.Equal(ops, wantOuter) {
+			t.Fatalf("outer ops = %v, want %v", ops, wantOuter)
+		}
+		tr, wl := got.GetOps()[2], got.GetOps()[3].GetWhileLoop()
+		bodyOps := opNamesOf(&pb.DefineFunctionRequest{Ops: wl.GetBody().GetOps()})
+		mv := wl.GetBody().GetOps()[0]
+		if tr.GetArgs()[0].GetValueSlot() != 4 || tr.GetArgs()[1].GetIntVal() != 1 || tr.GetArgs()[2].GetIntVal() != 2 ||
+			!metaMatches(got.GetSlotMeta()[5], []int64{2, 1536, 1024}, "bfloat16") ||
+			!slices.Equal(wl.GetInvariantSlots(), []uint32{1, 5}) ||
+			!slices.Equal(bodyOps, []string{bf16MatvecWorkerOp, "aten.slice.Tensor"}) ||
+			mv.GetArgs()[0].GetValueSlot() != 0 || mv.GetArgs()[1].GetValueSlot() != 2 || !isNoneArg(mv.GetArgs()[2]) {
+			t.Fatalf("unexpected while_loop rewrite: tr=%v inv=%v body=%v mv=%v", tr, wl.GetInvariantSlots(), bodyOps, mv)
+		}
+		if _, ok := newSSAGraph(got); !ok {
+			t.Fatal("rewritten while_loop graph failed SSA validation")
+		}
+		for _, dev := range []string{"cpu", "tpu:0"} {
+			if _, sum := rewriteDefineFunctionForDevice(req, dev); ruleCount(sum, bf16MatvecRuleName) != 0 || ruleCount(sum, whileLoopLICMRuleName) != 0 {
+				t.Fatalf("device %q unexpectedly rewrote bf16_matvec: %v", dev, sum)
+			}
+		}
+	})
+
+	t.Run("non_last_two_3d_transpose_keeps_original_transpose", func(t *testing.T) {
+		req := parseATenGraph(t, `
+%x: bf16[2, 1, 128]
+bound %w: bf16[128, 2, 256]
+%wt: bf16[2, 128, 256] = aten.transpose.int(%w, 0, 1)
+%y: bf16[2, 1, 256] = aten.bmm.default(%x, %wt)
+return %y
+`)
+		got, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+		wantOps := []string{"aten.transpose.int", "aten.transpose.int", bf16MatvecWorkerOp}
+		if ruleCount(summary, bf16MatvecRuleName) != 1 || !slices.Equal(opNamesOf(got), wantOps) {
+			t.Fatalf("summary=%v ops=%v, want %v", summary, opNamesOf(got), wantOps)
+		}
+		tr2, mv := got.GetOps()[1], got.GetOps()[2]
+		if tr2.GetArgs()[0].GetValueSlot() != 2 || tr2.GetArgs()[1].GetIntVal() != 1 || tr2.GetArgs()[2].GetIntVal() != 2 ||
+			mv.GetArgs()[0].GetValueSlot() != 0 || mv.GetArgs()[1].GetValueSlot() != 3 || !isNoneArg(mv.GetArgs()[2]) {
+			t.Fatalf("unexpected ops: tr2=%v mv=%v", tr2, mv)
 		}
 	})
 
@@ -219,12 +293,11 @@ return %y`},
 bound %w: bf16[1024, 1536]
 %y: bf16[1, 1536] = aten.mm.default(%x, %w)
 return %y`},
-		{"wrong_3d_transpose_axes", `
-%x: bf16[2, 1, 128]
-bound %w: bf16[128, 2, 256]
-%wt: bf16[2, 128, 256] = aten.transpose.int(%w, 0, 1)
-%y: bf16[2, 1, 256] = aten.bmm.default(%x, %wt)
-return %y`},
+		{"dynamic_activation_bmm_q_kt", `
+%q: bf16[2, 1, 1024]
+%kt: bf16[2, 1024, 1536]
+%scores: bf16[2, 1, 1536] = aten.bmm.default(%q, %kt)
+return %scores`},
 		{"dynamic_non_bound_weight", `
 %x: bf16[2, 1, 1024]
 %w: bf16[2, 1536, 1024]
@@ -270,4 +343,52 @@ return %y`)
 			t.Fatalf("unexpected bf16_matvec rewrite on dynamic M: summary=%v ops=%v", summary, opNamesOf(got))
 		}
 	})
+
+	t.Run("while_loop_dynamic_invariant_activation_bmm", func(t *testing.T) {
+		req := bmmWhileLoopReq(false)
+		got, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+		if ruleCount(summary, bf16MatvecRuleName) != 0 || got != req {
+			t.Fatalf("unexpected rewrite on dynamic while_loop activation bmm: summary=%v", summary)
+		}
+	})
+}
+
+func bmmWhileLoopReq(boundRHS bool) *pb.DefineFunctionRequest {
+	xMeta, boolMeta := testSlotMeta("bfloat16", 2, 1, 1024), testSlotMeta("bool")
+	rhsMeta, yMeta := testSlotMeta("bfloat16", 2, 1024, 1536), testSlotMeta("bfloat16", 2, 1, 1536)
+	inMeta := []*pb.SlotMeta{xMeta, boolMeta, rhsMeta}
+	wl := &pb.WhileLoopOp{
+		Cond: &pb.FunctionSubgraph{NumInputs: 3, OutputSlots: []uint32{1}, SlotMeta: slices.Clone(inMeta)},
+		Body: &pb.FunctionSubgraph{
+			NumInputs: 3,
+			Ops: []*pb.FunctionOp{
+				{Op: "aten.bmm.default", Args: []*pb.OpArg{slotArg(0), slotArg(2)}},
+				{Op: "aten.slice.Tensor", Args: []*pb.OpArg{slotArg(3), intArg(2), intArg(0), intArg(1024), intArg(1)}},
+			},
+			OutputSlots: []uint32{4},
+			SlotMeta:    append(slices.Clone(inMeta), yMeta, xMeta),
+		},
+		CarriedSlots: []uint32{0}, InvariantSlots: []uint32{1, 2},
+	}
+	if !boundRHS {
+		return &pb.DefineFunctionRequest{
+			SessionId: "sess-qkt-wl", Name: "qkt_while_loop", NumInputs: 3,
+			Ops: []*pb.FunctionOp{{WhileLoop: wl}}, OutputSlots: []uint32{3},
+			SlotMeta: append(slices.Clone(inMeta), xMeta),
+		}
+	}
+	wl.InvariantSlots = []uint32{1, 4}
+	return &pb.DefineFunctionRequest{
+		SessionId: "sess-woa-wl", Name: "wo_a_while_loop", NumInputs: 2, BoundInputHandles: []uint64{101},
+		Ops: []*pb.FunctionOp{
+			{Op: "aten.view.default", Args: []*pb.OpArg{slotArg(2), intSeqArg(2, 1536, 1024)}},
+			{Op: "aten.permute.default", Args: []*pb.OpArg{slotArg(3), intSeqArg(0, 2, 1)}},
+			{WhileLoop: wl},
+		},
+		OutputSlots: []uint32{5},
+		SlotMeta: []*pb.SlotMeta{
+			xMeta, boolMeta, testSlotMeta("bfloat16", 3072, 1024),
+			testSlotMeta("bfloat16", 2, 1536, 1024), rhsMeta, xMeta,
+		},
+	}
 }

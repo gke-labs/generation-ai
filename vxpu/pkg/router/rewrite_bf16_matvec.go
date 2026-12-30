@@ -78,11 +78,33 @@ func matchBF16MatvecBMM(g *ssaGraph, node *ssaNode, maxRows int64) *ssaRewrite {
 		rs[0] != b || rs[1] != k || !metaMatches(om, []int64{b, m, n}, xd) {
 		return nil
 	}
-	wSlot, tNodes, okT := peelTransposedBoundWeight(g, rhsSlot, node, []int64{b, n, k}, xd)
-	if !okT {
+	if wSlot, tNodes, okT := peelTransposedBoundWeight(g, rhsSlot, node, []int64{b, n, k}, xd); okT {
+		return emitBF16MatvecRewrite(g, node, append([]*ssaNode{node}, tNodes...), xSlot, wSlot, 0, false)
+	}
+	if !derivesFromBoundWeights(g, rhsSlot) {
 		return nil
 	}
-	return emitBF16MatvecRewrite(g, node, append([]*ssaNode{node}, tNodes...), xSlot, wSlot, 0, false)
+	wSlot, copyNodes := g.stripTransparent(rhsSlot, node, peelCopies)
+	matched := append([]*ssaNode{node}, copyNodes...)
+	if hasInternalInput(g, matched, xSlot, wSlot) {
+		return nil
+	}
+	prov := firstProvenance(matched...)
+	rw := g.newRewrite(node, matched...)
+	// Emit a pure transpose so while_loop_licm and worker constant folding can
+	// materialize the [B, N, K] weight outside the loop or per-step graph.
+	wT := rw.emit(&pb.FunctionOp{
+		Op:           "aten.transpose.int",
+		Args:         []*pb.OpArg{opSlotArg(wSlot), intOpArg(1), intOpArg(2)},
+		ProvenanceId: prov,
+	}, &pb.SlotMeta{Shape: []int64{b, n, k}, Dtype: xd})[0]
+	out := rw.emit(&pb.FunctionOp{
+		Op:           bf16MatvecWorkerOp,
+		Args:         []*pb.OpArg{opSlotArg(xSlot), opSlotArg(wT), {Kind: &pb.OpArg_NoneVal{NoneVal: true}}},
+		ProvenanceId: prov,
+	}, om)[0]
+	rw.replaceSlot(outSlot, out)
+	return rw
 }
 
 func matchBF16MatvecLinear(g *ssaGraph, node *ssaNode, maxRows int64) *ssaRewrite {
