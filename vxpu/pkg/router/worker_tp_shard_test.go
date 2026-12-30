@@ -401,6 +401,34 @@ func evalTPMultiRank(t *testing.T, reqs []*pb.DefineFunctionRequest, rankInputs 
 				slots[r] = append(slots[r], a, bOut)
 				continue
 			}
+			if op.GetOp() == "aten.max.dim" {
+				b, ok := bindOp(op, "aten.max.dim", 2, "self", "dim", "keepdim")
+				if !ok {
+					t.Fatalf("unexpected aten.max.dim op %+v", op)
+				}
+				src := slots[r][b[0].GetValueSlot()]
+				cols := int(src.shape[len(src.shape)-1])
+				rows := len(src.data) / cols
+				vals, idxs := make([]float64, rows), make([]float64, rows)
+				for row := range rows {
+					bestIdx, bestVal := 0, src.data[row*cols]
+					for c := 1; c < cols; c++ {
+						if v := src.data[row*cols+c]; v > bestVal {
+							bestIdx, bestVal = c, v
+						}
+					}
+					vals[row], idxs[row] = bestVal, float64(bestIdx)
+				}
+				outShape := slices.Clone(src.shape[:len(src.shape)-1])
+				if b[2] != nil && b[2].GetBoolVal() {
+					outShape = append(outShape, 1)
+				}
+				slots[r] = append(slots[r],
+					testTensor{shape: slices.Clone(outShape), data: vals},
+					testTensor{shape: slices.Clone(outShape), data: idxs},
+				)
+				continue
+			}
 			if outs, ok := evalCSA2Op(t, op, slots[r]); ok {
 				slots[r] = append(slots[r], outs...)
 				continue
@@ -446,7 +474,11 @@ func evalTPMultiRank(t *testing.T, reqs []*pb.DefineFunctionRequest, rankInputs 
 				}
 				out = testTensor{shape: append(slices.Clone(idx.shape), w.shape[1]), data: buf}
 			case op.GetOp() == "aten.argmax.default":
-				src := slots[r][args[0].GetValueSlot()]
+				b, ok := bindOp(op, "aten.argmax.default", 0, "self", "dim", "keepdim")
+				if !ok {
+					t.Fatalf("unexpected aten.argmax.default op %+v", op)
+				}
+				src := slots[r][b[0].GetValueSlot()]
 				cols := int(src.shape[len(src.shape)-1])
 				rows := len(src.data) / cols
 				buf := make([]float64, rows)
@@ -459,7 +491,26 @@ func evalTPMultiRank(t *testing.T, reqs []*pb.DefineFunctionRequest, rankInputs 
 					}
 					buf[row] = float64(bestIdx)
 				}
-				out = testTensor{shape: slices.Clone(src.shape[:len(src.shape)-1]), data: buf}
+				outShape := slices.Clone(src.shape[:len(src.shape)-1])
+				if b[2] != nil && b[2].GetBoolVal() {
+					outShape = append(outShape, 1)
+				}
+				out = testTensor{shape: outShape, data: buf}
+			case op.GetOp() == "aten.gather.default":
+				b, ok := bindOp(op, "aten.gather.default", 0, "self", "dim", "index")
+				if !ok {
+					t.Fatalf("unexpected aten.gather.default op %+v", op)
+				}
+				src, idx := slots[r][b[0].GetValueSlot()], slots[r][b[2].GetValueSlot()]
+				srcCols, idxCols := int(src.shape[len(src.shape)-1]), int(idx.shape[len(idx.shape)-1])
+				rows := len(idx.data) / idxCols
+				buf := make([]float64, len(idx.data))
+				for row := range rows {
+					for c := range idxCols {
+						buf[row*idxCols+c] = src.data[row*srcCols+int(idx.data[row*idxCols+c])]
+					}
+				}
+				out = testTensor{shape: slices.Clone(idx.shape), data: buf}
 			case op.GetOp() == "aten.clamp.default" || op.GetOp() == "aten.clamp_min.default" || op.GetOp() == "aten.clamp_max.default":
 				out = evalClamp(op, slots[r][args[0].GetValueSlot()])
 			case op.GetOp() == "aten.to.dtype" || op.GetOp() == "aten._to_copy.default":
