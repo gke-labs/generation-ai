@@ -299,6 +299,63 @@ class CSA2DecodeAttentionTest(unittest.TestCase):
         self.assertNotIn("rows", ctx)
         self.assertEqual(ctx["head_dim"], 64)
 
+    def test_rope_table_indexing_and_scalar_pos(self) -> None:
+        table_len = 32
+        cos_f32, sin_f32 = DeepSeekV41RotaryEmbedding(32, 10000.0)(torch.arange(table_len, dtype=torch.int64))
+        for tbl_dtype in (torch.float32, torch.bfloat16):
+            cos_tbl, sin_tbl = cos_f32.to(tbl_dtype), sin_f32.to(tbl_dtype)
+            for pos_val in (-1, 0, 5, 20, 35):
+                q, k, kw, _c, _s, cache, pos_t, sink, scale, win, eps = csa2_dec_mod.inputs(
+                    f"1x1 h=8 d=64 rope=32 w=16 kv=32 pos={pos_val} bfloat16", "cpu", seed=pos_val + 40
+                )
+                idx = max(0, min(pos_val, table_len - 1))
+                c_tbl, c_pre = cache.clone(), cache.clone()
+                got = cast(torch.Tensor, ops.csa2_decode_attention(q, k, kw, cos_tbl, sin_tbl, c_tbl, pos_t, sink, scale, win, eps))
+                want = cast(torch.Tensor, ops.csa2_decode_attention(q, k, kw, cos_tbl[idx].view(1, 1, -1), sin_tbl[idx].view(1, 1, -1), c_pre, pos_t, sink, scale, win, eps))
+                torch.testing.assert_close(got, want, atol=0.0, rtol=0.0)
+                torch.testing.assert_close(c_tbl, c_pre, atol=0.0, rtol=0.0)
+
+        # Verify 3D per-batch tables, 1D/2D pre-sliced, scalar/2D pos, active_bytes, dynamic export, and bad shapes.
+        q2, k2, kw2, _c2, _s2, cache2, pos2, sink2, scale2, win2, eps2 = csa2_dec_mod.inputs("2x1 h=8 d=64 rope=32 w=16 kv=32 pos=7 bfloat16", "cpu", seed=51)
+        cos_3d = torch.stack((cos_f32, cos_f32.roll(3, dims=0)), dim=0)
+        sin_3d = torch.stack((sin_f32, sin_f32.roll(3, dims=0)), dim=0)
+        c_got, c_want = cache2.clone(), cache2.clone()
+        got_3d = cast(torch.Tensor, ops.csa2_decode_attention(q2, k2, kw2, cos_3d, sin_3d, c_got, pos2, sink2, scale2, win2, eps2))
+        want_3d = cast(torch.Tensor, ops.csa2_decode_attention(q2, k2, kw2, cos_3d[:, 7:8], sin_3d[:, 7:8], c_want, pos2, sink2, scale2, win2, eps2))
+        torch.testing.assert_close(got_3d, want_3d, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(c_got, c_want, atol=0.0, rtol=0.0)
+
+        q1, k1, kw1, _c1, _s1, cache1, pos1, sink1, scale1, win1, eps1 = csa2_dec_mod.inputs("1x1 h=8 d=64 rope=32 w=16 kv=32 pos=7 bfloat16", "cpu", seed=52)
+        c_pre1, s_pre1 = cos_f32[7:8].unsqueeze(0), sin_f32[7:8].unsqueeze(0)
+        want_1 = cast(torch.Tensor, ops.csa2_decode_attention(q1, k1, kw1, c_pre1, s_pre1, cache1.clone(), pos1, sink1, scale1, win1, eps1))
+        for c_in, s_in, p_in in (
+            (cos_f32[7], sin_f32[7], pos1),
+            (cos_f32[7:8], sin_f32[7:8], pos1),
+            (cos_f32, sin_f32, pos1.squeeze(0)),
+            (cos_f32, sin_f32, pos1.unsqueeze(0)),
+        ):
+            got_v = cast(torch.Tensor, ops.csa2_decode_attention(q1, k1, kw1, c_in, s_in, cache1.clone(), p_in, sink1, scale1, win1, eps1))
+            torch.testing.assert_close(got_v, want_1, atol=0.0, rtol=0.0)
+        self.assertEqual(
+            csa2_dec_mod.active_bytes((q1, k1, kw1, cos_f32, sin_f32, cache1, pos1.squeeze(0), sink1, scale1, win1, eps1), q1),
+            csa2_dec_mod.active_bytes((q1, k1, kw1, c_pre1, s_pre1, cache1, pos1, sink1, scale1, win1, eps1), q1),
+        )
+
+        class _TableMod(torch.nn.Module):
+            def forward(self, q_in: torch.Tensor, k_in: torch.Tensor, kw_in: torch.Tensor, cos_in: torch.Tensor, sin_in: torch.Tensor, cache_in: torch.Tensor, pos_in: torch.Tensor, sink_in: torch.Tensor) -> torch.Tensor:
+                return cast(torch.Tensor, ops.csa2_decode_attention(q_in, k_in, kw_in, cos_in, sin_in, cache_in, pos_in, sink_in, scale1, win1, eps1))
+
+        seq_dim = torch.export.Dim("max_seq_len", min=1, max=4096)
+        ep = torch.export.export(_TableMod(), (q1, k1, kw1, cos_f32, sin_f32, cache1, pos1, sink1), dynamic_shapes={"q_in": None, "k_in": None, "kw_in": None, "cos_in": {0: seq_dim}, "sin_in": {0: seq_dim}, "cache_in": None, "pos_in": None, "sink_in": None})
+        self.assertTrue(any("csa2_decode_attention" in str(n.target) for n in ep.graph.nodes))
+        for bad_c, bad_s, bad_p in (
+            (cos_f32.view(1, 1, table_len, 16), sin_f32.view(1, 1, table_len, 16), pos1),
+            (cos_f32[:0], sin_f32[:0], pos1),
+            (cos_f32, sin_f32, torch.tensor([0, 1])),
+        ):
+            with self.assertRaises(ValueError):
+                ops.csa2_decode_attention(q1, k1, kw1, bad_c, bad_s, cache1, bad_p, sink1, scale1, win1, eps1)
+
 
 @testutil.requires_cuda_triton
 class CSA2DecodeAttentionCudaTest(unittest.TestCase):
@@ -493,6 +550,81 @@ class CSA2DecodeAttentionCudaTest(unittest.TestCase):
             )
             torch.testing.assert_close(captured, want_replay, atol=2e-2, rtol=2e-2)
             torch.testing.assert_close(cache_cg, cache_exp, atol=2e-2, rtol=2e-2)
+
+    def test_rope_table_indexing_parity_and_cudagraph(self) -> None:
+        triton_impl = next(i for i in plan.REGISTRY["vxpu::csa2_decode_attention"] if i.name == "gpu_triton")
+        ref_impl = plan.reference_of("vxpu::csa2_decode_attention")
+        assert ref_impl is not None
+        table_len = 64
+        cos_f32, sin_f32 = DeepSeekV41RotaryEmbedding(64, 10000.0).to("cuda")(torch.arange(table_len, dtype=torch.int64, device="cuda"))
+
+        for tbl_dtype in (torch.float32, torch.bfloat16):
+            cos_tbl, sin_tbl = cos_f32.to(tbl_dtype), sin_f32.to(tbl_dtype)
+            for pos_val in (-1, 0, 5, 31, 70):
+                q, k, kw, _c, _s, kv_cache, pos_t, sink, scale, win, eps = csa2_dec_mod.inputs(
+                    f"1x1 h=16 d=128 rope=64 w=32 kv=64 pos={pos_val} bfloat16", "cuda", seed=pos_val + 60
+                )
+                idx = max(0, min(pos_val, table_len - 1))
+                c_tbl, c_pre, c_ref = kv_cache.clone(), kv_cache.clone(), kv_cache.clone()
+                got_tbl = cast(torch.Tensor, triton_impl.fn(q, k, kw, cos_tbl, sin_tbl, c_tbl, pos_t, sink, scale, win, eps))
+                got_pre = cast(torch.Tensor, triton_impl.fn(q, k, kw, cos_tbl[idx].view(1, 1, -1), sin_tbl[idx].view(1, 1, -1), c_pre, pos_t, sink, scale, win, eps))
+                want_ref = cast(torch.Tensor, ref_impl.fn(q, k, kw, cos_tbl, sin_tbl, c_ref, pos_t, sink, scale, win, eps))
+                torch.testing.assert_close(got_tbl, got_pre, atol=0.0, rtol=0.0)
+                torch.testing.assert_close(c_tbl, c_pre, atol=0.0, rtol=0.0)
+                torch.testing.assert_close(got_tbl, want_ref, atol=2e-2, rtol=2e-2)
+
+        # Verify strided 2D table, 0D scalar pos, and 3D per-batch table.
+        q, k, kw, _c, _s, kv_cache, pos_t, sink, scale, win, eps = csa2_dec_mod.inputs("1x1 h=16 d=128 rope=64 w=32 kv=64 pos=19 bfloat16", "cuda", seed=73)
+        cos_pad = torch.zeros(table_len * 2, 32, dtype=torch.bfloat16, device="cuda")
+        sin_pad = torch.zeros_like(cos_pad)
+        cos_pad[::2].copy_(cos_f32.to(torch.bfloat16))
+        sin_pad[::2].copy_(sin_f32.to(torch.bfloat16))
+        c_strided, c_pre = kv_cache.clone(), kv_cache.clone()
+        got_strided = cast(torch.Tensor, triton_impl.fn(q, k, kw, cos_pad[::2], sin_pad[::2], c_strided, pos_t.squeeze(0), sink, scale, win, eps))
+        got_pre = cast(torch.Tensor, triton_impl.fn(q, k, kw, cos_pad[38:39].unsqueeze(0), sin_pad[38:39].unsqueeze(0), c_pre, pos_t, sink, scale, win, eps))
+        torch.testing.assert_close(got_strided, got_pre, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(c_strided, c_pre, atol=0.0, rtol=0.0)
+
+        q2, k2, kw2, _c2, _s2, cache2, pos2, sink2, scale2, win2, eps2 = csa2_dec_mod.inputs("2x1 h=16 d=128 rope=64 w=32 kv=64 pos=19 bfloat16", "cuda", seed=74)
+        cos_3d = torch.stack((cos_f32, cos_f32.roll(5, dims=0)), dim=0)
+        sin_3d = torch.stack((sin_f32, sin_f32.roll(5, dims=0)), dim=0)
+        c2_tbl, c2_pre = cache2.clone(), cache2.clone()
+        torch.testing.assert_close(
+            cast(torch.Tensor, triton_impl.fn(q2, k2, kw2, cos_3d, sin_3d, c2_tbl, pos2, sink2, scale2, win2, eps2)),
+            cast(torch.Tensor, triton_impl.fn(q2, k2, kw2, cos_3d[:, 19:20], sin_3d[:, 19:20], c2_pre, pos2, sink2, scale2, win2, eps2)),
+            atol=0.0,
+            rtol=0.0,
+        )
+        torch.testing.assert_close(c2_tbl, c2_pre, atol=0.0, rtol=0.0)
+
+        # Lowered CUDA graph replay and torch.compile(mode="reduce-overhead") across changing pos without host sync.
+        class _TableMod(torch.nn.Module):
+            def forward(self, q_in: torch.Tensor, k_in: torch.Tensor, kw_in: torch.Tensor, cos_in: torch.Tensor, sin_in: torch.Tensor, cache_in: torch.Tensor, pos_in: torch.Tensor, sink_in: torch.Tensor) -> torch.Tensor:
+                return cast(torch.Tensor, ops.csa2_decode_attention(q_in, k_in, kw_in, cos_in, sin_in, cache_in, pos_in, sink_in, scale, win, eps))
+
+        pos_cg = torch.tensor([0], dtype=torch.int64, device="cuda")
+        gm = torch.export.export(_TableMod(), (q, k, kw, cos_f32, sin_f32, kv_cache.clone(), pos_cg, sink)).module()
+        lower.lower(gm, plan.Plan("cuda"))
+        _ = gm(q, k, kw, cos_f32, sin_f32, kv_cache.clone(), pos_cg, sink)
+        torch.cuda.synchronize()
+        cache_cg, cache_comp = kv_cache.clone(), kv_cache.clone()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            captured = cast(torch.Tensor, gm(q, k, kw, cos_f32, sin_f32, cache_cg, pos_cg, sink))
+        compiled: Any = torch.compile(_TableMod(), fullgraph=True, mode="reduce-overhead")
+        for replay_pos in (0, 17, 50):
+            cache_cg.copy_(kv_cache)
+            cache_comp.copy_(kv_cache)
+            cache_pre = kv_cache.clone()
+            pos_cg.fill_(replay_pos)
+            g.replay()
+            torch.cuda.synchronize()
+            got_comp = cast(torch.Tensor, compiled(q, k, kw, cos_f32, sin_f32, cache_comp, pos_cg, sink))
+            want_pre = cast(torch.Tensor, triton_impl.fn(q, k, kw, cos_f32[replay_pos].view(1, 1, -1), sin_f32[replay_pos].view(1, 1, -1), cache_pre, pos_cg, sink, scale, win, eps))
+            torch.testing.assert_close(captured, want_pre, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(cache_cg, cache_pre, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(got_comp, want_pre, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(cache_comp, cache_pre, atol=0.0, rtol=0.0)
 
 
 if __name__ == "__main__":

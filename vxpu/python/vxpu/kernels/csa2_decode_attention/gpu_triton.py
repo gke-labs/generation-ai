@@ -76,7 +76,8 @@ def _run_csa2_decode_attention(
     kw_in = kv_norm_weight if kv_norm_weight.stride(0) == 1 else kv_norm_weight.contiguous()
     cos_in = cos if cos.stride(-1) == 1 else cos.contiguous()
     sin_in = sin if sin.stride(-1) == 1 else sin.contiguous()
-    pos_in = cache_pos if cache_pos.is_contiguous() else cache_pos.contiguous()
+    pos_1d = cache_pos.reshape(1) if cache_pos.ndim != 1 else cache_pos
+    pos_in = pos_1d if pos_1d.is_contiguous() else pos_1d.contiguous()
     sink_in = attn_sink if attn_sink.is_contiguous() else attn_sink.contiguous()
 
     out = torch.empty((bsz, 1, num_heads, head_dim), dtype=q.dtype, device=q.device)
@@ -93,8 +94,24 @@ def _run_csa2_decode_attention(
     num_stages = 1 if (block_t >= 128 or (is_fp32 and bd > 128)) else 2
     h_tiles = (num_heads + block_h - 1) // block_h
 
-    sc_b = 0 if cos_in.shape[0] == 1 else cos_in.stride(0)
-    ss_b = 0 if sin_in.shape[0] == 1 else sin_in.stride(0)
+    if cos_in.ndim == 3:
+        sc_b = 0 if cos_in.shape[0] == 1 else cos_in.stride(0)
+        ss_b = 0 if sin_in.shape[0] == 1 else sin_in.stride(0)
+        sc_t = cos_in.stride(1)
+        ss_t = sin_in.stride(1)
+        cos_table_len = cos_in.shape[1]
+    elif cos_in.ndim == 2:
+        sc_b = 0
+        ss_b = 0
+        sc_t = cos_in.stride(0)
+        ss_t = sin_in.stride(0)
+        cos_table_len = cos_in.shape[0]
+    else:
+        sc_b = 0
+        ss_b = 0
+        sc_t = 0
+        ss_t = 0
+        cos_table_len = 1
     nope_pairs = (head_dim - d_rope) // 2
     half_rope = d_rope // 2
 
@@ -114,7 +131,9 @@ def _run_csa2_decode_attention(
             q_in.stride(2),
             k_in.stride(0),
             sc_b,
+            sc_t,
             ss_b,
+            ss_t,
             kv_cache.stride(0),
             kv_cache.stride(1),
             kv_cache.stride(2),
@@ -125,6 +144,7 @@ def _run_csa2_decode_attention(
             float(eps),
             num_heads,
             max_cache_len,
+            cos_table_len,
             int(window_size),
             D=head_dim,
             BD=bd,
