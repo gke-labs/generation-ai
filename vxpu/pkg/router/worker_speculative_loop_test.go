@@ -638,6 +638,378 @@ func TestSpeculativeWhileLoop_FailsClosed(t *testing.T) {
 		if _, _, ok := widenIndexOp(boolIdxOp, boolIdxOp, dynSym, origMeta, &pb.SlotMeta{Shape: []int64{1, 1}}, 1); ok {
 			t.Fatalf("expected aten.index.Tensor with bool index tensor to fail closed")
 		}
+		agDynOp := &pb.FunctionOp{Op: TPAllGatherOp, Args: []*pb.OpArg{opSlotArg(0), intOpArg(1)}}
+		if _, _, ok := widenTPAllGatherOp(agDynOp, agDynOp, dynSym, &pb.SlotMeta{Shape: []int64{1, 4, 8}}); ok {
+			t.Fatalf("expected tp_all_gather along dynamic symM dim to fail closed")
+		}
+	})
+
+	t.Run("csa2_decode_attention_fails_closed", func(t *testing.T) {
+		req := autoregressiveWhileLoopReq(1, 10, 32, false, false, false)
+		wl := req.Ops[5].WhileLoop
+		wl.Body.Ops = append(wl.Body.Ops, &pb.FunctionOp{
+			Op:   "vxpu.csa2_decode_attention.default",
+			Args: []*pb.OpArg{opSlotArg(6)},
+		})
+		wl.Body.SlotMeta = append(wl.Body.SlotMeta, &pb.SlotMeta{Shape: []int64{1, 1, 2, 8}, Dtype: "bfloat16"})
+		out, _ := rewriteDefineFunctionForDevice(req, "cuda:0")
+		if firstSpeculativePlan(out.GetOps()) != nil {
+			t.Fatalf("expected M==1-only csa2_decode_attention to fail closed")
+		}
+	})
+}
+
+// tpFP8MoEHCWhileLoopReq builds a TP=4 decode WhileLoop exercising HC ops,
+// FP8 block linear, MoE router topk, FP4 indexed matvec/SwiGLU, BF16 matvec,
+// tp_all_reduce_sum, and tp_all_gather over sharded lm_head logits.
+func tpFP8MoEHCWhileLoopReq(withSampleGuard bool) *pb.DefineFunctionRequest {
+	const (
+		B       int64 = 1
+		maxStep int64 = 10
+		sMax    int64 = 32
+		H       int64 = 64
+		hc      int64 = 4
+		mixHC   int64 = (2 + hc) * hc
+		E       int64 = 8
+		topK    int64 = 2
+		dFF     int64 = 32
+		vLocal  int64 = 16
+		tpSize  int64 = 4
+		vocab   int64 = vLocal * tpSize
+	)
+	none := &pb.OpArg{Kind: &pb.OpArg_NoneVal{NoneVal: true}}
+
+	// Outer inputs (0..22):
+	//   0: prompt_ids [1, 3] i64
+	//   1: out_tokens [1, 10] i64
+	//   2: emb_w [64, 64] bf16
+	//   3: hc_fn [24, 256] bf16, 4: hc_scale [3] f32, 5: hc_base [24] f32, 6: norm_w [64] bf16
+	//   7: fp8_w [64, 64] fp8, 8: fp8_sc [1, 1] f32
+	//   9: k_cache [1, 2, 32, 32] bf16, 10: v_cache [1, 2, 32, 32] bf16
+	//  11: gate_w [8, 64] bf16, 12: gate_bias [8] f32
+	//  13: w13 [8, 64, 32] uint8, 14: sc13 [8, 64, 2] float8_e8m0fnu
+	//  15: w2 [8, 64, 16] uint8, 16: sc2 [8, 64, 1] float8_e8m0fnu
+	//  17: lm_w_shard [16, 64] bf16
+	//  18: batch_w [2, 32, 32] bf16 (3D batched bf16_matvec weight)
+	//  19: do_sample [] bool, 20: step0 [] i64, 21: tok0 [1] i64, 22: done0 [1] bool
+	outerMeta := []*pb.SlotMeta{
+		{Shape: []int64{B, 3}, Dtype: "int64"},
+		{Shape: []int64{B, maxStep}, Dtype: "int64"},
+		{Shape: []int64{vocab, H}, Dtype: "bfloat16"},
+		{Shape: []int64{mixHC, hc * H}, Dtype: "bfloat16"},
+		{Shape: []int64{3}, Dtype: "float32"},
+		{Shape: []int64{mixHC}, Dtype: "float32"},
+		{Shape: []int64{H}, Dtype: "bfloat16"},
+		{Shape: []int64{H, H}, Dtype: "float8_e4m3fn"},
+		{Shape: []int64{1, 1}, Dtype: "float32"},
+		{Shape: []int64{B, 2, sMax, 32}, Dtype: "bfloat16"},
+		{Shape: []int64{B, 2, sMax, 32}, Dtype: "bfloat16"},
+		{Shape: []int64{E, H}, Dtype: "bfloat16"},
+		{Shape: []int64{E}, Dtype: "float32"},
+		{Shape: []int64{E, 2 * dFF, H / 2}, Dtype: "uint8"},
+		{Shape: []int64{E, 2 * dFF, H / 32}, Dtype: "float8_e8m0fnu"},
+		{Shape: []int64{E, H, dFF / 2}, Dtype: "uint8"},
+		{Shape: []int64{E, H, dFF / 32}, Dtype: "float8_e8m0fnu"},
+		{Shape: []int64{vLocal, H}, Dtype: "bfloat16"},
+		{Shape: []int64{2, 32, 32}, Dtype: "bfloat16"},
+		{Dtype: "bool"},
+		{Dtype: "int64"},
+		{Shape: []int64{B}, Dtype: "int64"},
+		{Shape: []int64{B}, Dtype: "bool"},
+	}
+
+	carried := []uint32{20, 21, 22, 1}
+	invariants := []uint32{2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}
+	// Body input slots:
+	//   carried: 0=step, 1=tok, 2=done, 3=out_tokens
+	//   inv: 4=emb_w, 5=hc_fn, 6=hc_scale, 7=hc_base, 8=norm_w, 9=fp8_w, 10=fp8_sc,
+	//        11=k_cache, 12=v_cache, 13=gate_w, 14=gate_bias, 15=w13, 16=sc13,
+	//        17=w2, 18=sc2, 19=lm_w_shard, 20=batch_w, 21=do_sample
+	bodyInMeta := make([]*pb.SlotMeta, 0, len(carried)+len(invariants))
+	for _, s := range carried {
+		bodyInMeta = append(bodyInMeta, proto.CloneOf(outerMeta[s]))
+	}
+	for _, s := range invariants {
+		bodyInMeta = append(bodyInMeta, proto.CloneOf(outerMeta[s]))
+	}
+
+	condMeta := append(slices.Clone(bodyInMeta), &pb.SlotMeta{Dtype: "bool"})
+	cond := &pb.FunctionSubgraph{
+		NumInputs: uint32(len(bodyInMeta)),
+		Ops: []*pb.FunctionOp{
+			{Op: "aten.lt.Scalar", Args: []*pb.OpArg{opSlotArg(0), intOpArg(maxStep)}},
+		},
+		OutputSlots: []uint32{uint32(len(bodyInMeta))},
+		SlotMeta:    condMeta,
+	}
+
+	bodyOps := []*pb.FunctionOp{}
+	bodyMeta := slices.Clone(bodyInMeta)
+	add := func(op *pb.FunctionOp, metas ...*pb.SlotMeta) uint32 {
+		start := uint32(len(bodyMeta))
+		bodyOps = append(bodyOps, op)
+		bodyMeta = append(bodyMeta, metas...)
+		return start
+	}
+
+	inIds := add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(1), intOpArg(1)}}, &pb.SlotMeta{Shape: []int64{B, 1}, Dtype: "int64"})
+	posPlus := add(&pb.FunctionOp{Op: "aten.add.Scalar", Args: []*pb.OpArg{opSlotArg(0), intOpArg(3)}}, &pb.SlotMeta{Dtype: "int64"})
+	pos1d := add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(posPlus), intOpArg(0)}}, &pb.SlotMeta{Shape: []int64{1}, Dtype: "int64"})
+
+	emb := add(&pb.FunctionOp{Op: "aten.embedding.default", Args: []*pb.OpArg{opSlotArg(4), opSlotArg(inIds)}}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
+	embU := add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(emb), intOpArg(2)}}, &pb.SlotMeta{Shape: []int64{B, 1, 1, H}, Dtype: "bfloat16"})
+	xHC := add(&pb.FunctionOp{Op: "aten.expand.default", Args: []*pb.OpArg{opSlotArg(embU), intSeqOpArg([]int64{B, 1, hc, H})}}, &pb.SlotMeta{Shape: []int64{B, 1, hc, H}, Dtype: "bfloat16"})
+
+	// HC mixes + pre RMSNorm.
+	mix1 := add(&pb.FunctionOp{
+		Op:            hcMixesWorkerOp,
+		UnpackOutputs: 3,
+		Args: []*pb.OpArg{
+			opSlotArg(xHC), opSlotArg(5), opSlotArg(6), opSlotArg(7),
+			intOpArg(4), {Kind: &pb.OpArg_FloatVal{FloatVal: 1e-20}}, {Kind: &pb.OpArg_FloatVal{FloatVal: 1e-6}},
+		},
+	},
+		&pb.SlotMeta{Shape: []int64{B, 1, hc}, Dtype: "float32"},
+		&pb.SlotMeta{Shape: []int64{B, 1, hc}, Dtype: "float32"},
+		&pb.SlotMeta{Shape: []int64{B, 1, hc, hc}, Dtype: "float32"},
+	)
+	pre1, post1, comb1 := mix1, mix1+1, mix1+2
+	h1 := add(&pb.FunctionOp{
+		Op:   hcPreRMSNormWorkerOp,
+		Args: []*pb.OpArg{opSlotArg(xHC), opSlotArg(pre1), opSlotArg(8), {Kind: &pb.OpArg_FloatVal{FloatVal: 1e-6}}},
+	}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
+
+	// FP8 block linear QKV + KV cache update + causal SDPA + 3D batched bf16_matvec + FP8 O-proj + tp_all_reduce_sum.
+	qkv := add(&pb.FunctionOp{
+		Op:   fp8BlockLinearWorkerOp,
+		Args: []*pb.OpArg{opSlotArg(h1), opSlotArg(9), opSlotArg(10), none, intOpArg(64), intOpArg(64)},
+	}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
+	q4 := add(&pb.FunctionOp{Op: "aten.view.default", Args: []*pb.OpArg{opSlotArg(qkv), intSeqOpArg([]int64{B, 1, 2, 32})}}, &pb.SlotMeta{Shape: []int64{B, 1, 2, 32}, Dtype: "bfloat16"})
+	qT := add(&pb.FunctionOp{Op: "aten.transpose.int", Args: []*pb.OpArg{opSlotArg(q4), intOpArg(1), intOpArg(2)}}, &pb.SlotMeta{Shape: []int64{B, 2, 1, 32}, Dtype: "bfloat16"})
+	// 3D batched bf16_matvec over [2, M, 32] x [2, 32, 32] -> [2, M, 32].
+	qSq := add(&pb.FunctionOp{Op: "aten.squeeze.dim", Args: []*pb.OpArg{opSlotArg(qT), intOpArg(0)}}, &pb.SlotMeta{Shape: []int64{2, 1, 32}, Dtype: "bfloat16"})
+	qBatched := add(&pb.FunctionOp{Op: bf16MatvecWorkerOp, Args: []*pb.OpArg{opSlotArg(qSq), opSlotArg(20), none}}, &pb.SlotMeta{Shape: []int64{2, 1, 32}, Dtype: "bfloat16"})
+	qT2 := add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(qBatched), intOpArg(0)}}, &pb.SlotMeta{Shape: []int64{B, 2, 1, 32}, Dtype: "bfloat16"})
+
+	_ = add(&pb.FunctionOp{Op: "aten.index_copy_.default", Args: []*pb.OpArg{opSlotArg(11), intOpArg(2), opSlotArg(pos1d), opSlotArg(qT2)}}, &pb.SlotMeta{Shape: []int64{B, 2, sMax, 32}, Dtype: "bfloat16"})
+	_ = add(&pb.FunctionOp{Op: "aten.index_copy_.default", Args: []*pb.OpArg{opSlotArg(12), intOpArg(2), opSlotArg(pos1d), opSlotArg(qT2)}}, &pb.SlotMeta{Shape: []int64{B, 2, sMax, 32}, Dtype: "bfloat16"})
+
+	kPos := add(&pb.FunctionOp{Op: "aten.arange.default", Args: []*pb.OpArg{intOpArg(sMax)}}, &pb.SlotMeta{Shape: []int64{sMax}, Dtype: "int64"})
+	qPos := add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(pos1d), intOpArg(1)}}, &pb.SlotMeta{Shape: []int64{1, 1}, Dtype: "int64"})
+	kPosU := add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(kPos), intOpArg(0)}}, &pb.SlotMeta{Shape: []int64{1, sMax}, Dtype: "int64"})
+	mask2d := add(&pb.FunctionOp{Op: "aten.le.Tensor", Args: []*pb.OpArg{opSlotArg(kPosU), opSlotArg(qPos)}}, &pb.SlotMeta{Shape: []int64{1, sMax}, Dtype: "bool"})
+	attn := add(&pb.FunctionOp{
+		Op:     "aten.scaled_dot_product_attention.default",
+		Args:   []*pb.OpArg{opSlotArg(qT2), opSlotArg(11), opSlotArg(12)},
+		Kwargs: []*pb.NamedOpArg{{Name: "attn_mask", Value: opSlotArg(mask2d)}},
+	}, &pb.SlotMeta{Shape: []int64{B, 2, 1, 32}, Dtype: "bfloat16"})
+	attnT := add(&pb.FunctionOp{Op: "aten.transpose.int", Args: []*pb.OpArg{opSlotArg(attn), intOpArg(1), intOpArg(2)}}, &pb.SlotMeta{Shape: []int64{B, 1, 2, 32}, Dtype: "bfloat16"})
+	attnFlat := add(&pb.FunctionOp{Op: "aten.view.default", Args: []*pb.OpArg{opSlotArg(attnT), intSeqOpArg([]int64{B, 1, H})}}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
+	attnProj := add(&pb.FunctionOp{
+		Op:   fp8BlockLinearWorkerOp,
+		Args: []*pb.OpArg{opSlotArg(attnFlat), opSlotArg(9), opSlotArg(10), none, intOpArg(64), intOpArg(64)},
+	}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
+	attnReduced := add(&pb.FunctionOp{Op: TPAllReduceSumOp, Args: []*pb.OpArg{opSlotArg(attnProj)}}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
+
+	// Fused HC post + pre RMSNorm before MoE FFN.
+	hcPostPre := add(&pb.FunctionOp{
+		Op:            hcPostPreRMSNormWorkerOp,
+		UnpackOutputs: 2,
+		Args: []*pb.OpArg{
+			opSlotArg(attnReduced), opSlotArg(xHC), opSlotArg(post1), opSlotArg(comb1),
+			opSlotArg(pre1), opSlotArg(8), {Kind: &pb.OpArg_FloatVal{FloatVal: 1e-6}},
+		},
+	},
+		&pb.SlotMeta{Shape: []int64{B, 1, hc, H}, Dtype: "bfloat16"},
+		&pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"},
+	)
+	xHC2, h2 := hcPostPre, hcPostPre+1
+
+	// MoE router topk + FP4 indexed matvec SwiGLU + FP4 indexed matvec + tp_all_reduce_sum.
+	h2Flat := add(&pb.FunctionOp{Op: "aten.view.default", Args: []*pb.OpArg{opSlotArg(h2), intSeqOpArg([]int64{B, H})}}, &pb.SlotMeta{Shape: []int64{B, H}, Dtype: "bfloat16"})
+	routerOut := add(&pb.FunctionOp{
+		Op:            moeRouterTopKWorkerOp,
+		UnpackOutputs: 2,
+		Args: []*pb.OpArg{
+			opSlotArg(h2Flat), opSlotArg(13), opSlotArg(14), intOpArg(topK),
+			{Kind: &pb.OpArg_StringVal{StringVal: "sqrtsoftplus"}},
+			{Kind: &pb.OpArg_FloatVal{FloatVal: 1.0}},
+			boolOpArg(true),
+			{Kind: &pb.OpArg_FloatVal{FloatVal: 1.0}},
+		},
+	},
+		&pb.SlotMeta{Shape: []int64{B, topK}, Dtype: "int64"},
+		&pb.SlotMeta{Shape: []int64{B, topK}, Dtype: "float32"},
+	)
+	topIdx, topW := routerOut, routerOut+1
+	actFP4 := add(&pb.FunctionOp{
+		Op: fp4IndexedMatvecSwiGLUWorkerOp,
+		Args: []*pb.OpArg{
+			opSlotArg(h2Flat), opSlotArg(15), opSlotArg(16), opSlotArg(topIdx),
+			{Kind: &pb.OpArg_FloatVal{FloatVal: 0.0}},
+		},
+	}, &pb.SlotMeta{Shape: []int64{B, topK, dFF}, Dtype: "bfloat16"})
+	downFP4 := add(&pb.FunctionOp{
+		Op:   fp4IndexedMatvecWorkerOp,
+		Args: []*pb.OpArg{opSlotArg(actFP4), opSlotArg(17), opSlotArg(18), opSlotArg(topIdx)},
+	}, &pb.SlotMeta{Shape: []int64{B, topK, H}, Dtype: "bfloat16"})
+	topWU := add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(topW), intOpArg(-1)}}, &pb.SlotMeta{Shape: []int64{B, topK, 1}, Dtype: "float32"})
+	topWBF16 := add(&pb.FunctionOp{Op: "aten._to_copy.default", Args: []*pb.OpArg{opSlotArg(topWU)}, Kwargs: []*pb.NamedOpArg{{Name: "dtype", Value: &pb.OpArg{Kind: &pb.OpArg_DtypeVal{DtypeVal: "bfloat16"}}}}}, &pb.SlotMeta{Shape: []int64{B, topK, 1}, Dtype: "bfloat16"})
+	weighted := add(&pb.FunctionOp{Op: "aten.mul.Tensor", Args: []*pb.OpArg{opSlotArg(downFP4), opSlotArg(topWBF16)}}, &pb.SlotMeta{Shape: []int64{B, topK, H}, Dtype: "bfloat16"})
+	moeSum := add(&pb.FunctionOp{Op: "aten.sum.dim_IntList", Args: []*pb.OpArg{opSlotArg(weighted), intSeqOpArg([]int64{1}), boolOpArg(false)}}, &pb.SlotMeta{Shape: []int64{B, H}, Dtype: "bfloat16"})
+	moeReduced := add(&pb.FunctionOp{Op: TPAllReduceSumOp, Args: []*pb.OpArg{opSlotArg(moeSum)}}, &pb.SlotMeta{Shape: []int64{B, H}, Dtype: "bfloat16"})
+	moe3d := add(&pb.FunctionOp{Op: "aten.view.default", Args: []*pb.OpArg{opSlotArg(moeReduced), intSeqOpArg([]int64{B, 1, H})}}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
+
+	// HC post residual + reduce across streams + 2D bf16_matvec sharded lm_head + tp_all_gather.
+	xHCOut := add(&pb.FunctionOp{
+		Op:   hcPostResidualWorkerOp,
+		Args: []*pb.OpArg{opSlotArg(moe3d), opSlotArg(xHC2), opSlotArg(post1), opSlotArg(comb1)},
+	}, &pb.SlotMeta{Shape: []int64{B, 1, hc, H}, Dtype: "bfloat16"})
+	hFinal := add(&pb.FunctionOp{Op: "aten.sum.dim_IntList", Args: []*pb.OpArg{opSlotArg(xHCOut), intSeqOpArg([]int64{2}), boolOpArg(false)}}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
+	localLogits3d := add(&pb.FunctionOp{
+		Op:   bf16MatvecWorkerOp,
+		Args: []*pb.OpArg{opSlotArg(hFinal), opSlotArg(19), none},
+	}, &pb.SlotMeta{Shape: []int64{B, 1, vLocal}, Dtype: "bfloat16"})
+	fullLogits3d := add(&pb.FunctionOp{
+		Op:   TPAllGatherOp,
+		Args: []*pb.OpArg{opSlotArg(localLogits3d), intOpArg(-1)},
+	}, &pb.SlotMeta{Shape: []int64{B, 1, vocab}, Dtype: "bfloat16"})
+	logits2d := add(&pb.FunctionOp{Op: "aten.select.int", Args: []*pb.OpArg{opSlotArg(fullLogits3d), intOpArg(1), intOpArg(-1)}}, &pb.SlotMeta{Shape: []int64{B, vocab}, Dtype: "bfloat16"})
+	greedy := add(&pb.FunctionOp{Op: "aten.argmax.default", Args: []*pb.OpArg{opSlotArg(logits2d), intOpArg(-1)}}, &pb.SlotMeta{Shape: []int64{B}, Dtype: "int64"})
+
+	nextTok := greedy
+	if withSampleGuard {
+		noise := add(&pb.FunctionOp{Op: "aten.rand_like.default", Args: []*pb.OpArg{opSlotArg(logits2d)}}, &pb.SlotMeta{Shape: []int64{B, vocab}, Dtype: "bfloat16"})
+		noisy := add(&pb.FunctionOp{Op: "aten.add.Tensor", Args: []*pb.OpArg{opSlotArg(logits2d), opSlotArg(noise)}}, &pb.SlotMeta{Shape: []int64{B, vocab}, Dtype: "bfloat16"})
+		sampled := add(&pb.FunctionOp{Op: "aten.argmax.default", Args: []*pb.OpArg{opSlotArg(noisy), intOpArg(-1)}}, &pb.SlotMeta{Shape: []int64{B}, Dtype: "int64"})
+		nextTok = add(&pb.FunctionOp{Op: "aten.where.self", Args: []*pb.OpArg{opSlotArg(21), opSlotArg(sampled), opSlotArg(greedy)}}, &pb.SlotMeta{Shape: []int64{B}, Dtype: "int64"})
+	}
+
+	stepUnsq := add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(0), intOpArg(0)}}, &pb.SlotMeta{Shape: []int64{1}, Dtype: "int64"})
+	tokCol := add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(nextTok), intOpArg(1)}}, &pb.SlotMeta{Shape: []int64{B, 1}, Dtype: "int64"})
+	outUpdated := add(&pb.FunctionOp{Op: "aten.index_copy_.default", Args: []*pb.OpArg{opSlotArg(3), intOpArg(1), opSlotArg(stepUnsq), opSlotArg(tokCol)}}, &pb.SlotMeta{Shape: []int64{B, maxStep}, Dtype: "int64"})
+	nextStep := add(&pb.FunctionOp{Op: "aten.add.Scalar", Args: []*pb.OpArg{opSlotArg(0), intOpArg(1)}}, &pb.SlotMeta{Dtype: "int64"})
+
+	wl := &pb.WhileLoopOp{
+		Cond: cond,
+		Body: &pb.FunctionSubgraph{
+			NumInputs:   uint32(len(bodyInMeta)),
+			Ops:         bodyOps,
+			OutputSlots: []uint32{nextStep, nextTok, 2, outUpdated},
+			SlotMeta:    bodyMeta,
+		},
+		CarriedSlots:   carried,
+		InvariantSlots: invariants,
+	}
+
+	outerOps := []*pb.FunctionOp{
+		{Op: "aten.embedding.default", Args: []*pb.OpArg{opSlotArg(2), opSlotArg(0)}},
+		{WhileLoop: wl, UnpackOutputs: uint32(len(carried))},
+	}
+	outerMeta = append(outerMeta, &pb.SlotMeta{Shape: []int64{B, 3, H}, Dtype: "bfloat16"})
+	for _, s := range carried {
+		outerMeta = append(outerMeta, proto.CloneOf(outerMeta[s]))
+	}
+	return &pb.DefineFunctionRequest{
+		SessionId:   "sess-tp-fp8-moe-hc",
+		Name:        "tp_fp8_moe_hc_decode",
+		NumInputs:   23,
+		Ops:         outerOps,
+		OutputSlots: []uint32{uint32(len(outerMeta) - 1)},
+		SlotMeta:    outerMeta,
+	}
+}
+
+func TestSpeculativeWhileLoop_TPFP8MoEHC(t *testing.T) {
+	verifyOpShapes := func(t *testing.T, vb *pb.FunctionSubgraph, wantShapes map[string][][]int64) {
+		t.Helper()
+		gotShapes := make(map[string][][]int64)
+		cur := vb.GetNumInputs()
+		for _, op := range vb.GetOps() {
+			cnt := max(op.GetUnpackOutputs(), 1)
+			for k := range cnt {
+				gotShapes[op.GetOp()] = append(gotShapes[op.GetOp()], vb.GetSlotMeta()[cur+k].GetShape())
+			}
+			cur += cnt
+		}
+		for opName, wantList := range wantShapes {
+			gotList := gotShapes[opName]
+			if len(gotList) != len(wantList) {
+				t.Fatalf("op %s output count = %d (%v), want %d (%v)", opName, len(gotList), gotList, len(wantList), wantList)
+			}
+			for i, want := range wantList {
+				if !slices.Equal(gotList[i], want) {
+					t.Fatalf("op %s output[%d] shape = %v, want %v", opName, i, gotList[i], want)
+				}
+			}
+		}
+	}
+
+	t.Run("cuda_distributed_tp_argmax", func(t *testing.T) {
+		req := tpFP8MoEHCWhileLoopReq(false)
+		out, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+		plan := firstSpeculativePlan(out.GetOps())
+		if plan == nil {
+			t.Fatalf("expected speculative plan for TP=4 FP8/MoE/HC graph with distributed argmax, summary=%v", summary)
+		}
+		if plan.GetMaxDraftDepth() != 4 {
+			t.Fatalf("max_draft_depth = %d, want 4", plan.GetMaxDraftDepth())
+		}
+		vb := plan.GetVerifyBody()
+		outMeta := vb.GetSlotMeta()[vb.GetOutputSlots()[0]]
+		if !slices.Equal(outMeta.GetShape(), []int64{1, 5}) || outMeta.GetDtype() != "int64" {
+			t.Fatalf("verify output 0 meta = %v, want [1 5] int64", outMeta)
+		}
+		verifyOpShapes(t, vb, map[string][][]int64{
+			hcMixesWorkerOp:                {{1, 5, 4}, {1, 5, 4}, {1, 5, 4, 4}},
+			hcPreRMSNormWorkerOp:           {{1, 5, 64}},
+			fp8BlockLinearWorkerOp:         {{1, 5, 64}, {1, 5, 64}},
+			bf16MatvecWorkerOp:             {{2, 5, 32}, {1, 5, 16}},
+			TPAllReduceSumOp:               {{1, 5, 64}, {5, 64}},
+			hcPostPreRMSNormWorkerOp:       {{1, 5, 4, 64}, {1, 5, 64}},
+			moeRouterTopKWorkerOp:          {{5, 2}, {5, 2}},
+			fp4IndexedMatvecSwiGLUWorkerOp: {{5, 2, 32}},
+			fp4IndexedMatvecWorkerOp:       {{5, 2, 64}},
+			hcPostResidualWorkerOp:         {{1, 5, 4, 64}},
+			// Distributed TP argmax gathers [1, 5, 4] max values and indices across 4 ranks instead of [1, 5, 64].
+			"aten.max.dim":        {{1, 5, 1}, {1, 5, 1}},
+			TPAllGatherOp:         {{1, 5, 4}, {1, 5, 4}},
+			"aten.argmax.default": {{1, 5, 1}},
+			"aten.gather.default": {{1, 5, 1}},
+		})
+		var sawRankMul bool
+		for _, op := range vb.GetOps() {
+			if op.GetOp() == "aten.mul.Scalar" {
+				if v, ok := argInt(op.GetArgs()[1]); ok && v == 16 {
+					sawRankMul = true
+				}
+			}
+		}
+		if !sawRankMul {
+			t.Fatalf("expected distributed TP argmax to scale winning rank by shardSize=16")
+		}
+	})
+
+	t.Run("cuda_sample_guard_full_all_gather", func(t *testing.T) {
+		req := tpFP8MoEHCWhileLoopReq(true)
+		out, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+		plan := firstSpeculativePlan(out.GetOps())
+		if plan == nil {
+			t.Fatalf("expected speculative plan for TP=4 FP8/MoE/HC graph with sample guard, summary=%v", summary)
+		}
+		if plan.GetSampleGuard() == nil {
+			t.Fatalf("expected sample_guard subgraph")
+		}
+		vb := plan.GetVerifyBody()
+		outMeta := vb.GetSlotMeta()[vb.GetOutputSlots()[0]]
+		if !slices.Equal(outMeta.GetShape(), []int64{1, 5}) || outMeta.GetDtype() != "int64" {
+			t.Fatalf("verify output 0 meta = %v, want [1 5] int64", outMeta)
+		}
+		verifyOpShapes(t, vb, map[string][][]int64{
+			TPAllReduceSumOp:      {{1, 5, 64}, {5, 64}},
+			TPAllGatherOp:         {{1, 5, 64}},
+			"aten.argmax.default": {{1, 5}},
+		})
 	})
 }
 
