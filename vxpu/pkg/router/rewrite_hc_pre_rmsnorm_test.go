@@ -400,9 +400,10 @@ func TestRewriteDefineFunction_DeepSeekV41MHCLayerAndRecipeReplay(t *testing.T) 
 
 	rewritten, summary := rewriteDefineFunctionForDevice(b.req, "cuda:0")
 	wantCounts := map[string]uint32{
-		hcSinkhornRuleName:     2,
-		hcPreRMSNormRuleName:   2,
-		hcPostResidualRuleName: 2,
+		hcSinkhornRuleName:       2,
+		hcPreRMSNormRuleName:     2,
+		hcPostResidualRuleName:   2,
+		hcPostPreRMSNormRuleName: 1,
 	}
 	if len(summary) != len(wantCounts) {
 		t.Fatalf("summary = %v, want %v", summary, wantCounts)
@@ -412,9 +413,9 @@ func TestRewriteDefineFunction_DeepSeekV41MHCLayerAndRecipeReplay(t *testing.T) 
 			t.Fatalf("rule %q applied %d times, want %d", info.GetRule(), info.GetAppliedCount(), wantCounts[info.GetRule()])
 		}
 	}
-	// Expected ops: 2 sinkhorn + 2 pre_rmsnorm + 2 silu + 2 post_residual = 8 ops.
-	if len(rewritten.GetOps()) != 8 {
-		t.Fatalf("rewritten ops = %v (len %d), want 8 ops", opNamesOf(rewritten), len(rewritten.GetOps()))
+	// Expected ops: 2 sinkhorn + 1 pre_rmsnorm + 2 silu + 1 post_pre_rmsnorm + 1 post_residual = 7 ops.
+	if len(rewritten.GetOps()) != 7 {
+		t.Fatalf("rewritten ops = %v (len %d), want 7 ops", opNamesOf(rewritten), len(rewritten.GetOps()))
 	}
 
 	// Verify OptimizationRecipe record and replay reproduces the exact rewritten graph.
