@@ -25,6 +25,7 @@
 #include <ATen/core/ivalue.h>
 #include <ATen/core/jit_type.h>
 #include <c10/core/Device.h>
+#include <c10/core/DeviceGuard.h>
 #include <c10/core/GradMode.h>
 #include <c10/core/Layout.h>
 #include <c10/core/MemoryFormat.h>
@@ -965,6 +966,13 @@ struct HandleEntry {
   bool in_python = false;
 };
 
+c10::Device parse_device_str(const std::string& s) {
+  if (s == "cpu" || s == "cpu:0") {
+    return c10::Device(c10::kCPU);
+  }
+  return c10::Device(s);
+}
+
 class SessionHandleTable {
  public:
   explicit SessionHandleTable(const std::string& device_str)
@@ -1161,13 +1169,6 @@ class SessionHandleTable {
     }
   }
 
-  static c10::Device parse_device_str(const std::string& s) {
-    if (s == "cpu" || s == "cpu:0") {
-      return c10::Device(c10::kCPU);
-    }
-    return c10::Device(s);
-  }
-
   c10::Device device_;
   std::unordered_map<uint64_t, HandleEntry> table_;
   std::unordered_set<uint64_t> protected_handles_;
@@ -1197,17 +1198,25 @@ ExecResult make_error(int code, std::string msg) {
   return ExecResult{kStatusError, code, std::move(msg), 0};
 }
 
-// Resolves a device_val string matching worker_server.resolve_device for CPU
-// and CUDA; returns std::nullopt to trigger Python fallback for XLA/TPU/invalid
-// strings so Python produces the exact error or XLA resolution.
-std::optional<c10::Device> try_resolve_device_arg(
+// Resolves a device_val string for CPU and CUDA using explicit CUDA environment
+// properties and remaps any valid device whose type matches session_device to
+// session_device, matching worker_server._decode_literal_arg. Returns
+// std::nullopt to trigger Python fallback for XLA, TPU, or invalid strings so
+// Python produces the exact error or XLA resolution.
+std::optional<c10::Device> resolve_device_arg_with_cuda_env(
     const std::string& spec,
-    const c10::Device& session_device) {
+    const c10::Device& session_device,
+    bool cuda_available,
+    int cuda_device_count,
+    c10::DeviceIndex cuda_current_device) {
   if (spec.empty()) {
     return session_device;
   }
+  auto remap = [&](const c10::Device& resolved) -> c10::Device {
+    return resolved.type() == session_device.type() ? session_device : resolved;
+  };
   if (spec == "cpu") {
-    return c10::Device(c10::kCPU);
+    return remap(c10::Device(c10::kCPU));
   }
   if (spec.rfind("cpu:", 0) == 0) {
     const std::string idx_str = spec.substr(4);
@@ -1215,16 +1224,17 @@ std::optional<c10::Device> try_resolve_device_arg(
     for (unsigned char c : idx_str) {
       if (!std::isdigit(c)) return std::nullopt;
     }
-    return c10::Device(c10::kCPU);
+    return remap(c10::Device(c10::kCPU));
   }
   if (spec == "cuda") {
-    if (!torch::cuda::is_available()) return std::nullopt;
-    const auto* impl = c10::impl::getDeviceGuardImpl(c10::DeviceType::CUDA);
-    if (impl == nullptr) return std::nullopt;
-    return impl->getDevice();
+    if (!cuda_available || cuda_current_device < 0 ||
+        cuda_current_device >= cuda_device_count) {
+      return std::nullopt;
+    }
+    return remap(c10::Device(c10::kCUDA, cuda_current_device));
   }
   if (spec.rfind("cuda:", 0) == 0) {
-    if (!torch::cuda::is_available()) return std::nullopt;
+    if (!cuda_available) return std::nullopt;
     const std::string idx_str = spec.substr(5);
     if (idx_str.empty()) return std::nullopt;
     for (unsigned char c : idx_str) {
@@ -1232,14 +1242,59 @@ std::optional<c10::Device> try_resolve_device_arg(
     }
     try {
       int idx = std::stoi(idx_str);
-      int count = static_cast<int>(torch::cuda::device_count());
-      if (idx < 0 || idx >= count) return std::nullopt;
-      return c10::Device(c10::kCUDA, static_cast<c10::DeviceIndex>(idx));
+      if (idx < 0 || idx >= cuda_device_count) return std::nullopt;
+      return remap(
+          c10::Device(c10::kCUDA, static_cast<c10::DeviceIndex>(idx)));
     } catch (...) {
       return std::nullopt;
     }
   }
   return std::nullopt;
+}
+
+std::optional<c10::Device> try_resolve_device_arg(
+    const std::string& spec,
+    const c10::Device& session_device) {
+  if (spec.empty()) {
+    return session_device;
+  }
+  if (spec == "cpu" || spec.rfind("cpu:", 0) == 0) {
+    return resolve_device_arg_with_cuda_env(spec, session_device, false, 0, -1);
+  }
+  if (spec != "cuda" && spec.rfind("cuda:", 0) != 0) {
+    return std::nullopt;
+  }
+  if (!torch::cuda::is_available()) {
+    return std::nullopt;
+  }
+  const int count = static_cast<int>(torch::cuda::device_count());
+  c10::DeviceIndex current_device = -1;
+  if (spec == "cuda") {
+    const auto* impl = c10::impl::getDeviceGuardImpl(c10::DeviceType::CUDA);
+    if (impl == nullptr) return std::nullopt;
+    current_device = impl->getDevice().index();
+  }
+  return resolve_device_arg_with_cuda_env(
+      spec, session_device, true, count, current_device);
+}
+
+std::optional<std::string> resolve_device_arg_py(
+    const std::string& spec,
+    const std::string& session_device_str,
+    bool cuda_available,
+    int cuda_device_count,
+    int cuda_current_device) {
+  const c10::Device session_device = parse_device_str(session_device_str);
+  auto resolved = resolve_device_arg_with_cuda_env(
+      spec,
+      session_device,
+      cuda_available,
+      cuda_device_count,
+      static_cast<c10::DeviceIndex>(cuda_current_device));
+  if (!resolved.has_value()) {
+    return std::nullopt;
+  }
+  return resolved->str();
 }
 
 bool tensor_aliases_source(
@@ -2184,6 +2239,13 @@ ExecResult execute_parsed_batch(
   }
 
   c10::NoGradGuard no_grad;
+  std::optional<c10::Device> guard_device;
+  if (sess.device().is_cuda() && sess.device().has_index() &&
+      torch::cuda::is_available() && sess.device().index() >= 0 &&
+      sess.device().index() < static_cast<int>(torch::cuda::device_count())) {
+    guard_device = sess.device();
+  }
+  c10::OptionalDeviceGuard device_guard(guard_device);
   std::vector<SessionHandleTable::UndoRecord> undo;
   undo.reserve(batch.ops.size() * 2);
   size_t undo_erased_bytes = 0;
@@ -2257,6 +2319,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       "init_enums",
       &init_enums,
       "Populate dtype, layout, and memory_format lookup tables from Python.");
+
+  m.def(
+      "resolve_device_arg",
+      &resolve_device_arg_py,
+      py::arg("spec"),
+      py::arg("session_device"),
+      py::arg("cuda_available"),
+      py::arg("cuda_device_count"),
+      py::arg("cuda_current_device") = 0,
+      "Resolve a device_val string for a session device and CUDA environment.");
 
   py::class_<ExecResult>(m, "ExecResult")
       .def_readonly("status", &ExecResult::status)

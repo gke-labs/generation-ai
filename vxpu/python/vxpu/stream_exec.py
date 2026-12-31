@@ -117,6 +117,15 @@ class StreamExecModule(Protocol):
         memory_formats: dict[str, torch.memory_format],
     ) -> None: ...
 
+    def resolve_device_arg(
+        self,
+        spec: str,
+        session_device: str,
+        cuda_available: bool,
+        cuda_device_count: int,
+        cuda_current_device: int = 0,
+    ) -> str | None: ...
+
     def StreamOpTable(self) -> StreamOpTable: ...
 
     def SessionHandleTable(self, device_str: str) -> SessionHandleTable: ...

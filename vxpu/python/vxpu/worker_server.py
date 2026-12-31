@@ -875,6 +875,16 @@ class _CoreAtenDecompMode(TorchDispatchMode):
 _ATEN_TENSOR_OP_NAMES: frozenset[str] = frozenset(("aten.tensor", "aten.tensor.default"))
 
 
+def _cuda_device_context(device: torch.device) -> contextlib.AbstractContextManager[object]:
+    """Returns a CUDA device guard for device, or a no-op context on non-CUDA sessions."""
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return contextlib.nullcontext()
+    idx = device.index or 0
+    if idx < 0 or idx >= torch.cuda.device_count():
+        return contextlib.nullcontext()
+    return torch.cuda.device(device)
+
+
 def _call_op(
     device: torch.device,
     op_name: str,
@@ -4779,13 +4789,14 @@ def _make_op_recomputer(
     def recompute(input_tensors: Sequence[torch.Tensor]) -> torch.Tensor:
         slots = [_SlotValue(t) for t in input_tensors]
         ro_unused: list[torch.Tensor] = []
-        raw: object = _call_op(
-            device,
-            op_name,
-            op_fn,
-            [a.eval_with_ro(slots, ro_unused) for a in compiled_args],
-            {k: v.eval_with_ro(slots, ro_unused) for k, v in compiled_kwargs},
-        )
+        with _cuda_device_context(device):
+            raw: object = _call_op(
+                device,
+                op_name,
+                op_fn,
+                [a.eval_with_ro(slots, ro_unused) for a in compiled_args],
+                {k: v.eval_with_ro(slots, ro_unused) for k, v in compiled_kwargs},
+            )
         for idx in output_path:
             if not (_is_object_tuple(raw) or _is_object_list(raw)):
                 raise RuntimeError(f"rematerialization expected sequence at index {idx}")
@@ -5086,7 +5097,7 @@ def _execute_run_op(
         )
         input_entries.clear()
         timer = worker_stats.OpTimer(session.device) if can_record else None
-        with torch.no_grad():
+        with torch.no_grad(), _cuda_device_context(session.device):
             raw_out = _call_op(session.device, op_name, op_fn, args, kwargs)
         if timer is not None:
             timer.stop()
@@ -5225,28 +5236,36 @@ def _execute_call_function(
             if isinstance(fn, _CompiledFunction) and fold_plan is not None
             else fn.execute_with_prefetch
         )
-        out_entries, ran_cold = exec_fn(
-            input_handles,
-            prefetcher,
-            session.memory.config.prefetch_ops,
-            input_skeys if can_record else None,
-            bound_entries,
-            speculation_depth=speculation_depth,
-            speculation_drafter=speculation_drafter,
-            speculation_stats=speculation_stats,
-        )
+        with _cuda_device_context(session.device):
+            out_entries, ran_cold = exec_fn(
+                input_handles,
+                prefetcher,
+                session.memory.config.prefetch_ops,
+                input_skeys if can_record else None,
+                bound_entries,
+                speculation_depth=speculation_depth,
+                speculation_drafter=speculation_drafter,
+                speculation_stats=speculation_stats,
+            )
         timer.stop()
         if not build_meta and len(output_handles) != len(out_entries):
             raise ValueError(
                 f"function {label} returned {len(out_entries)} outputs, "
                 f"expected {len(output_handles)} output_handles"
             )
+        def _recompute_fn_output(
+            xs: Sequence[torch.Tensor],
+            out_idx: int,
+        ) -> torch.Tensor:
+            with _cuda_device_context(session.device):
+                return fn.execute(
+                    [worker_memory.ResidentTensor(xs[j]) for j in slot_map]
+                )[out_idx].tensor
+
         build_lineage = (
             _make_lineage_builder(
                 timer, f"fn:{label}", input_versions, input_skeys, [e.tensor for e in out_entries],
-                lambda path: lambda xs, i=path[0]: fn.execute(
-                    [worker_memory.ResidentTensor(xs[j]) for j in slot_map]
-                )[i].tensor,
+                lambda path: lambda xs, i=path[0]: _recompute_fn_output(xs, i),
                 skip_indices=fn.aliased_output_indices,
             )
             if can_record
@@ -8399,7 +8418,7 @@ def _run_function_ops_with_compile_info(
         {} if deferred_snapshots is None and update_cudagraph_snapshot else None
     )
     active_deferred = own_deferred if own_deferred is not None else deferred_snapshots
-    with torch.no_grad():
+    with torch.no_grad(), _cuda_device_context(fn.device):
         for op_idx, op in enumerate(fn.ops):
             if before_op is not None:
                 before_op(op_idx)
