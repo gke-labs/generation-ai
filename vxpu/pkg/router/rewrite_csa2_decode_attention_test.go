@@ -755,6 +755,177 @@ func TestRewriteCSA2DecodeAttention_NarrowingAndBarrierCastsPreserved(t *testing
 	})
 }
 
+func TestRewriteCSA2DecodeAttention_RopeTableFolding(t *testing.T) {
+	const tableLen = int64(256)
+	opt := defaultCSA2DecodeOpts()
+	half := opt.ropeDim / 2
+	pair := func(b *gqaGraphBuilder, op string, mt *pb.SlotMeta, a, x uint32, rest []*pb.OpArg, kw ...*pb.NamedOpArg) (uint32, uint32) {
+		return b.op(op, mt, append([]*pb.OpArg{slotArg(a)}, rest...), kw...), b.op(op, mt, append([]*pb.OpArg{slotArg(x)}, rest...), kw...)
+	}
+	cast2 := func(b *gqaGraphBuilder, c, s uint32, dt string, sh ...int64) (uint32, uint32) {
+		return pair(b, "aten._to_copy.default", testSlotMeta(dt, sh...), c, s, nil, &pb.NamedOpArg{Name: "dtype", Value: dtArg(dt)})
+	}
+	idxUnsq := func(b *gqaGraphBuilder, cT, sT, pos uint32, dt, castDt string) (uint32, uint32) {
+		c, s := pair(b, "aten.index.Tensor", testSlotMeta(dt, 1, half), cT, sT, []*pb.OpArg{seqArg(slotArg(pos))})
+		if castDt != "" {
+			c, s = cast2(b, c, s, castDt, 1, half)
+			dt = castDt
+		}
+		return pair(b, "aten.unsqueeze.default", testSlotMeta(dt, 1, 1, half), c, s, []*pb.OpArg{intArg(0)})
+	}
+	newLayer := func(b *gqaGraphBuilder) csa2DecodeInputs {
+		return csa2DecodeInputs{
+			q: b.input(opt.qDtype, opt.b, 1, opt.h, opt.d), k: b.input(opt.kDtype, opt.b, 1, opt.d),
+			kvNormWeight: b.input(opt.weightDtype, opt.d), kvCache: b.input(opt.cacheDtype, opt.b, opt.maxCache, opt.d),
+			attnSink: b.input("float32", opt.h),
+		}
+	}
+	oneOp := []string{csa2DecodeAttentionWorkerOp}
+
+	for _, tc := range []struct {
+		name, tblDt, posDt string
+		tblShape, posShape []int64
+		wantOps            []string
+		wantFold           bool
+		emit               func(*gqaGraphBuilder, uint32, uint32, uint32, uint32) (uint32, uint32, uint32)
+	}{
+		{
+			name: "aten_index_2d_with_cast", tblDt: "bfloat16", wantOps: oneOp, wantFold: true,
+			emit: func(b *gqaGraphBuilder, cT, sT, pos, _ uint32) (uint32, uint32, uint32) {
+				c, s := idxUnsq(b, cT, sT, pos, "bfloat16", "float32")
+				return c, s, pos
+			},
+		},
+		{
+			name: "aten_index_2d_shared_pos1d_view_and_clamp", posShape: []int64{1, 1}, wantOps: []string{"aten.view.default", csa2DecodeAttentionWorkerOp}, wantFold: true,
+			emit: func(b *gqaGraphBuilder, cT, sT, pos2D, _ uint32) (uint32, uint32, uint32) {
+				pos1D := b.op("aten.view.default", testSlotMeta("int64", 1), []*pb.OpArg{slotArg(pos2D), intSeqArg(1)})
+				clamped := b.op("aten.clamp.default", testSlotMeta("int64", 1), []*pb.OpArg{slotArg(pos1D), intArg(0), intArg(tableLen - 1)})
+				c, s := idxUnsq(b, cT, sT, clamped, "float32", "")
+				return c, s, pos1D
+			},
+		},
+		{
+			name: "aten_index_select_3d_with_clamp_and_pos_cast", tblShape: []int64{1, tableLen, half}, tblDt: "bfloat16", posDt: "int32", wantOps: oneOp, wantFold: true,
+			emit: func(b *gqaGraphBuilder, cT, sT, pos, _ uint32) (uint32, uint32, uint32) {
+				p64 := b.op("aten._to_copy.default", testSlotMeta("int64", 1), []*pb.OpArg{slotArg(pos)}, &pb.NamedOpArg{Name: "dtype", Value: dtArg("int64")})
+				clamped := b.op("aten.clamp.default", testSlotMeta("int64", 1), []*pb.OpArg{slotArg(p64), intArg(0), intArg(tableLen - 1)})
+				c, s := pair(b, "aten.index_select.default", testSlotMeta("bfloat16", 1, 1, half), cT, sT, []*pb.OpArg{intArg(1), slotArg(clamped)})
+				c, s = cast2(b, c, s, "float32", 1, 1, half)
+				return c, s, p64
+			},
+		},
+		{
+			name: "aten_select_2d_with_scalar_pos_and_cast", tblDt: "bfloat16", wantOps: oneOp, wantFold: true,
+			emit: func(b *gqaGraphBuilder, cT, sT, pos, _ uint32) (uint32, uint32, uint32) {
+				p0 := b.op("aten.select.int", testSlotMeta("int64"), []*pb.OpArg{slotArg(pos), intArg(0), intArg(0)})
+				c, s := pair(b, "aten.select.int", testSlotMeta("bfloat16", half), cT, sT, []*pb.OpArg{intArg(0), slotArg(p0)})
+				c, s = cast2(b, c, s, "float32", half)
+				c, s = pair(b, "aten.view.default", testSlotMeta("float32", 1, 1, half), c, s, []*pb.OpArg{intSeqArg(1, 1, half)})
+				return c, s, pos
+			},
+		},
+		{
+			name: "aten_slice_2d_with_pos_plus_1_and_cast", tblDt: "bfloat16", wantOps: oneOp, wantFold: true,
+			emit: func(b *gqaGraphBuilder, cT, sT, pos, _ uint32) (uint32, uint32, uint32) {
+				end := b.op("aten.add.Tensor", testSlotMeta("int64", 1), []*pb.OpArg{slotArg(pos), intArg(1)})
+				c, s := pair(b, "aten.slice.Tensor", testSlotMeta("bfloat16", 1, half), cT, sT, []*pb.OpArg{intArg(0), slotArg(pos), slotArg(end), intArg(1)})
+				c, s = cast2(b, c, s, "float32", 1, half)
+				c, s = pair(b, "aten.unsqueeze.default", testSlotMeta("float32", 1, 1, half), c, s, []*pb.OpArg{intArg(0)})
+				return c, s, pos
+			},
+		},
+		{
+			name: "fallback_mismatched_pos",
+			emit: func(b *gqaGraphBuilder, cT, sT, pos, other uint32) (uint32, uint32, uint32) {
+				c, s := idxUnsq(b, cT, sT, other, "float32", "")
+				return c, s, pos
+			},
+		},
+		{
+			name: "fallback_narrowing_cast",
+			emit: func(b *gqaGraphBuilder, cT, sT, pos, _ uint32) (uint32, uint32, uint32) {
+				c, s := idxUnsq(b, cT, sT, pos, "float32", "bfloat16")
+				c, s = cast2(b, c, s, "float32", 1, 1, half)
+				return c, s, pos
+			},
+		},
+		{
+			name: "fallback_wrong_slice_end",
+			emit: func(b *gqaGraphBuilder, cT, sT, pos, _ uint32) (uint32, uint32, uint32) {
+				end := b.op("aten.add.Scalar", testSlotMeta("int64", 1), []*pb.OpArg{slotArg(pos), intArg(2)})
+				c, s := pair(b, "aten.slice.Tensor", testSlotMeta("float32", 1, half), cT, sT, []*pb.OpArg{intArg(0), slotArg(pos), slotArg(end), intArg(1)})
+				c, s = pair(b, "aten.unsqueeze.default", testSlotMeta("float32", 1, 1, half), c, s, []*pb.OpArg{intArg(0)})
+				return c, s, pos
+			},
+		},
+		{
+			name: "fallback_pos_mutated_after_lookup",
+			emit: func(b *gqaGraphBuilder, cT, sT, pos, _ uint32) (uint32, uint32, uint32) {
+				c, s := idxUnsq(b, cT, sT, pos, "float32", "")
+				_ = b.op("aten.add_.Scalar", testSlotMeta("int64", 1), []*pb.OpArg{slotArg(pos), intArg(1)})
+				return c, s, pos
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newGQAGraphBuilder("csa2_decode_rope_table")
+			in := newLayer(b)
+			tblDt, posDt, tblSh, posSh := "float32", "int64", []int64{tableLen, half}, []int64{1}
+			if tc.tblDt != "" {
+				tblDt = tc.tblDt
+			}
+			if tc.posDt != "" {
+				posDt = tc.posDt
+			}
+			if tc.tblShape != nil {
+				tblSh = tc.tblShape
+			}
+			if tc.posShape != nil {
+				posSh = tc.posShape
+			}
+			cosTbl, sinTbl := b.input(tblDt, tblSh...), b.input(tblDt, tblSh...)
+			posIn, otherPos := b.input(posDt, posSh...), b.input(posDt, posSh...)
+			in.cos, in.sin, in.cachePos = tc.emit(b, cosTbl, sinTbl, posIn, otherPos)
+			out, _ := buildCSA2DecodeBlock(b, in, opt)
+			got, _ := rewriteDefineFunctionForDevice(b.build(out), "cuda:0")
+			if !hasOp(got, csa2DecodeAttentionWorkerOp) {
+				t.Fatalf("expected %s rewrite, ops=%v", csa2DecodeAttentionWorkerOp, opNamesOf(got))
+			}
+			attn := got.GetOps()[len(got.GetOps())-1]
+			if folded := attn.GetArgs()[3].GetValueSlot() == cosTbl && attn.GetArgs()[4].GetValueSlot() == sinTbl; folded != tc.wantFold {
+				t.Fatalf("folded=%v (slots %d,%d vs tables %d,%d), want %v", folded, attn.GetArgs()[3].GetValueSlot(), attn.GetArgs()[4].GetValueSlot(), cosTbl, sinTbl, tc.wantFold)
+			}
+			if tc.wantOps != nil && !slices.Equal(opNamesOf(got), tc.wantOps) {
+				t.Fatalf("ops = %v, want %v", opNamesOf(got), tc.wantOps)
+			}
+			if _, ok := newSSAGraph(got); !ok {
+				t.Fatalf("rewritten graph failed SSA validation")
+			}
+		})
+	}
+
+	t.Run("multi_layer_shared_table_lookup_across_tp_barrier", func(t *testing.T) {
+		b := newGQAGraphBuilder("csa2_decode_two_layer_rope_table")
+		cosTbl, sinTbl, pos := b.input("bfloat16", tableLen, half), b.input("bfloat16", tableLen, half), b.input("int64", 1)
+		l0, l1 := newLayer(b), newLayer(b)
+		l0.cos, l0.sin = idxUnsq(b, cosTbl, sinTbl, pos, "bfloat16", "float32")
+		l1.cos, l1.sin, l0.cachePos, l1.cachePos = l0.cos, l0.sin, pos, pos
+		o0, _ := buildCSA2DecodeBlock(b, l0, opt)
+		l1.q = b.op(TPAllReduceSumOp, testSlotMeta(opt.qDtype, opt.b, 1, opt.h, opt.d), []*pb.OpArg{slotArg(o0)})
+		o1, _ := buildCSA2DecodeBlock(b, l1, opt)
+		got, _ := rewriteDefineFunctionForDevice(b.build(o1), "cuda:0")
+		if want := []string{csa2DecodeAttentionWorkerOp, TPAllReduceSumOp, csa2DecodeAttentionWorkerOp}; !slices.Equal(opNamesOf(got), want) {
+			t.Fatalf("ops = %v, want %v", opNamesOf(got), want)
+		}
+		for _, idx := range []int{0, 2} {
+			if a := got.GetOps()[idx].GetArgs(); a[3].GetValueSlot() != cosTbl || a[4].GetValueSlot() != sinTbl {
+				t.Fatalf("op[%d] cos/sin = (%d,%d), want (%d,%d)", idx, a[3].GetValueSlot(), a[4].GetValueSlot(), cosTbl, sinTbl)
+			}
+		}
+	})
+}
+
 func TestRewriteCSA2DecodeAttention_WhileLoopPrefillFallbackAndMultiLayer(t *testing.T) {
 	t.Run("while_loop_decode_rewrites_while_prefill_falls_back_to_csa2_attention", func(t *testing.T) {
 		prefillOpt := defaultCSA2DecodeOpts()
