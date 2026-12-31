@@ -15,6 +15,7 @@
 
 """Input builder, argument validation, and active-bytes accounting for vxpu::fp4_indexed_matvec."""
 
+import math
 from typing import Any
 
 import torch
@@ -116,9 +117,35 @@ def validate_fp4_indexed_matvec_args(
     return E, N, K, num_blocks, top_k
 
 
+def validate_fp4_indexed_matvec_swiglu_args(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+    swiglu_limit: float = 0.0,
+) -> tuple[int, int, int, int, int]:
+    """Validates arguments for vxpu::fp4_indexed_matvec_swiglu over [E, 2*N, K//2] weights.
+
+    Returns (E, N, K, num_blocks, top_k) where N is the SwiGLU output width (half of the
+    concatenated [gate; up] weight row count).
+    """
+    E, n2, K, num_blocks, top_k = validate_fp4_indexed_matvec_args(
+        x, packed_weight, scale, expert_indices
+    )
+    if n2 % 2 != 0:
+        raise ValueError(
+            f"fp4_indexed_matvec_swiglu: packed_weight N ({n2}) must be even for [gate; up] split"
+        )
+    if not math.isfinite(swiglu_limit) or swiglu_limit < 0.0:
+        raise ValueError(
+            f"fp4_indexed_matvec_swiglu: swiglu_limit must be finite and non-negative, got {swiglu_limit}"
+        )
+    return E, n2 // 2, K, num_blocks, top_k
+
+
 def active_bytes(args: tuple[Any, ...], out: Any) -> int:
-    """Computes active HBM bytes read and written for vxpu::fp4_indexed_matvec."""
-    x, packed_weight, scale, expert_indices = args
+    """Computes active HBM bytes read and written for vxpu::fp4_indexed_matvec(_swiglu)."""
+    x, packed_weight, scale, expert_indices = args[:4]
     num_experts = int(packed_weight.shape[0])
     if expert_indices.numel() > 0:
         torch_mod: Any = torch

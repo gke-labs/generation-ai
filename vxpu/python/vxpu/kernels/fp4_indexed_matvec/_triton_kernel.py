@@ -125,15 +125,21 @@ def _load_x8_f32(x_base, k_start, K, BK: tl.constexpr, EVEN_K: tl.constexpr):
 
 
 @triton.jit
-def _mode0_u32_tile(
-    x_base,
+def _mode0_u32_dot(
     w_base,
     s_base,
     n_mask,
     k_start,
-    K,
     k_u32,
     num_blocks,
+    x0,
+    x4,
+    x1,
+    x5,
+    x2,
+    x6,
+    x3,
+    x7,
     BLOCK_SIZE: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
@@ -141,7 +147,7 @@ def _mode0_u32_tile(
     EVEN_K: tl.constexpr,
     EVEN_N: tl.constexpr,
 ):
-    """Computes scaled per-block dot products (BN, BK // BLOCK_SIZE) from packed 32-bit weights."""
+    """Computes scaled per-block dot products (BN, BK // BLOCK_SIZE) from preloaded x lanes."""
     BK_U32: tl.constexpr = BK // 8
     S_PER_BK: tl.constexpr = BK // BLOCK_SIZE
     BS_U32: tl.constexpr = BLOCK_SIZE // 8
@@ -160,7 +166,6 @@ def _mode0_u32_tile(
             s_base + ks_offs[None, :], mask=n_mask[:, None] & (ks_offs[None, :] < num_blocks), other=0
         )
 
-    x0, x4, x1, x5, x2, x6, x3, x7 = _load_x8_f32(x_base, k_start, K, BK, EVEN_K)
     d8 = _u32_dot8_f32(
         w,
         tl.broadcast_to(x0[None, :], (BN, BK_U32)),
@@ -173,6 +178,20 @@ def _mode0_u32_tile(
         tl.broadcast_to(x7[None, :], (BN, BK_U32)),
     )
     return tl.sum(tl.reshape(d8, (BN, S_PER_BK, BS_U32)), axis=2) * _decode_scale(raw_s, IS_E8M0)
+
+
+@triton.jit
+def _swiglu_epilogue(gate, up, swiglu_limit, HAS_LIMIT: tl.constexpr):
+    """Applies optional DeepSeek-V4.1 clamping and SiLU-multiply in float32."""
+    if HAS_LIMIT:
+        limit_f32 = tl.cast(swiglu_limit, tl.float32)
+        gate = tl.minimum(gate, limit_f32, propagate_nan=tl.PropagateNan.ALL)
+        up = tl.minimum(
+            tl.maximum(up, -limit_f32, propagate_nan=tl.PropagateNan.ALL),
+            limit_f32,
+            propagate_nan=tl.PropagateNan.ALL,
+        )
+    return (gate * tl.sigmoid(gate)) * up
 
 
 @triton.jit
@@ -203,8 +222,11 @@ def fp4_indexed_matvec_u32_kernel(
     EVEN_N: tl.constexpr,
     ALIGN4: tl.constexpr,
     SINGLE_MAIN: tl.constexpr,
+    swiglu_limit=0.0,
+    FUSE_SWIGLU: tl.constexpr = False,
+    HAS_LIMIT: tl.constexpr = False,
 ):
-    """Computes indexed FP4 matvec from int32-viewed weights for 8-aligned SCALE_MODE 0 shapes."""
+    """Computes indexed FP4 matvec (and optional fused [gate; up] SwiGLU) from int32-viewed weights."""
     pid = tl.program_id(0).to(tl.int64)
     n_blocks = (N + BN - 1) // BN
     pid_n = pid % n_blocks
@@ -217,76 +239,111 @@ def fp4_indexed_matvec_u32_kernel(
 
     n_offs = pid_n * BN + tl.arange(0, BN)
     n_mask = n_offs < N
+    n64 = tl.cast(N, tl.int64)
 
     k_u32 = K // 8
     x_base = x_ptr + m_idx * stride_xm + r_idx * stride_xr
     if ALIGN4:
         # Expressing 16-byte-aligned row strides as literal multiples of 4 lets Triton emit
         # 128-bit vector loads even when K // 8 is not a multiple of 16 (such as K=576).
-        w_base = w_i32_ptr + (
-            e * (tl.cast(stride_we_i32, tl.int64) >> 2)
-            + n_offs[:, None] * (tl.cast(stride_wn_i32, tl.int64) >> 2)
-        ) * 4
+        we4 = tl.cast(stride_we_i32, tl.int64) >> 2
+        wn4 = tl.cast(stride_wn_i32, tl.int64) >> 2
+        w_base = w_i32_ptr + (e * we4 + n_offs[:, None] * wn4) * 4
+        if FUSE_SWIGLU:
+            w_u_base = w_i32_ptr + (e * we4 + (n_offs[:, None] + n64) * wn4) * 4
     else:
         w_base = w_i32_ptr + e * stride_we_i32 + n_offs[:, None] * stride_wn_i32
+        if FUSE_SWIGLU:
+            w_u_base = w_base + n64 * tl.cast(stride_wn_i32, tl.int64)
     s_base = s_ptr + e * stride_se + n_offs[:, None] * stride_sn
+    if FUSE_SWIGLU:
+        s_u_base = s_base + n64 * tl.cast(stride_sn, tl.int64)
 
     S_PER_BK: tl.constexpr = BK // BLOCK_SIZE
     MAIN_EVEN: tl.constexpr = EVEN_K or (BK_TAIL > 0)
     k_main_end = (K // BK) * BK if BK_TAIL > 0 else K
 
     if SINGLE_MAIN:
-        acc_s = _mode0_u32_tile(
-            x_base, w_base, s_base, n_mask, 0, K, k_u32, num_blocks,
+        x0, x4, x1, x5, x2, x6, x3, x7 = _load_x8_f32(x_base, 0, K, BK, MAIN_EVEN)
+        acc_s = _mode0_u32_dot(
+            w_base, s_base, n_mask, 0, k_u32, num_blocks,
+            x0, x4, x1, x5, x2, x6, x3, x7,
             BLOCK_SIZE, BN, BK, IS_E8M0, MAIN_EVEN, EVEN_N,
         )
-    else:
-        acc_s = tl.zeros((BN, S_PER_BK), dtype=tl.float32)
-        for k_start in range(0, k_main_end, BK):
-            acc_s += _mode0_u32_tile(
-                x_base, w_base, s_base, n_mask, k_start, K, k_u32, num_blocks,
+        if FUSE_SWIGLU:
+            acc_u = _mode0_u32_dot(
+                w_u_base, s_u_base, n_mask, 0, k_u32, num_blocks,
+                x0, x4, x1, x5, x2, x6, x3, x7,
                 BLOCK_SIZE, BN, BK, IS_E8M0, MAIN_EVEN, EVEN_N,
             )
+    else:
+        acc_s = tl.zeros((BN, S_PER_BK), dtype=tl.float32)
+        if FUSE_SWIGLU:
+            acc_u = tl.zeros((BN, S_PER_BK), dtype=tl.float32)
+        for k_start in range(0, k_main_end, BK):
+            x0, x4, x1, x5, x2, x6, x3, x7 = _load_x8_f32(x_base, k_start, K, BK, MAIN_EVEN)
+            acc_s += _mode0_u32_dot(
+                w_base, s_base, n_mask, k_start, k_u32, num_blocks,
+                x0, x4, x1, x5, x2, x6, x3, x7,
+                BLOCK_SIZE, BN, BK, IS_E8M0, MAIN_EVEN, EVEN_N,
+            )
+            if FUSE_SWIGLU:
+                acc_u += _mode0_u32_dot(
+                    w_u_base, s_u_base, n_mask, k_start, k_u32, num_blocks,
+                    x0, x4, x1, x5, x2, x6, x3, x7,
+                    BLOCK_SIZE, BN, BK, IS_E8M0, MAIN_EVEN, EVEN_N,
+                )
 
     out = tl.sum(acc_s, axis=1)
+    if FUSE_SWIGLU:
+        up = tl.sum(acc_u, axis=1)
     if BK_TAIL > 0:
-        tail_s = _mode0_u32_tile(
-            x_base, w_base, s_base, n_mask, k_main_end, K, k_u32, num_blocks,
-            BLOCK_SIZE, BN, BK_TAIL, IS_E8M0, EVEN_TAIL, EVEN_N,
+        x0, x4, x1, x5, x2, x6, x3, x7 = _load_x8_f32(x_base, k_main_end, K, BK_TAIL, EVEN_TAIL)
+        out += tl.sum(
+            _mode0_u32_dot(
+                w_base, s_base, n_mask, k_main_end, k_u32, num_blocks,
+                x0, x4, x1, x5, x2, x6, x3, x7,
+                BLOCK_SIZE, BN, BK_TAIL, IS_E8M0, EVEN_TAIL, EVEN_N,
+            ),
+            axis=1,
         )
-        out += tl.sum(tail_s, axis=1)
+        if FUSE_SWIGLU:
+            up += tl.sum(
+                _mode0_u32_dot(
+                    w_u_base, s_u_base, n_mask, k_main_end, k_u32, num_blocks,
+                    x0, x4, x1, x5, x2, x6, x3, x7,
+                    BLOCK_SIZE, BN, BK_TAIL, IS_E8M0, EVEN_TAIL, EVEN_N,
+                ),
+                axis=1,
+            )
 
+    if FUSE_SWIGLU:
+        out = _swiglu_epilogue(out, up, swiglu_limit, HAS_LIMIT)
     if EVEN_N:
-        tl.store(y_ptr + p * N + n_offs, out.to(y_ptr.dtype.element_ty))
+        tl.store(y_ptr + p * n64 + n_offs, out.to(y_ptr.dtype.element_ty))
     else:
-        tl.store(y_ptr + p * N + n_offs, out.to(y_ptr.dtype.element_ty), mask=n_mask)
+        tl.store(y_ptr + p * n64 + n_offs, out.to(y_ptr.dtype.element_ty), mask=n_mask)
 
 
 @triton.jit
-def _load_xw_tile(
-    x_base,
-    w_base,
-    n_mask,
-    k_start,
-    K,
-    k_half,
-    BK: tl.constexpr,
-    EVEN_K: tl.constexpr,
-    EVEN_N: tl.constexpr,
-):
-    """Loads one activation and packed-FP4 weight tile and decodes E2M1 nibbles to float32."""
+def _load_x_pair(x_base, k_start, K, BK: tl.constexpr, EVEN_K: tl.constexpr):
+    """Loads one BK activation slice as float32 and splits even/odd K lanes."""
     BK_HALF: tl.constexpr = BK // 2
     k_offs = k_start + tl.arange(0, BK)
-    kb_offs = (k_start // 2) + tl.arange(0, BK_HALF)
-
     if EVEN_K:
         x_vec = tl.load(x_base + k_offs, eviction_policy="evict_last").to(tl.float32)
     else:
         x_vec = tl.load(
             x_base + k_offs, mask=k_offs < K, other=0.0, eviction_policy="evict_last"
         ).to(tl.float32)
-    x_lo, x_hi = tl.split(tl.reshape(x_vec, (BK_HALF, 2)))
+    return tl.split(tl.reshape(x_vec, (BK_HALF, 2)))
 
+
+@triton.jit
+def _load_w_f32(w_base, n_mask, k_start, k_half, BK: tl.constexpr, EVEN_K: tl.constexpr, EVEN_N: tl.constexpr):
+    """Loads one packed-FP4 weight tile and decodes low/high E2M1 nibbles to float32."""
+    BK_HALF: tl.constexpr = BK // 2
+    kb_offs = (k_start // 2) + tl.arange(0, BK_HALF)
     if EVEN_K and EVEN_N:
         b = tl.load(w_base + kb_offs[None, :]).to(tl.uint32)
     elif EVEN_K:
@@ -295,20 +352,19 @@ def _load_xw_tile(
         b = tl.load(
             w_base + kb_offs[None, :], mask=n_mask[:, None] & (kb_offs[None, :] < k_half), other=0
         ).to(tl.uint32)
-
-    return x_lo, x_hi, _decode_lo_f32(b), _decode_hi_f32(b)
+    return _decode_lo_f32(b), _decode_hi_f32(b)
 
 
 @triton.jit
-def _mode0_tile(
-    x_base,
+def _mode0_dot(
     w_base,
     s_base,
     n_mask,
     k_start,
-    K,
     k_half,
     num_blocks,
+    x_lo,
+    x_hi,
     BLOCK_SIZE: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
@@ -316,12 +372,12 @@ def _mode0_tile(
     EVEN_K: tl.constexpr,
     EVEN_N: tl.constexpr,
 ):
-    """Computes scaled per-block dot products (BN, BK // BLOCK_SIZE) for one K tile."""
+    """Computes scaled per-block dot products (BN, BK // BLOCK_SIZE) from preloaded x lanes."""
     S_PER_BK: tl.constexpr = BK // BLOCK_SIZE
     BS_HALF: tl.constexpr = BLOCK_SIZE // 2
     ks_offs = (k_start // BLOCK_SIZE) + tl.arange(0, S_PER_BK)
 
-    x_lo, x_hi, w_lo, w_hi = _load_xw_tile(x_base, w_base, n_mask, k_start, K, k_half, BK, EVEN_K, EVEN_N)
+    w_lo, w_hi = _load_w_f32(w_base, n_mask, k_start, k_half, BK, EVEN_K, EVEN_N)
     if EVEN_K and EVEN_N:
         raw_s = tl.load(s_base + ks_offs[None, :])
     elif EVEN_K:
@@ -364,8 +420,14 @@ def fp4_indexed_matvec_kernel(
     EVEN_K: tl.constexpr,
     EVEN_TAIL: tl.constexpr,
     EVEN_N: tl.constexpr,
+    swiglu_limit=0.0,
+    FUSE_SWIGLU: tl.constexpr = False,
+    HAS_LIMIT: tl.constexpr = False,
 ):
     """Computes y[m, r] = dequant(w[clamp(idx[m, r], 0, E - 1)], s) @ x[m or m, r] in registers.
+
+    When FUSE_SWIGLU is True, weights have shape [E, 2 * N, K // 2] in contiguous [gate; up] layout
+    and the epilogue computes silu(clamp(gate)) * clamp(up) before storing [M, top_k, N].
 
     SCALE_MODE controls block-scale alignment with BK (a power of two >= 16):
       0: BLOCK_SIZE < BK and BK % BLOCK_SIZE == 0 and BLOCK_SIZE % 2 == 0 (pre-scale block reduction)
@@ -384,38 +446,66 @@ def fp4_indexed_matvec_kernel(
 
     n_offs = pid_n * BN + tl.arange(0, BN)
     n_mask = n_offs < N
+    n64 = tl.cast(N, tl.int64)
 
     k_half = K // 2
     w_base = w_ptr + e * stride_we + n_offs[:, None] * stride_wn
     s_base = s_ptr + e * stride_se + n_offs[:, None] * stride_sn
     s_row_base = s_ptr + e * stride_se + n_offs * stride_sn
+    if FUSE_SWIGLU:
+        w_u_base = w_base + n64 * tl.cast(stride_wn, tl.int64)
+        s_u_base = s_base + n64 * tl.cast(stride_sn, tl.int64)
+        s_u_row_base = s_row_base + n64 * tl.cast(stride_sn, tl.int64)
     x_base = x_ptr + m_idx * stride_xm + r_idx * stride_xr
 
     if SCALE_MODE == 0:
         S_PER_BK: tl.constexpr = BK // BLOCK_SIZE
+        MAIN_EVEN: tl.constexpr = EVEN_K or (BK_TAIL > 0)
         k_main_end = (K // BK) * BK if BK_TAIL > 0 else K
         acc_s = tl.zeros((BN, S_PER_BK), dtype=tl.float32)
+        if FUSE_SWIGLU:
+            acc_u = tl.zeros((BN, S_PER_BK), dtype=tl.float32)
 
         for k_start in range(0, k_main_end, BK):
-            acc_s += _mode0_tile(
-                x_base, w_base, s_base, n_mask, k_start, K, k_half, num_blocks,
-                BLOCK_SIZE, BN, BK, IS_E8M0, EVEN_K or (BK_TAIL > 0), EVEN_N,
+            x_lo, x_hi = _load_x_pair(x_base, k_start, K, BK, MAIN_EVEN)
+            acc_s += _mode0_dot(
+                w_base, s_base, n_mask, k_start, k_half, num_blocks, x_lo, x_hi,
+                BLOCK_SIZE, BN, BK, IS_E8M0, MAIN_EVEN, EVEN_N,
             )
+            if FUSE_SWIGLU:
+                acc_u += _mode0_dot(
+                    w_u_base, s_u_base, n_mask, k_start, k_half, num_blocks, x_lo, x_hi,
+                    BLOCK_SIZE, BN, BK, IS_E8M0, MAIN_EVEN, EVEN_N,
+                )
 
         out = tl.sum(acc_s, axis=1)
+        if FUSE_SWIGLU:
+            up = tl.sum(acc_u, axis=1)
         if BK_TAIL > 0:
-            tail_s = _mode0_tile(
-                x_base, w_base, s_base, n_mask, k_main_end, K, k_half, num_blocks,
-                BLOCK_SIZE, BN, BK_TAIL, IS_E8M0, EVEN_TAIL, EVEN_N,
+            x_lo, x_hi = _load_x_pair(x_base, k_main_end, K, BK_TAIL, EVEN_TAIL)
+            out += tl.sum(
+                _mode0_dot(
+                    w_base, s_base, n_mask, k_main_end, k_half, num_blocks, x_lo, x_hi,
+                    BLOCK_SIZE, BN, BK_TAIL, IS_E8M0, EVEN_TAIL, EVEN_N,
+                ),
+                axis=1,
             )
-            out += tl.sum(tail_s, axis=1)
+            if FUSE_SWIGLU:
+                up += tl.sum(
+                    _mode0_dot(
+                        w_u_base, s_u_base, n_mask, k_main_end, k_half, num_blocks, x_lo, x_hi,
+                        BLOCK_SIZE, BN, BK_TAIL, IS_E8M0, EVEN_TAIL, EVEN_N,
+                    ),
+                    axis=1,
+                )
     elif SCALE_MODE == 1:
         out = tl.zeros((BN,), dtype=tl.float32)
+        if FUSE_SWIGLU:
+            up = tl.zeros((BN,), dtype=tl.float32)
 
         for k_start in range(0, K, BK):
-            x_lo, x_hi, w_lo, w_hi = _load_xw_tile(
-                x_base, w_base, n_mask, k_start, K, k_half, BK, EVEN_K, EVEN_N
-            )
+            x_lo, x_hi = _load_x_pair(x_base, k_start, K, BK, EVEN_K)
+            w_lo, w_hi = _load_w_f32(w_base, n_mask, k_start, k_half, BK, EVEN_K, EVEN_N)
             ks_idx = k_start // BLOCK_SIZE
             if EVEN_K and EVEN_N:
                 raw_s = tl.load(s_row_base + ks_idx)
@@ -423,29 +513,44 @@ def fp4_indexed_matvec_kernel(
                 raw_s = tl.load(s_row_base + ks_idx, mask=n_mask, other=0)
             else:
                 raw_s = tl.load(s_row_base + ks_idx, mask=n_mask & (ks_idx < num_blocks), other=0)
-            sc = _decode_scale(raw_s, IS_E8M0)
-            out += tl.sum(w_lo * x_lo[None, :] + w_hi * x_hi[None, :], axis=1) * sc
+            out += tl.sum(w_lo * x_lo[None, :] + w_hi * x_hi[None, :], axis=1) * _decode_scale(raw_s, IS_E8M0)
+            if FUSE_SWIGLU:
+                wu_lo, wu_hi = _load_w_f32(w_u_base, n_mask, k_start, k_half, BK, EVEN_K, EVEN_N)
+                if EVEN_K and EVEN_N:
+                    raw_su = tl.load(s_u_row_base + ks_idx)
+                elif EVEN_K:
+                    raw_su = tl.load(s_u_row_base + ks_idx, mask=n_mask, other=0)
+                else:
+                    raw_su = tl.load(s_u_row_base + ks_idx, mask=n_mask & (ks_idx < num_blocks), other=0)
+                up += tl.sum(wu_lo * x_lo[None, :] + wu_hi * x_hi[None, :], axis=1) * _decode_scale(raw_su, IS_E8M0)
     else:
         BK_HALF: tl.constexpr = BK // 2
         kb_range = tl.arange(0, BK_HALF)
         out = tl.zeros((BN,), dtype=tl.float32)
+        if FUSE_SWIGLU:
+            up = tl.zeros((BN,), dtype=tl.float32)
 
         for k_start in range(0, K, BK):
-            x_lo, x_hi, w_lo, w_hi = _load_xw_tile(
-                x_base, w_base, n_mask, k_start, K, k_half, BK, False, False
-            )
+            x_lo, x_hi = _load_x_pair(x_base, k_start, K, BK, False)
+            w_lo, w_hi = _load_w_f32(w_base, n_mask, k_start, k_half, BK, False, False)
             kb_offs = (k_start // 2) + kb_range
             w_mask = n_mask[:, None] & (kb_offs[None, :] < k_half)
             ks_lo = (2 * kb_offs) // BLOCK_SIZE
             ks_hi = (2 * kb_offs + 1) // BLOCK_SIZE
-            s_lo = _decode_scale(
-                tl.load(s_base + ks_lo[None, :], mask=w_mask & (ks_lo[None, :] < num_blocks), other=0),
-                IS_E8M0,
-            )
-            s_hi = _decode_scale(
-                tl.load(s_base + ks_hi[None, :], mask=w_mask & (ks_hi[None, :] < num_blocks), other=0),
-                IS_E8M0,
-            )
+            m_lo = w_mask & (ks_lo[None, :] < num_blocks)
+            m_hi = w_mask & (ks_hi[None, :] < num_blocks)
+            s_lo = _decode_scale(tl.load(s_base + ks_lo[None, :], mask=m_lo, other=0), IS_E8M0)
+            s_hi = _decode_scale(tl.load(s_base + ks_hi[None, :], mask=m_hi, other=0), IS_E8M0)
             out += tl.sum((w_lo * s_lo) * x_lo[None, :] + (w_hi * s_hi) * x_hi[None, :], axis=1)
+            if FUSE_SWIGLU:
+                wu_lo, wu_hi = _load_w_f32(w_u_base, n_mask, k_start, k_half, BK, False, False)
+                su_lo = _decode_scale(tl.load(s_u_base + ks_lo[None, :], mask=m_lo, other=0), IS_E8M0)
+                su_hi = _decode_scale(tl.load(s_u_base + ks_hi[None, :], mask=m_hi, other=0), IS_E8M0)
+                up += tl.sum((wu_lo * su_lo) * x_lo[None, :] + (wu_hi * su_hi) * x_hi[None, :], axis=1)
 
-    tl.store(y_ptr + p * N + n_offs, out.to(y_ptr.dtype.element_ty), mask=n_mask)
+    if FUSE_SWIGLU:
+        out = _swiglu_epilogue(out, up, swiglu_limit, HAS_LIMIT)
+    if EVEN_N:
+        tl.store(y_ptr + p * n64 + n_offs, out.to(y_ptr.dtype.element_ty))
+    else:
+        tl.store(y_ptr + p * n64 + n_offs, out.to(y_ptr.dtype.element_ty), mask=n_mask)

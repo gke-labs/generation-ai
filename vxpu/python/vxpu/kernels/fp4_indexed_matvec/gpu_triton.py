@@ -13,12 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fused Triton CUDA variant (gpu_triton) of vxpu::fp4_indexed_matvec."""
+"""Fused Triton CUDA variants (gpu_triton) of vxpu::fp4_indexed_matvec(_swiglu)."""
 
 from typing import Any, cast
 
 import torch
 
+from ... import plan
 from .. import variant
 from .._triton_util import (
     launch_device_context,
@@ -29,7 +30,7 @@ from .._triton_util import (
     require_cuda_triton,
     wrap_triton,
 )
-from . import validate_fp4_indexed_matvec_args
+from . import validate_fp4_indexed_matvec_args, validate_fp4_indexed_matvec_swiglu_args
 
 _MIN_U32_CAPABILITY: tuple[int, int] = (8, 0)
 
@@ -100,12 +101,18 @@ def _run_fp4_indexed_matvec(
     packed_weight: torch.Tensor,
     scale: torch.Tensor,
     expert_indices: torch.Tensor,
+    fuse_swiglu: bool = False,
+    swiglu_limit: float = 0.0,
     *,
     traced: bool = False,
 ) -> torch.Tensor:
-    """Validates inputs and runs fused FP4 indexed matvec eagerly or through wrap_triton."""
+    """Validates inputs and runs FP4 indexed matvec (with optional fused SwiGLU) on CUDA."""
     require_cuda_triton(x, _kernel)
-    E, N, K, num_blocks, top_k = validate_fp4_indexed_matvec_args(x, packed_weight, scale, expert_indices)
+    E, N, K, num_blocks, top_k = (
+        validate_fp4_indexed_matvec_swiglu_args(x, packed_weight, scale, expert_indices, swiglu_limit)
+        if fuse_swiglu
+        else validate_fp4_indexed_matvec_args(x, packed_weight, scale, expert_indices)
+    )
     m = x.shape[0]
     y = torch.empty((m, top_k, N), dtype=x.dtype, device=x.device)
     if type(m) is int and m == 0:
@@ -125,8 +132,11 @@ def _run_fp4_indexed_matvec(
     stride_xr = x_c.stride(1) if x_c.ndim == 3 else 0
 
     block_size = K // num_blocks
-    bn, bk, bk_tail, num_warps, scale_mode, use_u32 = _select_tiles(N, K, block_size, top_k)
+    n_weight = 2 * N if fuse_swiglu else N
+    bn_total, bk, bk_tail, num_warps, scale_mode, use_u32 = _select_tiles(n_weight, K, block_size, top_k)
+    bn = bn_total // 2 if fuse_swiglu else bn_total
     rem = K % bk
+    has_limit = fuse_swiglu and swiglu_limit > 0.0
     can_u32 = (
         use_u32
         and _u32_kernel is not None
@@ -169,13 +179,17 @@ def _run_fp4_indexed_matvec(
                 EVEN_N=(N % bn == 0),
                 ALIGN4=align4,
                 SINGLE_MAIN=single_main,
+                swiglu_limit=float(swiglu_limit),
+                FUSE_SWIGLU=fuse_swiglu,
+                HAS_LIMIT=has_limit,
                 num_warps=num_warps,
                 num_stages=1 if single_main else 2,
             )
         return y
 
-    if use_u32 and bn > 16:
-        bn = 16
+    max_fallback_bn = 8 if fuse_swiglu else 16
+    if use_u32 and bn > max_fallback_bn:
+        bn = max_fallback_bn
         num_warps = 2
     n_blocks = (N + bn - 1) // bn
     kern = wrap_triton(_kernel, traced=traced)
@@ -206,6 +220,9 @@ def _run_fp4_indexed_matvec(
             EVEN_K=(rem == 0),
             EVEN_TAIL=(bk_tail > 0 and rem == bk_tail),
             EVEN_N=(N % bn == 0),
+            swiglu_limit=float(swiglu_limit),
+            FUSE_SWIGLU=fuse_swiglu,
+            HAS_LIMIT=has_limit,
             num_warps=num_warps,
             num_stages=2,
         )
@@ -239,3 +256,43 @@ def gpu_triton(
         op_ns: Any = getattr(torch.ops, "vxpu_triton")
         return cast(torch.Tensor, op_ns.fp4_indexed_matvec(x, packed_weight, scale, expert_indices))
     return _run_fp4_indexed_matvec(x, packed_weight, scale, expert_indices, traced=False)
+
+
+@register_triton_op("vxpu_triton::fp4_indexed_matvec_swiglu")
+def _fp4_indexed_matvec_swiglu_triton_op(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+    swiglu_limit: float = 0.0,
+) -> torch.Tensor:
+    return _run_fp4_indexed_matvec(
+        x, packed_weight, scale, expert_indices, True, swiglu_limit, traced=True
+    )
+
+
+@plan.implementation(
+    "vxpu::fp4_indexed_matvec_swiglu",
+    "gpu_triton",
+    when="fused Triton CUDA FP4 E2M1 indexed matvec with SwiGLU epilogue for packed MoE decode",
+    applies=make_triton_applies(_u32_kernel, _kernel),
+)
+def gpu_triton_swiglu(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+    swiglu_limit: float = 0.0,
+    *,
+    tk: Any = None,
+) -> torch.Tensor:
+    """Computes indexed block-scaled FP4 matvec with fused SwiGLU on CUDA in one Triton launch."""
+    if tk is not None:
+        op_ns: Any = getattr(torch.ops, "vxpu_triton")
+        return cast(
+            torch.Tensor,
+            op_ns.fp4_indexed_matvec_swiglu(x, packed_weight, scale, expert_indices, swiglu_limit),
+        )
+    return _run_fp4_indexed_matvec(
+        x, packed_weight, scale, expert_indices, True, swiglu_limit, traced=False
+    )

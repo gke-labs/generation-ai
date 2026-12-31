@@ -13,15 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Custom op, selection context, fake, and reference implementation for vxpu::fp4_indexed_matvec."""
+"""Custom ops, selection contexts, fakes, and references for vxpu::fp4_indexed_matvec(_swiglu)."""
 
 from typing import Any, cast
 
 import torch
+import torch.nn.functional as F
 from torch._subclasses.fake_tensor import is_fake
 
 from ... import ops, plan
-from . import validate_fp4_indexed_matvec_args
+from . import validate_fp4_indexed_matvec_args, validate_fp4_indexed_matvec_swiglu_args
 
 # Decode batches on host CPU slice active experts directly out of the packed bank
 # without allocating a gathered [M * top_k, N, K // 2] weight copy.
@@ -114,6 +115,73 @@ def _fp4_indexed_matvec_context(
     return x.device.type, f"{m}x{K}->{N} e={E} k={top_k} bs={block_size} {rank_tag}", ctx
 
 
+def _apply_swiglu_f32(gu_f32: torch.Tensor, swiglu_limit: float) -> torch.Tensor:
+    """Applies contiguous [gate; up] SwiGLU with optional DeepSeek-V4.1 clamping in float32."""
+    gate, up = gu_f32.chunk(2, dim=-1)
+    if swiglu_limit > 0.0:
+        gate = gate.clamp(max=swiglu_limit)
+        up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
+    return F.silu(gate) * up
+
+
+def _eval_fp4_indexed_matvec(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+    apply_swiglu: bool,
+    swiglu_limit: float,
+) -> torch.Tensor:
+    """Evaluates reference FP4 indexed matvec with optional fused float32 SwiGLU epilogue."""
+    E, n_weight, K, _, top_k = validate_fp4_indexed_matvec_args(x, packed_weight, scale, expert_indices)
+    n_out = n_weight // 2 if apply_swiglu else n_weight
+    m = x.shape[0]
+    if type(m) is int and m == 0:
+        return x.new_empty((0, top_k, n_out))
+
+    if _is_eager_cpu(x) and type(m) is int and m <= _CPU_SLICE_MAX_M:
+        idx_2d = expert_indices.to(torch.int64).clamp(0, E - 1)
+        x_f32 = x.to(torch.float32)
+        out = torch.empty((m, top_k, n_out), dtype=x.dtype, device=x.device)
+        positions_by_expert: dict[int, list[tuple[int, int]]] = {}
+        for m_idx in range(m):
+            for r_idx in range(top_k):
+                expert_id = int(idx_2d[m_idx, r_idx].item())
+                positions_by_expert.setdefault(expert_id, []).append((m_idx, r_idx))
+        for expert_id, positions in positions_by_expert.items():
+            # Zero-copy 2D slices keep host-RAM expert banks packed without gathering copies.
+            w_f32 = _unpack_fp4_f32(packed_weight[expert_id], scale[expert_id])
+            if len(positions) == 1:
+                m_idx, r_idx = positions[0]
+                x_vec = x_f32[m_idx] if x.ndim == 2 else x_f32[m_idx, r_idx]
+                y_f32 = torch.mv(w_f32, x_vec)
+                if apply_swiglu:
+                    y_f32 = _apply_swiglu_f32(y_f32, swiglu_limit)
+                out[m_idx, r_idx] = y_f32.to(x.dtype)
+            else:
+                if x.ndim == 2:
+                    x_vecs = torch.stack([x_f32[m_idx] for m_idx, _ in positions], dim=0)
+                else:
+                    x_vecs = torch.stack([x_f32[m_idx, r_idx] for m_idx, r_idx in positions], dim=0)
+                y_f32 = torch.matmul(x_vecs, w_f32.t())
+                if apply_swiglu:
+                    y_f32 = _apply_swiglu_f32(y_f32, swiglu_limit)
+                y_vecs = y_f32.to(x.dtype)
+                for pos_idx, (m_idx, r_idx) in enumerate(positions):
+                    out[m_idx, r_idx] = y_vecs[pos_idx]
+        return out
+
+    idx = expert_indices.to(torch.int64).clamp(0, E - 1).reshape(-1)
+    w_sel = torch.index_select(packed_weight, 0, idx)
+    s_sel = torch.index_select(scale, 0, idx)
+    w_f32 = _unpack_fp4_f32(w_sel, s_sel)
+    x_flat = x.unsqueeze(1).expand(-1, top_k, K).reshape(-1, K) if x.ndim == 2 else x.reshape(-1, K)
+    out_f32 = torch.bmm(w_f32, x_flat.to(torch.float32).unsqueeze(-1)).squeeze(-1).reshape(m, top_k, n_weight)
+    if apply_swiglu:
+        out_f32 = _apply_swiglu_f32(out_f32, swiglu_limit)
+    return out_f32.to(x.dtype)
+
+
 @plan.implementation(
     "vxpu::fp4_indexed_matvec",
     "reference",
@@ -126,44 +194,7 @@ def _fp4_indexed_matvec_reference(
     scale: torch.Tensor,
     expert_indices: torch.Tensor,
 ) -> torch.Tensor:
-    E, N, K, _, top_k = validate_fp4_indexed_matvec_args(x, packed_weight, scale, expert_indices)
-    m = x.shape[0]
-    if type(m) is int and m == 0:
-        return x.new_empty((0, top_k, N))
-
-    if _is_eager_cpu(x) and type(m) is int and m <= _CPU_SLICE_MAX_M:
-        idx_2d = expert_indices.to(torch.int64).clamp(0, E - 1)
-        x_f32 = x.to(torch.float32)
-        out = torch.empty((m, top_k, N), dtype=x.dtype, device=x.device)
-        positions_by_expert: dict[int, list[tuple[int, int]]] = {}
-        for m_idx in range(m):
-            for r_idx in range(top_k):
-                expert_id = int(idx_2d[m_idx, r_idx].item())
-                positions_by_expert.setdefault(expert_id, []).append((m_idx, r_idx))
-        for expert_id, positions in positions_by_expert.items():
-            # Zero-copy 2D slices keep host-RAM expert banks packed without gathering copies.
-            w_f32 = _unpack_fp4_f32(packed_weight[expert_id], scale[expert_id])
-            if len(positions) == 1:
-                m_idx, r_idx = positions[0]
-                x_vec = x_f32[m_idx] if x.ndim == 2 else x_f32[m_idx, r_idx]
-                out[m_idx, r_idx] = torch.mv(w_f32, x_vec).to(x.dtype)
-            else:
-                if x.ndim == 2:
-                    x_vecs = torch.stack([x_f32[m_idx] for m_idx, _ in positions], dim=0)
-                else:
-                    x_vecs = torch.stack([x_f32[m_idx, r_idx] for m_idx, r_idx in positions], dim=0)
-                y_vecs = torch.matmul(x_vecs, w_f32.t()).to(x.dtype)
-                for pos_idx, (m_idx, r_idx) in enumerate(positions):
-                    out[m_idx, r_idx] = y_vecs[pos_idx]
-        return out
-
-    idx = expert_indices.to(torch.int64).clamp(0, E - 1).reshape(-1)
-    w_sel = torch.index_select(packed_weight, 0, idx)
-    s_sel = torch.index_select(scale, 0, idx)
-    w_f32 = _unpack_fp4_f32(w_sel, s_sel)
-    x_flat = x.unsqueeze(1).expand(-1, top_k, K).reshape(-1, K) if x.ndim == 2 else x.reshape(-1, K)
-    out = torch.bmm(w_f32, x_flat.to(torch.float32).unsqueeze(-1)).squeeze(-1)
-    return out.reshape(m, top_k, N).to(x.dtype)
+    return _eval_fp4_indexed_matvec(x, packed_weight, scale, expert_indices, False, 0.0)
 
 
 @ops.register_fake("vxpu::fp4_indexed_matvec")
@@ -174,4 +205,83 @@ def _fp4_indexed_matvec_fake(
     expert_indices: torch.Tensor,
 ) -> torch.Tensor:
     _, N, _, _, top_k = validate_fp4_indexed_matvec_args(x, packed_weight, scale, expert_indices)
+    return x.new_empty((x.shape[0], top_k, N))
+
+
+@ops.register_op("vxpu::fp4_indexed_matvec_swiglu", mutates_args=())  # pure tensor work on every device: capturable
+def fp4_indexed_matvec_swiglu(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+    swiglu_limit: float = 0.0,
+) -> torch.Tensor:
+    """Computes indexed FP4 E2M1 expert matvec fused with contiguous [gate; up] SwiGLU.
+
+    Accepts x with shape [M, K] or [M, top_k, K] in bfloat16, packed_weight [E, 2 * N, K // 2]
+    in uint8 or int8 with rows [0:N] as gate and [N:2*N] as up (matching RoutedExperts.gate_up_proj),
+    scale [E, 2 * N, num_blocks] in float8_e8m0fnu, float32, or bfloat16, expert_indices [M, top_k]
+    in int32 or int64, and swiglu_limit >= 0.0 (when > 0, clamps gate to max=swiglu_limit and up
+    to [-swiglu_limit, swiglu_limit] matching DeepSeek-V4.1). Returns [M, top_k, N] in bfloat16.
+    """
+    _, N, _, _, top_k = validate_fp4_indexed_matvec_swiglu_args(
+        x, packed_weight, scale, expert_indices, swiglu_limit
+    )
+    if x.is_meta:
+        return x.new_empty((x.shape[0], top_k, N))
+    return cast(
+        torch.Tensor,
+        ops.select(
+            "vxpu::fp4_indexed_matvec_swiglu",
+            x,
+            packed_weight,
+            scale,
+            expert_indices,
+            swiglu_limit,
+        ).fn(x, packed_weight, scale, expert_indices, swiglu_limit),
+    )
+
+
+@ops.register_context("vxpu::fp4_indexed_matvec_swiglu")
+def _fp4_indexed_matvec_swiglu_context(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+    swiglu_limit: float = 0.0,
+) -> tuple[str, str, dict[str, Any]]:
+    """Extracts device type, shape summary, and metadata for vxpu::fp4_indexed_matvec_swiglu."""
+    dev, shape_key, ctx = _fp4_indexed_matvec_context(x, packed_weight, scale, expert_indices)
+    ctx["swiglu_limit"] = swiglu_limit
+    return dev, f"{shape_key} limit={swiglu_limit:g}", ctx
+
+
+@plan.implementation(
+    "vxpu::fp4_indexed_matvec_swiglu",
+    "reference",
+    when="unpacks selected FP4 E2M1 [gate; up] expert weights and computes float32 matvec + SwiGLU",
+    reference=True,
+)
+def _fp4_indexed_matvec_swiglu_reference(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+    swiglu_limit: float = 0.0,
+) -> torch.Tensor:
+    validate_fp4_indexed_matvec_swiglu_args(x, packed_weight, scale, expert_indices, swiglu_limit)
+    return _eval_fp4_indexed_matvec(x, packed_weight, scale, expert_indices, True, swiglu_limit)
+
+
+@ops.register_fake("vxpu::fp4_indexed_matvec_swiglu")
+def _fp4_indexed_matvec_swiglu_fake(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+    swiglu_limit: float = 0.0,
+) -> torch.Tensor:
+    _, N, _, _, top_k = validate_fp4_indexed_matvec_swiglu_args(
+        x, packed_weight, scale, expert_indices, swiglu_limit
+    )
     return x.new_empty((x.shape[0], top_k, N))
