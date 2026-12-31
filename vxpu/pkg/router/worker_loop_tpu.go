@@ -209,16 +209,23 @@ func matchCondCounterBound(outer *loopGraph, loopIdx int, cond *loopGraph) (int,
 			cArg, lArg = args[1], args[0]
 		}
 		cs, okCS := argSlot(cArg)
-		ls, okLS := argSlot(lArg)
-		if !okCS || !okLS {
+		if !okCS {
 			return 0, 0, false, false
 		}
 		k, _, okK := peelLoopCopy(cond, cs, prodIdx)
 		if !okK || k >= nCarried {
 			return 0, 0, false, false
 		}
+		inclusive := op.GetOp() == "aten.le.Tensor" || op.GetOp() == "aten.ge.Tensor"
+		if lim, okL := argInt(lArg); okL {
+			return int(k), lim, inclusive, true
+		}
+		ls, okLS := argSlot(lArg)
+		if !okLS {
+			return 0, 0, false, false
+		}
 		lim, _, okL := resolveLoopScalarConst(outer, loopIdx, cond, ls, prodIdx, false)
-		return int(k), lim, op.GetOp() == "aten.le.Tensor" || op.GetOp() == "aten.ge.Tensor", okL
+		return int(k), lim, inclusive, okL
 	}
 	return 0, 0, false, false
 }
@@ -260,6 +267,9 @@ func bodyIncrementsCounterByOne(outer *loopGraph, loopIdx int, body *loopGraph, 
 	}
 	for i := range 2 {
 		if isCounter(args[i]) {
+			if argIntEq(args[1-i], 1) {
+				return true
+			}
 			if otherSlot, ok := argSlot(args[1-i]); ok {
 				v, spec, ok := resolveLoopScalarConst(outer, loopIdx, body, otherSlot, prodIdx, false)
 				return ok && v == 1 && spec.canon == counterDtype

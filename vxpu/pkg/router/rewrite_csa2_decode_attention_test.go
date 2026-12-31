@@ -1340,9 +1340,27 @@ print(f"OK tokens={fused_tokens.tolist()}")
 		}
 	}
 
+	assertFixedWhileLoop := func(label string, req *pb.DefineFunctionRequest, sum []*pb.FunctionRewriteRuleInfo) {
+		t.Helper()
+		if got := countRewriteRule(sum, whileLoopFixedSubgraphsRuleName); got != 1 {
+			t.Fatalf("%s: %s count = %d, want 1 (summary=%v)", label, whileLoopFixedSubgraphsRuleName, got, sum)
+		}
+		var wl *pb.WhileLoopOp
+		for _, op := range req.GetOps() {
+			if w := op.GetWhileLoop(); w != nil {
+				wl = w
+				break
+			}
+		}
+		if wl == nil || wl.GetLowering() != pb.WhileLoopLowering_WHILE_LOOP_LOWERING_SUBGRAPHS || wl.GetFixedIterations() != 3 {
+			t.Fatalf("%s: while_loop lowering=%v fixed_iterations=%d, want SUBGRAPHS 3", label, wl.GetLowering(), wl.GetFixedIterations())
+		}
+	}
+
 	// 1. Single-GPU CUDA default pipeline (with fused_qk_rope registered).
 	singleGot, singleSum := rewriteDefineFunctionForDevice(liveReq, "cuda:0")
 	assertFusedWhileLoop("single-GPU(cuda:0)", singleGot, singleSum)
+	assertFixedWhileLoop("single-GPU(cuda:0)", singleGot, singleSum)
 
 	// 2. Single-GPU CUDA pipeline without fused_qk_rope.
 	var noRopeRules []ssaRewriteRule
@@ -1369,5 +1387,6 @@ print(f"OK tokens={fused_tokens.tolist()}")
 	for rank, rankReq := range tpPlan.RankRequests {
 		rankGot, rankSum := rewriteDefineFunctionForDevice(rankReq, "cuda:0")
 		assertFusedWhileLoop(fmt.Sprintf("TP=4 rank %d", rank), rankGot, rankSum)
+		assertFixedWhileLoop(fmt.Sprintf("TP=4 rank %d", rank), rankGot, rankSum)
 	}
 }
