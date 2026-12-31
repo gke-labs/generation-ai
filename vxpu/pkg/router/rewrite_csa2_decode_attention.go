@@ -116,7 +116,11 @@ func (m *csa2DecodeMatcher) recordAux(p *ssaNode) {
 // canPeelCrossBarrier checks whether stepping past p to src is safe when p sits
 // before an earlier mutation barrier (barrierEpoch < prevEpoch).
 func (m *csa2DecodeMatcher) canPeelCrossBarrier(p *ssaNode, src uint32) bool {
-	if p.barrierEpoch >= m.prevEpoch || alwaysAliasOps[p.op.GetOp()] {
+	return alwaysAliasOps[p.op.GetOp()] || m.slotUnmutatedAfter(p, src)
+}
+
+func (m *csa2DecodeMatcher) slotUnmutatedAfter(p *ssaNode, src uint32) bool {
+	if p.barrierEpoch >= m.prevEpoch {
 		return true
 	}
 	isFresh := func(s uint32) bool {
@@ -191,10 +195,11 @@ func matchCSA2DecodeAttention(g *ssaGraph, root *ssaNode) *ssaRewrite {
 	if !ok {
 		return nil
 	}
+	cosSlot, sinSlot := m.foldRopeTableLookup(oRope.cosSlot, oRope.sinSlot, cachePosSlot, kvCopy.cacheSlot, b, oRope.halfRope)
 
 	dataNodes := dedupSSANodes(m.data)
 	allMatched := dedupSSANodes(dataNodes, m.aux)
-	inputs := []uint32{qSlot, kSlot, wSlot, oRope.cosSlot, oRope.sinSlot, kvCopy.cacheSlot, cachePosSlot, core.sinkSlot}
+	inputs := []uint32{qSlot, kSlot, wSlot, cosSlot, sinSlot, kvCopy.cacheSlot, cachePosSlot, core.sinkSlot}
 	if !validateCSA2DecodeSafety(g, root, kvCopy.node, kvCopy.cacheSlot, dataNodes, allMatched, inputs) {
 		return nil
 	}
@@ -440,31 +445,14 @@ func (m *csa2DecodeMatcher) matchFusedQKRopePair(
 }
 
 func (m *csa2DecodeMatcher) cosSinMatchesFused(fusedSlot, base3DSlot uint32, halfRope int64) bool {
-	cur := fusedSlot
-	for range 8 {
-		if cur == base3DSlot {
-			return true
-		}
-		p := m.g.producer(cur)
-		if p == nil || !p.pure || len(p.outputs) != 1 {
-			break
-		}
-		if src, ok := parsePureCast(p.op); ok && sameValidShape(m.g.meta(src), m.g.meta(cur), false) &&
-			isSameOrWideningFPCast(m.g.meta(src).GetDtype(), m.g.meta(cur).GetDtype()) && m.canPeelCrossBarrier(p, src) {
-			m.recordAux(p)
-			cur = src
-			continue
-		}
-		if src, ok := m.g.matchTransparentStep(p.op, cur, peelAliases); ok && m.canPeelCrossBarrier(p, src) {
-			m.recordAux(p)
-			cur = src
-			continue
-		}
-		break
+	cur := m.peelCosSinCastAliases(fusedSlot)
+	base := m.peelCosSinCastAliases(base3DSlot)
+	if cur == base {
+		return true
 	}
-	p := m.g.producer(base3DSlot)
-	dtype := m.g.meta(base3DSlot).GetDtype()
-	if p == nil || !p.pure || len(p.outputs) != 1 || !metaMatches(m.g.meta(base3DSlot), []int64{1, 1, halfRope}, dtype) {
+	p := m.g.producer(base)
+	dtype := m.g.meta(base).GetDtype()
+	if p == nil || !p.pure || len(p.outputs) != 1 || !metaMatches(m.g.meta(base), []int64{1, 1, halfRope}, dtype) {
 		return false
 	}
 	var src uint32
@@ -476,7 +464,29 @@ func (m *csa2DecodeMatcher) cosSinMatchesFused(fusedSlot, base3DSlot uint32, hal
 	} else {
 		src, ok = parseSimpleView(p.op)
 	}
-	return ok && src == cur && metaMatches(m.g.meta(src), []int64{1, halfRope}, dtype) && m.canPeelCrossBarrier(p, src)
+	return ok && metaMatches(m.g.meta(src), []int64{1, halfRope}, dtype) && m.canPeelCrossBarrier(p, src) && m.peelCosSinCastAliases(src) == cur
+}
+
+func (m *csa2DecodeMatcher) peelCosSinCastAliases(slot uint32) uint32 {
+	cur := slot
+	for range 8 {
+		p := m.g.producer(cur)
+		if p == nil || !p.pure || len(p.outputs) != 1 {
+			return cur
+		}
+		if src, ok := m.peelWideningFPCast(p, cur); ok {
+			m.recordAux(p)
+			cur = src
+			continue
+		}
+		if src, ok := m.g.matchTransparentStep(p.op, cur, peelAliases); ok && m.canPeelCrossBarrier(p, src) {
+			m.recordAux(p)
+			cur = src
+			continue
+		}
+		return cur
+	}
+	return cur
 }
 
 func (m *csa2DecodeMatcher) matchQTailRope(qRotSlot uint32, outShape []int64, qDtype string, oRope tailRopeResult) (uint32, bool) {
@@ -935,6 +945,220 @@ func peelCosSinShapeStep(g *ssaGraph, op *pb.FunctionOp, cur uint32, b int64, xR
 	}
 }
 
+func (m *csa2DecodeMatcher) foldRopeTableLookup(cosSlot, sinSlot, cachePosSlot, cacheSlot uint32, b, halfRope int64) (uint32, uint32) {
+	savedAux := len(m.aux)
+	posRoot, okP := m.peelSingleElemPos(cachePosSlot, cachePosSlot, 0, false)
+	cosTbl, okC := m.peelRopeTableSlot(cosSlot, cachePosSlot, posRoot, b, halfRope)
+	sinTbl, okS := m.peelRopeTableSlot(sinSlot, cachePosSlot, posRoot, b, halfRope)
+	cacheRoot := aliasRoot(m.g, cacheSlot, nil)
+	if !okP || !okC || !okS || !slices.Equal(m.g.meta(cosTbl).GetShape(), m.g.meta(sinTbl).GetShape()) ||
+		aliasRoot(m.g, cosTbl, nil) == cacheRoot || aliasRoot(m.g, sinTbl, nil) == cacheRoot {
+		m.aux = m.aux[:savedAux]
+		return cosSlot, sinSlot
+	}
+	return cosTbl, sinTbl
+}
+
+func ropeStepBatch(mt *pb.SlotMeta, maxBatch, halfRope int64) (int64, bool) {
+	sh := mt.GetShape()
+	if mt == nil || !fusedAddRMSNormDtypes[canonicalDtype(mt.GetDtype())] || len(sh) < 1 || len(sh) > 4 || sh[len(sh)-1] != halfRope {
+		return 0, false
+	}
+	if allOnes(sh[:len(sh)-1]) {
+		return 1, true
+	}
+	return maxBatch, maxBatch > 1 && len(sh) >= 2 && sh[0] == maxBatch && allOnes(sh[1:len(sh)-1])
+}
+
+func (m *csa2DecodeMatcher) peelRopeTableSlot(slot, cachePosSlot, posRoot uint32, b, halfRope int64) (uint32, bool) {
+	cur, curBatch, ok := slot, int64(0), false
+	if curBatch, ok = ropeStepBatch(m.g.meta(cur), b, halfRope); !ok {
+		return 0, false
+	}
+	for range 12 {
+		p := m.g.producer(cur)
+		if p == nil || !p.pure || len(p.outputs) != 1 {
+			return 0, false
+		}
+		if tbl, okL := m.matchRopeTableLookupOp(p, cur, cachePosSlot, posRoot, curBatch, halfRope); okL {
+			m.recordAux(p)
+			return m.peelCosSinCastAliases(tbl), true
+		}
+		if src, okC := m.peelWideningFPCast(p, cur); okC {
+			m.recordAux(p)
+			cur = src
+			continue
+		}
+		src, okW := m.peelRopeViewStep(p, cur, true)
+		srcBatch, okB := ropeStepBatch(m.g.meta(src), curBatch, halfRope)
+		if !okW || !okB || (p.op.GetOp() != "aten.expand.default" && srcBatch != curBatch) {
+			return 0, false
+		}
+		m.recordAux(p)
+		cur, curBatch = src, srcBatch
+	}
+	return 0, false
+}
+
+func (m *csa2DecodeMatcher) peelWideningFPCast(p *ssaNode, cur uint32) (uint32, bool) {
+	src, ok := parsePureCast(p.op)
+	return src, ok && sameValidShape(m.g.meta(src), m.g.meta(cur), false) &&
+		isSameOrWideningFPCast(m.g.meta(src).GetDtype(), m.g.meta(cur).GetDtype()) && m.canPeelCrossBarrier(p, src)
+}
+
+func (m *csa2DecodeMatcher) peelRopeViewStep(p *ssaNode, cur uint32, keepLastDim bool) (uint32, bool) {
+	if src, ok := m.g.matchTransparentStep(p.op, cur, peelAliases|peelSameCopies|peelFullSlice|peelShapeOps); ok && m.canPeelCrossBarrier(p, src) {
+		return src, true
+	}
+	src, ok := firstSlotArg(p.op)
+	sm, cm := m.g.meta(src), m.g.meta(cur)
+	if !ok || sm == nil || cm == nil || canonicalDtype(sm.GetDtype()) != canonicalDtype(cm.GetDtype()) || !m.canPeelCrossBarrier(p, src) {
+		return 0, false
+	}
+	ss := sm.GetShape()
+	switch p.op.GetOp() {
+	case "aten.squeeze.default", "aten.squeeze.dim", "aten.squeeze.dims":
+		return src, len(ss) > len(cm.GetShape())
+	case "aten.select.int":
+		if sb, okS := bindOp(p.op, "aten.select.int", 0, "self", "dim", "index"); okS {
+			d, okD := argNormDim(sb[1], len(ss))
+			idx, okI := argInt(sb[2])
+			return src, okD && (!keepLastDim || d < len(ss)-1) && ss[d] == 1 && okI && (idx == 0 || idx == -1)
+		}
+	}
+	return 0, false
+}
+
+func (m *csa2DecodeMatcher) matchRopeTableLookupOp(p *ssaNode, cur, cachePosSlot, posRoot uint32, curBatch, halfRope int64) (uint32, bool) {
+	tbl, okT := firstSlotArg(p.op)
+	cm, tm := m.g.meta(cur), m.g.meta(tbl)
+	if !okT || cm == nil || tm == nil || canonicalDtype(tm.GetDtype()) != canonicalDtype(cm.GetDtype()) || !fusedAddRMSNormDtypes[canonicalDtype(cm.GetDtype())] {
+		return 0, false
+	}
+	sh, seqDim := tm.GetShape(), -1
+	if len(sh) == 2 && curBatch == 1 && sh[0] > 0 && sh[1] == halfRope {
+		seqDim = 0
+	} else if len(sh) == 3 && sh[0] == curBatch && sh[1] > 0 && sh[2] == halfRope {
+		seqDim = 1
+	}
+	if seqDim < 0 || !m.slotUnmutatedAfter(p, tbl) {
+		return 0, false
+	}
+	idx, end, isSlice, ok := parseRopeLookupIdx(m.g, p.op, len(sh), len(cm.GetShape()), seqDim)
+	if !ok || !m.slotUnmutatedAfter(p, idx) {
+		return 0, false
+	}
+	if isSlice {
+		return tbl, m.slotUnmutatedAfter(p, end) && m.matchTablePosSlice(idx, end, cachePosSlot, posRoot, sh[seqDim])
+	}
+	return tbl, m.matchTablePosIndex(idx, cachePosSlot, posRoot, sh[seqDim])
+}
+
+func parseRopeLookupIdx(g *ssaGraph, op *pb.FunctionOp, rank, outRank, seqDim int) (idx, end uint32, isSlice, ok bool) {
+	dimOK := func(a *pb.OpArg) bool { d, okD := argNormDim(a, rank); return okD && d == seqDim }
+	switch opName := op.GetOp(); opName {
+	case "aten.index_select.default", "aten.select.int":
+		b, okB := bindOp(op, opName, 0, "self", "dim", "index")
+		wantRank := rank
+		if opName == "aten.select.int" {
+			wantRank--
+		}
+		if okB && dimOK(b[1]) && outRank == wantRank {
+			idx, ok = argSlot(b[2])
+			return idx, 0, false, ok && (opName == "aten.select.int" || len(g.meta(idx).GetShape()) <= 1)
+		}
+	case "aten.index.Tensor":
+		if b, okB := bindOp(op, "aten.index.Tensor", 0, "self", "indices"); okB {
+			if seq, okS := b[1].GetKind().(*pb.OpArg_SequenceVal); okS {
+				items := seq.SequenceVal.GetItems()
+				if len(items) > seqDim && len(items) <= rank &&
+					!slices.ContainsFunc(items[:seqDim], func(a *pb.OpArg) bool { return !isNoneArg(a) }) &&
+					!slices.ContainsFunc(items[seqDim+1:], func(a *pb.OpArg) bool { return !isNoneArg(a) }) {
+					idx, ok = argSlot(items[seqDim])
+					return idx, 0, false, ok && outRank == rank-1+len(g.meta(idx).GetShape())
+				}
+			}
+		}
+	case "aten.slice.Tensor":
+		if b, okB := bindOp(op, "aten.slice.Tensor", 0, "self", "dim", "start", "end", "step"); okB && dimOK(b[1]) && outRank == rank && (isNoneArg(b[4]) || argIntEq(b[4], 1)) {
+			idx, ok1 := argSlot(b[2])
+			end, ok2 := argSlot(b[3])
+			return idx, end, true, ok1 && ok2
+		}
+	}
+	return 0, 0, false, false
+}
+
+func (m *csa2DecodeMatcher) peelSingleElemPos(slot, cachePosSlot, posRoot uint32, recordAux bool) (uint32, bool) {
+	isPos := func(s uint32) bool {
+		mt := m.g.meta(s)
+		return mt != nil && isPosDtype(canonicalDtype(mt.GetDtype())) && allOnes(mt.GetShape())
+	}
+	if !isPos(slot) {
+		return 0, false
+	}
+	cur := slot
+	for range 8 {
+		if recordAux && cur == cachePosSlot {
+			return posRoot, true
+		}
+		p := m.g.producer(cur)
+		if p == nil || !p.pure || len(p.outputs) != 1 {
+			return cur, true
+		}
+		src, ok := parsePureCast(p.op)
+		if !ok || !sameValidShape(m.g.meta(src), m.g.meta(cur), false) ||
+			!isWideningPosCast(canonicalDtype(m.g.meta(src).GetDtype()), canonicalDtype(m.g.meta(cur).GetDtype())) || !m.slotUnmutatedAfter(p, src) {
+			if src, ok = m.peelRopeViewStep(p, cur, false); !ok || !isPos(src) {
+				return cur, true
+			}
+		}
+		if recordAux {
+			m.recordAux(p)
+		}
+		cur = src
+	}
+	return cur, true
+}
+
+func (m *csa2DecodeMatcher) matchTablePosIndex(idxSlot, cachePosSlot, posRoot uint32, tableLen int64) bool {
+	base, ok := m.peelSingleElemPos(idxSlot, cachePosSlot, posRoot, true)
+	if !ok || base == posRoot {
+		return ok
+	}
+	p := m.g.producer(base)
+	if p == nil || !p.pure || len(p.outputs) != 1 {
+		return false
+	}
+	cb, okC := bindOp(p.op, "aten.clamp.default", 0, "self", "min", "max")
+	src, okS := uint32(0), false
+	if okC && argIntEq(cb[1], 0) && argIntEq(cb[2], tableLen-1) {
+		src, okS = argSlot(cb[0])
+	}
+	if !okS || !m.slotUnmutatedAfter(p, src) {
+		return false
+	}
+	m.recordAux(p)
+	unclamped, okU := m.peelSingleElemPos(src, cachePosSlot, posRoot, true)
+	return okU && unclamped == posRoot
+}
+
+func (m *csa2DecodeMatcher) matchTablePosSlice(start, end, cachePosSlot, posRoot uint32, tableLen int64) bool {
+	startBase, okS := m.peelSingleElemPos(start, cachePosSlot, posRoot, true)
+	endBase, okE := m.peelSingleElemPos(end, cachePosSlot, posRoot, true)
+	endProd := m.g.producer(endBase)
+	if !okS || !okE || endProd == nil || !endProd.pure || len(endProd.outputs) != 1 {
+		return false
+	}
+	endArg, okOff := parseIntOffset(endProd.op, 1)
+	endArgBase, okEA := m.peelSingleElemPos(endArg, cachePosSlot, posRoot, true)
+	if !okOff || !m.slotUnmutatedAfter(endProd, endArg) || !okEA || endArgBase != startBase {
+		return false
+	}
+	m.recordAux(endProd)
+	return m.matchTablePosIndex(startBase, cachePosSlot, posRoot, tableLen)
+}
+
 func (m *csa2DecodeMatcher) matchWinRows(rowsSlot uint32, kvCopy kvCopyMatch, b, windowSize, d int64) (uint32, bool) {
 	viewNode := m.prod(m.strip(rowsSlot, peelCopies))
 	if viewNode == nil || !isCSA2RowMajorView(viewNode.op) {
@@ -1096,22 +1320,7 @@ func (m *csa2DecodeMatcher) matchCachePosMinus(slot uint32, offset int64) (uint3
 	if p == nil {
 		return 0, false
 	}
-	var src uint32
-	var ok bool
-	switch opName := p.op.GetOp(); opName {
-	case "aten.sub.Scalar", "aten.sub.Tensor":
-		if sb, okS := bindOp(p.op, opName, 0, "self", "other", "alpha"); okS && isAlphaOneOrNone(sb[2]) && argIntEq(sb[1], offset) {
-			src, ok = argSlot(sb[0])
-		}
-	case "aten.add.Scalar", "aten.add.Tensor":
-		if ab, okA := bindOp(p.op, opName, 0, "self", "other", "alpha"); okA && isAlphaOneOrNone(ab[2]) {
-			if argIntEq(ab[1], -offset) {
-				src, ok = argSlot(ab[0])
-			} else if opName == "aten.add.Tensor" && argIntEq(ab[0], -offset) {
-				src, ok = argSlot(ab[1])
-			}
-		}
-	}
+	src, ok := parseIntOffset(p.op, -offset)
 	if !ok {
 		return 0, false
 	}
@@ -1121,6 +1330,25 @@ func (m *csa2DecodeMatcher) matchCachePosMinus(slot uint32, offset int64) (uint3
 	}
 	m.data = append(m.data, p)
 	return cp, true
+}
+
+func parseIntOffset(op *pb.FunctionOp, delta int64) (uint32, bool) {
+	switch opName := op.GetOp(); opName {
+	case "aten.add.Scalar", "aten.add.Tensor":
+		if ab, ok := bindOp(op, opName, 0, "self", "other", "alpha"); ok && isAlphaOneOrNone(ab[2]) {
+			if argIntEq(ab[1], delta) {
+				return argSlot(ab[0])
+			}
+			if opName == "aten.add.Tensor" && argIntEq(ab[0], delta) {
+				return argSlot(ab[1])
+			}
+		}
+	case "aten.sub.Scalar", "aten.sub.Tensor":
+		if sb, ok := bindOp(op, opName, 0, "self", "other", "alpha"); ok && isAlphaOneOrNone(sb[2]) && argIntEq(sb[1], -delta) {
+			return argSlot(sb[0])
+		}
+	}
+	return 0, false
 }
 
 func isAlphaOneOrNone(a *pb.OpArg) bool {
