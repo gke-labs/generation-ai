@@ -924,6 +924,58 @@ func TestRewriteCSA2DecodeAttention_RopeTableFolding(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("deepseek_v41_while_loop_shared_index_select_across_premix_and_engram", func(t *testing.T) {
+		b := newGQAGraphBuilder("deepseek_v41_while_loop_rope_table")
+		cosTbl, sinTbl := b.input("float32", tableLen, half), b.input("float32", tableLen, half)
+		step := b.input("int64")
+		l0, l1 := newLayer(b), newLayer(b)
+
+		pos := b.op("aten.add.Scalar", testSlotMeta("int64"), []*pb.OpArg{slotArg(step), intArg(3)})
+		cachePos := b.op("aten.unsqueeze.default", testSlotMeta("int64", 1), []*pb.OpArg{slotArg(pos), intArg(0)})
+		c2d, s2d := pair(b, "aten.index_select.default", testSlotMeta("float32", 1, half), cosTbl, sinTbl, []*pb.OpArg{intArg(0), slotArg(cachePos)})
+		c3d, s3d := pair(b, "aten.unsqueeze.default", testSlotMeta("float32", 1, 1, half), c2d, s2d, []*pb.OpArg{intArg(0)})
+
+		// Mirror DeepSeekV41Model.forward pre_mix[:, :, 0] = 1.0 (live aten.fill_.Tensor and functionalized scatter).
+		preMix := b.op("aten.new_zeros.default", testSlotMeta("float32", 1, 1, 2), []*pb.OpArg{slotArg(l0.q), intSeqArg(1, 1, 2)})
+		pm0 := b.op("aten.select.int", testSlotMeta("float32", 1, 1), []*pb.OpArg{slotArg(preMix), intArg(2), intArg(0)})
+		oneScalar := b.op("aten.scalar_tensor.default", testSlotMeta("float32"), []*pb.OpArg{fltArg(1.0)})
+		_ = b.op("aten.fill_.Tensor", testSlotMeta("float32", 1, 1), []*pb.OpArg{slotArg(pm0), slotArg(oneScalar)})
+		pmFilled := b.op("aten.fill.Scalar", testSlotMeta("float32", 1, 1), []*pb.OpArg{slotArg(pm0), fltArg(1.0)})
+		pmScat := b.op("aten.select_scatter.default", testSlotMeta("float32", 1, 1, 2), []*pb.OpArg{slotArg(preMix), slotArg(pmFilled), intArg(2), intArg(0)})
+		_ = b.op("aten.slice_scatter.default", testSlotMeta("float32", 1, 1, 2), []*pb.OpArg{slotArg(preMix), slotArg(pmScat), intArg(0), intArg(0), intArg(1), intArg(1)})
+
+		l0.cos, l0.sin, l0.cachePos = c3d, s3d, cachePos
+		l1.cos, l1.sin, l1.cachePos = c3d, s3d, cachePos
+		o0, _ := buildCSA2DecodeBlock(b, l0, opt)
+		o0AR := b.op(TPAllReduceSumOp, testSlotMeta(opt.qDtype, opt.b, 1, opt.h, opt.d), []*pb.OpArg{slotArg(o0)})
+		// Mirror DeepSeekV41Engram pure ops between layers.
+		sq := b.op("aten.square.default", testSlotMeta(opt.qDtype, opt.b, 1, opt.h, opt.d), []*pb.OpArg{slotArg(o0AR)})
+		l1.q = b.op("aten.copysign.Tensor", testSlotMeta(opt.qDtype, opt.b, 1, opt.h, opt.d), []*pb.OpArg{slotArg(sq), slotArg(o0AR)})
+		o1, _ := buildCSA2DecodeBlock(b, l1, opt)
+
+		got, _ := rewriteDefineFunctionForDevice(b.build(o1), "cuda:0")
+		var csa2Ops []*pb.FunctionOp
+		for _, op := range got.GetOps() {
+			switch op.GetOp() {
+			case csa2DecodeAttentionWorkerOp:
+				csa2Ops = append(csa2Ops, op)
+			case "aten.index_select.default":
+				t.Fatalf("unexpected remaining RoPE %s in ops=%v", op.GetOp(), opNamesOf(got))
+			}
+		}
+		if len(csa2Ops) != 2 {
+			t.Fatalf("got %d %s ops, want 2 (ops=%v)", len(csa2Ops), csa2DecodeAttentionWorkerOp, opNamesOf(got))
+		}
+		for i, op := range csa2Ops {
+			if a := op.GetArgs(); a[3].GetValueSlot() != cosTbl || a[4].GetValueSlot() != sinTbl {
+				t.Fatalf("layer %d cos/sin = (%d,%d), want tables (%d,%d)", i, a[3].GetValueSlot(), a[4].GetValueSlot(), cosTbl, sinTbl)
+			}
+		}
+		if _, ok := newSSAGraph(got); !ok {
+			t.Fatalf("rewritten graph failed SSA validation")
+		}
+	})
 }
 
 func TestRewriteCSA2DecodeAttention_WhileLoopPrefillFallbackAndMultiLayer(t *testing.T) {
@@ -1337,6 +1389,29 @@ print(f"OK tokens={fused_tokens.tolist()}")
 		}
 		if got := countWhileLoopBodyOp(req, fusedQKRopeWorkerOp); got != 0 {
 			t.Fatalf("%s: WhileLoop body still has %d unfused %s ops", label, got, fusedQKRopeWorkerOp)
+		}
+		for _, opName := range []string{"aten.cos.default", "aten.sin.default", "aten.index_select.default"} {
+			if got := countWhileLoopBodyOp(req, opName); got != 0 {
+				t.Fatalf("%s: WhileLoop body still has %d pre-attention RoPE %s ops", label, got, opName)
+			}
+		}
+		wantTableShape := []int64{16, 4}
+		for _, op := range req.GetOps() {
+			wl := op.GetWhileLoop()
+			if wl == nil {
+				continue
+			}
+			bodyMeta := wl.GetBody().GetSlotMeta()
+			for _, bop := range wl.GetBody().GetOps() {
+				if bop.GetOp() != csa2DecodeAttentionWorkerOp {
+					continue
+				}
+				cosSlot, sinSlot := bop.GetArgs()[3].GetValueSlot(), bop.GetArgs()[4].GetValueSlot()
+				if !slices.Equal(bodyMeta[cosSlot].GetShape(), wantTableShape) || !slices.Equal(bodyMeta[sinSlot].GetShape(), wantTableShape) {
+					t.Fatalf("%s: %s cos/sin shapes = (%v, %v), want (%v, %v)", label, csa2DecodeAttentionWorkerOp,
+						bodyMeta[cosSlot].GetShape(), bodyMeta[sinSlot].GetShape(), wantTableShape, wantTableShape)
+				}
+			}
 		}
 	}
 
