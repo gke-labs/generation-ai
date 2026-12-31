@@ -38,7 +38,7 @@ var (
 	}
 	// kvStateMutatorOps allowlists in-place ops that mutate only arg 0.
 	kvStateMutatorOps = map[string]bool{
-		"aten.copy_.default": true, "aten.fill_.Scalar": true, "aten.index_copy_.default": true,
+		"aten.copy_.default": true, "aten.fill_.Scalar": true, "aten.fill_.Tensor": true, "aten.index_copy_.default": true,
 		"aten.index_put_.default": true, "aten.scatter_.src": true, "aten.scatter_.value": true, "aten.zero_.default": true,
 	}
 )

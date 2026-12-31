@@ -437,7 +437,7 @@ class DeepSeekV41Config:
 
 @dataclass
 class DeepSeekV41Cache:
-    """Static preallocated CSA2 KV, compressor, indexer, and Engram token cache."""
+    """Static preallocated CSA2 KV, compressor, indexer, Engram, and RoPE cache."""
 
     max_cache_len: int
     window_kv_cache: list[torch.Tensor]
@@ -446,6 +446,10 @@ class DeepSeekV41Cache:
     compressor_score_buf: list[torch.Tensor | None]
     index_k_cache: list[torch.Tensor | None]
     engram_token_cache: torch.Tensor | None
+    window_cos: torch.Tensor
+    window_sin: torch.Tensor
+    compress_cos: torch.Tensor | None = None
+    compress_sin: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -456,8 +460,10 @@ class DeepSeekV41Cache:
         *,
         device: str | torch.device = "cpu",
         dtype: torch.dtype = torch.bfloat16,
+        window_rotary_emb: DeepSeekV41RotaryEmbedding | None = None,
+        compress_rotary_emb: DeepSeekV41RotaryEmbedding | None = None,
     ) -> DeepSeekV41Cache:
-        """Allocates static cache buffers for all CSA2 attention and Engram layers."""
+        """Allocates static cache buffers for all CSA2 attention, Engram, and RoPE tables."""
         dev = torch.device(device)
         kv_sources = set(config.kv_source_layer_ids)
         idx_sources = set(config.index_source_layer_ids)
@@ -492,6 +498,33 @@ class DeepSeekV41Cache:
             if config.engram_layer_ids
             else None
         )
+        with torch.no_grad():
+            positions = torch.arange(max_cache_len, dtype=torch.long)
+            if window_rotary_emb is not None and window_rotary_emb.inv_freq.device.type != "meta":
+                win_angles = positions.float().unsqueeze(-1) * window_rotary_emb.inv_freq.detach().to(device="cpu", dtype=torch.float32)
+                win_cos, win_sin = win_angles.cos(), win_angles.sin()
+            else:
+                win_cos, win_sin = DeepSeekV41RotaryEmbedding(config.qk_rope_head_dim, config.rope_theta)(positions)
+            window_cos = win_cos.to(dev)
+            window_sin = win_sin.to(dev)
+            compress_cos: torch.Tensor | None = None
+            compress_sin: torch.Tensor | None = None
+            if any(r > 0 for r in config.compress_ratios):
+                if compress_rotary_emb is not None and compress_rotary_emb.inv_freq.device.type != "meta":
+                    comp_angles = positions.float().unsqueeze(-1) * compress_rotary_emb.inv_freq.detach().to(device="cpu", dtype=torch.float32)
+                    comp_cos, comp_sin = comp_angles.cos(), comp_angles.sin()
+                else:
+                    comp_cos, comp_sin = DeepSeekV41RotaryEmbedding(
+                        config.qk_rope_head_dim,
+                        config.compress_rope_theta,
+                        rope_type=config.rope_type,
+                        factor=config.rope_scaling_factor,
+                        beta_fast=config.rope_beta_fast,
+                        beta_slow=config.rope_beta_slow,
+                        original_max_position_embeddings=config.rope_original_max_position_embeddings,
+                    )(positions)
+                compress_cos = comp_cos.to(dev)
+                compress_sin = comp_sin.to(dev)
         cache = cls(
             max_cache_len=max_cache_len,
             window_kv_cache=window_kv_cache,
@@ -500,6 +533,10 @@ class DeepSeekV41Cache:
             compressor_score_buf=compressor_score_buf,
             index_k_cache=index_k_cache,
             engram_token_cache=engram_token_cache,
+            window_cos=window_cos,
+            window_sin=window_sin,
+            compress_cos=compress_cos,
+            compress_sin=compress_sin,
         )
         if not torch.compiler.is_compiling():
             mark_static = cast(
@@ -519,6 +556,9 @@ class DeepSeekV41Cache:
                     tensors.append(t)
         if self.engram_token_cache is not None:
             tensors.append(self.engram_token_cache)
+        tensors.extend((self.window_cos, self.window_sin))
+        if self.compress_cos is not None and self.compress_sin is not None:
+            tensors.extend((self.compress_cos, self.compress_sin))
         return tensors
 
     def reset(self) -> None:
@@ -862,7 +902,11 @@ class DeepSeekV41Compressor(nn.Module):
 
         if self.ratio == 1:
             latent = self.norm(self.wkv(hidden_states))
-            cos, sin = rotary_emb(cache_position)
+            if cache.compress_cos is not None and cache.compress_sin is not None:
+                cos = cache.compress_cos.index_select(0, cache_position)
+                sin = cache.compress_sin.index_select(0, cache_position)
+            else:
+                cos, sin = rotary_emb(cache_position)
             comp_kv = _apply_tail_rope(latent, cos.unsqueeze(0), sin.unsqueeze(0))
             comp_cache.index_copy_(1, cache_position, comp_kv.to(comp_cache.dtype))
             if indexer is not None and idx_cache is not None:
@@ -887,7 +931,12 @@ class DeepSeekV41Compressor(nn.Module):
             g_slice = raw_g.clamp(0, max_group_slot)
             ready = (((p_slice + 1) % self.ratio) == 0) & (raw_g < num_valid_groups)
             latent = self._pool_groups(kv_buf, score_buf, g_slice, cache.max_cache_len, hidden_states.dtype, attention_mask)
-            cos, sin = rotary_emb(g_slice * self.ratio)
+            g_pos = g_slice * self.ratio
+            if cache.compress_cos is not None and cache.compress_sin is not None:
+                cos = cache.compress_cos.index_select(0, g_pos)
+                sin = cache.compress_sin.index_select(0, g_pos)
+            else:
+                cos, sin = rotary_emb(g_pos)
             new_kv = _apply_tail_rope(latent, cos.unsqueeze(0), sin.unsqueeze(0)).to(comp_cache.dtype)
             old_kv = comp_cache.index_select(1, g_slice)
             comp_cache.index_copy_(1, g_slice, torch.where(ready.view(1, -1, 1), new_kv, old_kv))
@@ -1308,6 +1357,7 @@ class DeepSeekV41Model(nn.Module):
         super().__init__()
         self.config = config
         self.hc_mult = config.hc_mult
+        self.has_compress_layers = any(r > 0 for r in config.compress_ratios)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, padding_idx=config.pad_token_id)
         self.layers = nn.ModuleList([DeepSeekV41DecoderLayer(config, i) for i in range(config.num_hidden_layers)])
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, zero_centered=False)
@@ -1344,10 +1394,20 @@ class DeepSeekV41Model(nn.Module):
             if attention_mask is not None:
                 engram_mask = _gather_mask(attention_mask, cache_position)
 
-        win_cos, win_sin = self.window_rotary_emb(cache_position)
-        win_cos, win_sin = win_cos.unsqueeze(0), win_sin.unsqueeze(0)
-        comp_cos, comp_sin = self.compress_rotary_emb(cache_position)
-        comp_cos, comp_sin = comp_cos.unsqueeze(0), comp_sin.unsqueeze(0)
+        if cache is not None:
+            win_cos = cache.window_cos.index_select(0, cache_position).unsqueeze(0)
+            win_sin = cache.window_sin.index_select(0, cache_position).unsqueeze(0)
+        else:
+            win_cos, win_sin = self.window_rotary_emb(cache_position)
+            win_cos, win_sin = win_cos.unsqueeze(0), win_sin.unsqueeze(0)
+        comp_cos, comp_sin = win_cos, win_sin
+        if self.has_compress_layers:
+            if cache is not None and cache.compress_cos is not None and cache.compress_sin is not None:
+                comp_cos = cache.compress_cos.index_select(0, cache_position).unsqueeze(0)
+                comp_sin = cache.compress_sin.index_select(0, cache_position).unsqueeze(0)
+            else:
+                comp_cos, comp_sin = self.compress_rotary_emb(cache_position)
+                comp_cos, comp_sin = comp_cos.unsqueeze(0), comp_sin.unsqueeze(0)
 
         h = self.embed_tokens(input_ids).unsqueeze(2).expand(bsz, seq_len, self.hc_mult, -1).contiguous()
         pre_mix = h.new_zeros((bsz, seq_len, self.hc_mult), dtype=torch.float32)
@@ -1401,7 +1461,15 @@ class DeepSeekV41ForCausalLM(nn.Module):
         """Allocates a static DeepSeekV41Cache matching this model's device and dtype."""
         dev = self.model.embed_tokens.weight.device if device is None else torch.device(device)
         dt = self.model.embed_tokens.weight.dtype if dtype is None else dtype
-        return DeepSeekV41Cache.allocate(self.config, batch_size, max_cache_len, device=dev, dtype=dt)
+        return DeepSeekV41Cache.allocate(
+            self.config,
+            batch_size,
+            max_cache_len,
+            device=dev,
+            dtype=dt,
+            window_rotary_emb=self.model.window_rotary_emb,
+            compress_rotary_emb=self.model.compress_rotary_emb,
+        )
 
     def forward(
         self,
