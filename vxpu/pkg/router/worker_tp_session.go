@@ -482,7 +482,7 @@ func (g *TPSessionGroup) DefineFunction(ctx context.Context, req *pb.DefineFunct
 	recipeStore := g.currentRecipeStore()
 	for r, rs := range g.ranks {
 		rankReqs[r].SessionId, rankReqs[r].BoundInputHandles = rs.SessionID, boundByRank[r]
-		rewritten, rewrites, usedRecipe := applyStoredOptimizationRecipe(ctx, recipeStore, g.sessionID, rankReqs[r], g.device, r == 0)
+		rewritten, rewrites, _, usedRecipe := applyStoredOptimizationRecipe(ctx, recipeStore, g.sessionID, rankReqs[r], g.device, r == 0, false)
 		if usedRecipe {
 			var postRewrites []*pb.FunctionRewriteRuleInfo
 			rewritten, postRewrites = rewriteDefineFunctionForDeviceWithRules(rewritten, g.device, nil)

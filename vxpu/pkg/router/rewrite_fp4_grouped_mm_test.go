@@ -374,7 +374,7 @@ return %step_next, %dec_out`)
 		req.SlotMeta = append(req.SlotMeta, proto.CloneOf(req.GetSlotMeta()[0]), proto.CloneOf(req.GetSlotMeta()[3]))
 		req.OutputSlots = []uint32{prefill.GetOutputSlots()[0], wlOut + 1}
 
-		got, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+		got, summary := rewriteDefineFunctionWithRuleSummary(req, preTPFusionRules("cuda:0"))
 		if ruleCount(summary, fp4GroupedMMRuleName) != 2 || ruleCount(summary, fp4IndexedMatvecRuleName) != 2 {
 			t.Fatalf("summary = %v, want %s=2 and %s=2", summary, fp4GroupedMMRuleName, fp4IndexedMatvecRuleName)
 		}

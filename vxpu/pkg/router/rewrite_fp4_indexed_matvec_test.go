@@ -98,21 +98,22 @@ func TestRewriteFP4IndexedMatvec_DeepSeekV41Patterns(t *testing.T) {
 %out3: bf16[2, 3, 64] = aten.view.default(%out2, [2, 3, 64])
 return %out3`)
 		got, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
-		if len(summary) != 1 || summary[0].GetRule() != fp4IndexedMatvecRuleName || summary[0].GetAppliedCount() != 2 {
-			t.Fatalf("summary = %v, want [{%s 2}]", summary, fp4IndexedMatvecRuleName)
+		if len(summary) != 2 ||
+			summary[0].GetRule() != fp4IndexedMatvecRuleName || summary[0].GetAppliedCount() != 2 ||
+			summary[1].GetRule() != fp4IndexedMatvecSwiGLURuleName || summary[1].GetAppliedCount() != 1 {
+			t.Fatalf("summary = %v, want [{%s 2}, {%s 1}]", summary, fp4IndexedMatvecRuleName, fp4IndexedMatvecSwiGLURuleName)
 		}
 		wantOps := []string{
-			fp4IndexedMatvecWorkerOp, "aten.reshape.default",
-			"aten.chunk.default", "aten.silu.default", "aten.mul.Tensor", "aten.view.default",
+			fp4IndexedMatvecSwiGLUWorkerOp,
 			fp4IndexedMatvecWorkerOp,
 		}
 		if gotOps := opNamesOf(got); !slices.Equal(gotOps, wantOps) {
 			t.Fatalf("ops = %v, want %v", gotOps, wantOps)
 		}
-		if a := got.GetOps()[0].GetArgs(); len(a) != 4 || a[0].GetValueSlot() != 0 || a[1].GetValueSlot() != 1 || a[2].GetValueSlot() != 2 || a[3].GetValueSlot() != 5 {
-			t.Fatalf("gate_up args = %v, want slots (0, 1, 2, 5)", a)
+		if a := got.GetOps()[0].GetArgs(); len(a) != 5 || a[0].GetValueSlot() != 0 || a[1].GetValueSlot() != 1 || a[2].GetValueSlot() != 2 || a[3].GetValueSlot() != 5 || a[4].GetFloatVal() != 0.0 {
+			t.Fatalf("gate_up args = %v, want slots (0, 1, 2, 5, 0.0)", a)
 		}
-		if a := got.GetOps()[6].GetArgs(); len(a) != 4 || a[1].GetValueSlot() != 3 || a[2].GetValueSlot() != 4 || a[3].GetValueSlot() != 5 {
+		if a := got.GetOps()[1].GetArgs(); len(a) != 4 || a[1].GetValueSlot() != 3 || a[2].GetValueSlot() != 4 || a[3].GetValueSlot() != 5 {
 			t.Fatalf("down_proj args = %v, want w=3 s=4 idx=5", a)
 		}
 	})

@@ -204,6 +204,21 @@ func rewriteDefineFunctionForDeviceWithRules(req *pb.DefineFunctionRequest, devi
 	return out, summary
 }
 
+// splitPostHostOffloadRules defers fp4_indexed_matvec_swiglu until after
+// rewriteHostOffloads so FP4 gate_up_proj banks remain eligible for host-RAM
+// offload while resident banks still fuse.
+func splitPostHostOffloadRules(rules []ssaRewriteRule) (pre, post []ssaRewriteRule) {
+	for i, r := range rules {
+		if r.name == fp4IndexedMatvecSwiGLURuleName &&
+			!slices.ContainsFunc(rules[i+1:], func(next ssaRewriteRule) bool { return next.name == fp4IndexedMatvecRuleName }) {
+			post = append(post, r)
+		} else {
+			pre = append(pre, r)
+		}
+	}
+	return pre, post
+}
+
 func rewriteDefineFunctionWithPagedKV(req *pb.DefineFunctionRequest, device string, active []ssaRewriteRule, pagedKVPageSize int64, memoryBudgets ...int64) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo, *pagedKVFunctionPlan) {
 	cur := req
 	var summary []*pb.FunctionRewriteRuleInfo
@@ -215,8 +230,19 @@ func rewriteDefineFunctionWithPagedKV(req *pb.DefineFunctionRequest, device stri
 			AppliedCount: uint32(count),
 		})
 	}
-	if len(active) > 0 {
-		if fused, fusedSummary := rewriteDefineFunctionWithRuleSummary(cur, active); len(fusedSummary) > 0 {
+	var hbmBudget, hostRAMBudget int64
+	if len(memoryBudgets) > 0 {
+		hbmBudget = memoryBudgets[0]
+	}
+	if len(memoryBudgets) > 1 {
+		hostRAMBudget = memoryBudgets[1]
+	}
+	preOffload, postOffload := active, []ssaRewriteRule(nil)
+	if hbmBudget > 0 {
+		preOffload, postOffload = splitPostHostOffloadRules(active)
+	}
+	if len(preOffload) > 0 {
+		if fused, fusedSummary := rewriteDefineFunctionWithRuleSummary(cur, preOffload); len(fusedSummary) > 0 {
 			cur = fused
 			summary = append(summary, fusedSummary...)
 		}
@@ -231,16 +257,15 @@ func rewriteDefineFunctionWithPagedKV(req *pb.DefineFunctionRequest, device stri
 			})
 		}
 	}
-	var hbmBudget, hostRAMBudget int64
-	if len(memoryBudgets) > 0 {
-		hbmBudget = memoryBudgets[0]
-	}
-	if len(memoryBudgets) > 1 {
-		hostRAMBudget = memoryBudgets[1]
-	}
 	if offloaded, offSummary := rewriteHostOffloads(cur, device, hbmBudget, hostRAMBudget); len(offSummary) > 0 {
 		cur = offloaded
 		summary = append(summary, offSummary...)
+	}
+	if len(postOffload) > 0 {
+		if fused, fusedSummary := rewriteDefineFunctionWithRuleSummary(cur, postOffload); len(fusedSummary) > 0 {
+			cur = fused
+			summary = append(summary, fusedSummary...)
+		}
 	}
 	if hasWhileLoop(cur.GetOps()) && len(cur.GetBoundInputHandles()) > 0 {
 		if hoisted, count := hoistWhileLoopBoundWeights(cur); count > 0 {

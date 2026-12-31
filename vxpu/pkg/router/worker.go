@@ -1147,14 +1147,15 @@ func (s *Server) DefineFunction(ctx context.Context, req *pb.DefineFunctionReque
 	} else {
 		var (
 			rewritten  *pb.DefineFunctionRequest
+			postRules  []ssaRewriteRule
 			usedRecipe bool
 		)
 		hbmBudget, hostRAMBudget := s.resolveAcceleratorMemoryBytes(rs), s.resolveHostMemoryBytes(rs)
 		pageSize := s.pagedKVPageSize.Load()
-		rewritten, rewrites, usedRecipe = applyStoredOptimizationRecipe(ctx, s.recipeStore.Load(), sessionID, fwd, rs.device, true)
+		rewritten, rewrites, postRules, usedRecipe = applyStoredOptimizationRecipe(ctx, s.recipeStore.Load(), sessionID, fwd, rs.device, true, hbmBudget > 0)
 		if usedRecipe {
 			var postRewrites []*pb.FunctionRewriteRuleInfo
-			rewritten, postRewrites, pagedPlan = rewriteDefineFunctionWithPagedKV(rewritten, rs.device, nil, pageSize, hbmBudget, hostRAMBudget)
+			rewritten, postRewrites, pagedPlan = rewriteDefineFunctionWithPagedKV(rewritten, rs.device, postRules, pageSize, hbmBudget, hostRAMBudget)
 			rewrites = append(rewrites, postRewrites...)
 		} else if pageSize > 0 {
 			rewritten, rewrites, pagedPlan = rewriteDefineFunctionWithPagedKV(fwd, rs.device, activeRewriteRulesForDevice(rs.device, defaultRewriteRules), pageSize, hbmBudget, hostRAMBudget)

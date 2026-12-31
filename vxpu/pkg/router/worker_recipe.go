@@ -125,34 +125,46 @@ func RecordOptimizationRecipe(req *pb.DefineFunctionRequest, device string, summ
 // It fails closed on invalid SSA graphs, device or fingerprint mismatches,
 // unknown or unsupported rules, or unsupported step parameters.
 func ApplyOptimizationRecipe(req *pb.DefineFunctionRequest, device string, recipe OptimizationRecipe) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo, error) {
-	if err := validateRecipeSSA(req, 0); err != nil {
+	ordered, err := resolveOptimizationRecipe(req, device, recipe)
+	if err != nil {
 		return nil, nil, err
+	}
+	return applyOrderedRecipeRules(req, ordered)
+}
+
+func resolveOptimizationRecipe(req *pb.DefineFunctionRequest, device string, recipe OptimizationRecipe) ([]ssaRewriteRule, error) {
+	if err := validateRecipeSSA(req, 0); err != nil {
+		return nil, err
 	}
 	normDev, recDev := normalizeRecipeDevice(device), normalizeRecipeDevice(recipe.Device)
 	if normDev == "" || recDev == "" || recDev != normDev {
-		return nil, nil, fmt.Errorf("recipe device %q does not match target device %q", recDev, normDev)
+		return nil, fmt.Errorf("recipe device %q does not match target device %q", recDev, normDev)
 	}
 	if fp := strings.TrimSpace(recipe.GraphFingerprint); fp != "" && fp != functionGraphSignature(req) {
-		return nil, nil, fmt.Errorf("recipe graph fingerprint %q does not match request", fp)
+		return nil, fmt.Errorf("recipe graph fingerprint %q does not match request", fp)
 	}
 	active, ordered := activeRewriteRulesForDevice(normDev, defaultRewriteRules), make([]ssaRewriteRule, 0, len(recipe.Steps))
 	for _, step := range recipe.Steps {
 		name := strings.TrimSpace(step.Rule)
 		if !isRegisteredRewriteRule(name) {
-			return nil, nil, fmt.Errorf("unknown rewrite rule %q", name)
+			return nil, fmt.Errorf("unknown rewrite rule %q", name)
 		}
 		if !step.Enabled {
 			continue
 		}
 		if len(step.Params) > 0 {
-			return nil, nil, fmt.Errorf("rewrite rule %q does not accept parameters", name)
+			return nil, fmt.Errorf("rewrite rule %q does not accept parameters", name)
 		}
 		idx := slices.IndexFunc(active, func(r ssaRewriteRule) bool { return r.name == name })
 		if idx < 0 {
-			return nil, nil, fmt.Errorf("rewrite rule %q is not supported on device %q", name, normDev)
+			return nil, fmt.Errorf("rewrite rule %q is not supported on device %q", name, normDev)
 		}
 		ordered = append(ordered, active[idx])
 	}
+	return ordered, nil
+}
+
+func applyOrderedRecipeRules(req *pb.DefineFunctionRequest, ordered []ssaRewriteRule) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo, error) {
 	cur := req
 	var summary []*pb.FunctionRewriteRuleInfo
 	for _, rule := range ordered {
@@ -256,24 +268,36 @@ func (s *OptimizationRecipeStore) LoadJSON(path string) error {
 }
 
 // applyStoredOptimizationRecipe replays a stored recipe matching req and device
-// when store contains one. It fails closed and returns applied=false if store
-// is nil, no entry matches, or verification/replay fails.
+// when store contains one. When deferPostHostOffload is true, rules that must
+// run after rewriteHostOffloads are returned to the caller instead of running
+// before host offload. It fails closed and returns applied=false if store is
+// nil, no entry matches, or verification/replay fails.
 func applyStoredOptimizationRecipe(
 	ctx context.Context, store *OptimizationRecipeStore, sessionID string,
-	req *pb.DefineFunctionRequest, device string, logApplied bool,
-) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo, bool) {
+	req *pb.DefineFunctionRequest, device string, logApplied, deferPostHostOffload bool,
+) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo, []ssaRewriteRule, bool) {
 	if store == nil {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	fp := functionGraphSignature(req)
 	if fp == "" {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	recipe, ok := store.Get(fp, device)
 	if !ok {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
-	rewritten, summary, err := ApplyOptimizationRecipe(req, device, recipe)
+	ordered, err := resolveOptimizationRecipe(req, device, recipe)
+	var rewritten *pb.DefineFunctionRequest
+	var summary []*pb.FunctionRewriteRuleInfo
+	var post []ssaRewriteRule
+	if err == nil {
+		pre := ordered
+		if deferPostHostOffload {
+			pre, post = splitPostHostOffloadRules(ordered)
+		}
+		rewritten, summary, err = applyOrderedRecipeRules(req, pre)
+	}
 	if err != nil {
 		klog.FromContext(ctx).Error(
 			err,
@@ -283,7 +307,7 @@ func applyStoredOptimizationRecipe(
 			"name", req.GetName(),
 			"graph_fingerprint", fp,
 		)
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	if logApplied {
 		klog.FromContext(ctx).V(1).Info(
@@ -295,5 +319,5 @@ func applyStoredOptimizationRecipe(
 			"applied_ops", countRewrites(summary),
 		)
 	}
-	return rewritten, summary, true
+	return rewritten, summary, post, true
 }
