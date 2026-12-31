@@ -294,7 +294,7 @@ func planSpeculativeWhileLoop(
 	if !ok {
 		return nil, false
 	}
-	logits3dSlot, logitsCastOp, ok := extractLogits3D(greedySlot, roles.batchSize, idx)
+	logitsInfo, ok := extractLogitsInfo(greedySlot, roles.batchSize, idx)
 	if !ok {
 		return nil, false
 	}
@@ -315,7 +315,7 @@ func planSpeculativeWhileLoop(
 		return nil, false
 	}
 
-	roots := []uint32{logits3dSlot}
+	roots := []uint32{logitsInfo.logitsSlot}
 	for _, cIdx := range verifyCarriedIndices {
 		roots = append(roots, body.GetOutputSlots()[cIdx])
 	}
@@ -332,7 +332,7 @@ func planSpeculativeWhileLoop(
 		return nil, false
 	}
 	verifyBody, verifyInvIndices, ok := synthesizeVerifyBody(
-		idx, fwdOps, inputIdsSlot, pos1dSlot, logits3dSlot, logitsCastOp,
+		idx, fwdOps, inputIdsSlot, pos1dSlot, logitsInfo,
 		verifyCarriedIndices, body.GetOutputSlots(), numCarried, roles.batchSize, int64(maxDepth)+1,
 	)
 	if !ok {
@@ -538,7 +538,7 @@ func verifyBodySideEffects(
 			causalAttnCount++
 			hasGQA = true
 		default:
-			if pureOps[name] || name == "aten.clone.default" || name == "aten.contiguous.default" {
+			if pureOps[name] || name == "aten.clone.default" || name == "aten.contiguous.default" || name == TPAllReduceSumOp {
 				continue
 			}
 			if samplingOps[opIdx] && name == "aten.rand_like.default" {
@@ -805,7 +805,7 @@ func extractGreedyAndSampleGuard(
 	if !exists {
 		return 0, nil, nil, false
 	}
-	if op.GetOp() == "aten.argmax.default" {
+	if op.GetOp() != "aten.where.self" {
 		return rawNextTokSlot, nil, samplingOps, true
 	}
 	bw, ok := bindOp(op, "aten.where.self", 0, "condition", "self", "other")
@@ -850,7 +850,7 @@ func collectSamplingBranchOps(sampledSlot uint32, samplingOps map[int]bool, idx 
 		case "aten.rand_like.default":
 			samplingOps[sIdx] = true
 		default:
-			if !pureOps[sop.GetOp()] {
+			if !pureOps[sop.GetOp()] && sop.GetOp() != TPAllReduceSumOp {
 				return false
 			}
 		}
@@ -930,32 +930,32 @@ func buildInvariantGuardSubgraph(condSlot uint32, numCarried, numInvariants int,
 	return &pb.FunctionSubgraph{NumInputs: uint32(numInvariants), Ops: ops, OutputSlots: []uint32{outSlot}, SlotMeta: slotMeta}, true
 }
 
-func extractLogits3D(greedySlot uint32, batchSize int64, idx *bodySlotIndex) (uint32, *pb.FunctionOp, bool) {
+type verifyLogitsInfo struct {
+	// logitsSlot is the [B, 1, V] (or 2D [B, V]) logits slot feeding argmax.
+	logitsSlot uint32
+	// logitsCastOp is an optional cast applied to logits before argmax.
+	logitsCastOp *pb.FunctionOp
+	// tpShardSize is the per-rank vocab shard width when greedy decoding uses distributed TP argmax.
+	tpShardSize int64
+	// tpWorldSize is the TP world size when tpShardSize is positive.
+	tpWorldSize int64
+}
+
+func extractLogitsInfo(greedySlot uint32, batchSize int64, idx *bodySlotIndex) (verifyLogitsInfo, bool) {
 	gm := idx.meta[greedySlot]
 	if gm == nil || len(gm.GetShape()) != 1 || gm.GetShape()[0] != batchSize || !isIntDtype(gm.GetDtype()) {
-		return 0, nil, false
+		return verifyLogitsInfo{}, false
 	}
-	argOp, _, exists := idx.opFor(greedySlot)
-	if !exists {
-		return 0, nil, false
+	logits2d, shardSize, worldSize, ok := matchStandardArgmax(greedySlot, idx)
+	if !ok {
+		logits2d, shardSize, worldSize, ok = matchDistributedTPArgmax(greedySlot, batchSize, idx)
 	}
-	ba, ok := bindOp(argOp, "aten.argmax.default", 0, "self", "dim", "keepdim")
-	if !ok || ba[1] == nil || isNoneArg(ba[1]) {
-		return 0, nil, false
-	}
-	logits2d, okL := argSlot(ba[0])
-	d, okD := argInt(ba[1])
-	if !okL || !okD || (d != -1 && d != 1) {
-		return 0, nil, false
-	}
-	if ba[2] != nil && !isNoneArg(ba[2]) {
-		if kd, okK := argBool(ba[2]); !okK || kd {
-			return 0, nil, false
-		}
+	if !ok {
+		return verifyLogitsInfo{}, false
 	}
 	m2 := idx.meta[logits2d]
 	if m2 == nil || len(m2.GetShape()) != 2 || m2.GetShape()[0] != batchSize || m2.GetShape()[1] < 2 {
-		return 0, nil, false
+		return verifyLogitsInfo{}, false
 	}
 
 	cur := logits2d
@@ -965,15 +965,170 @@ func extractLogits3D(greedySlot uint32, batchSize int64, idx *bodySlotIndex) (ui
 			castOp, cur = op, src
 		}
 	}
-	src3d, ok := peelLogitsSeqSelect(cur, idx)
+	logitsSlot := cur
+	if src3d, okS := peelLogitsSeqSelect(cur, idx); okS {
+		m3 := idx.meta[src3d]
+		if m3 != nil && len(m3.GetShape()) == 3 && m3.GetShape()[0] == batchSize && m3.GetShape()[1] == 1 && m3.GetShape()[2] == m2.GetShape()[1] {
+			logitsSlot = src3d
+		} else if shardSize == 0 {
+			return verifyLogitsInfo{}, false
+		}
+	} else if shardSize == 0 {
+		return verifyLogitsInfo{}, false
+	}
+	return verifyLogitsInfo{
+		logitsSlot:   logitsSlot,
+		logitsCastOp: castOp,
+		tpShardSize:  shardSize,
+		tpWorldSize:  worldSize,
+	}, true
+}
+
+func isLastDim2D(arg *pb.OpArg) bool {
+	d, ok := argInt(arg)
+	return ok && (d == -1 || d == 1)
+}
+
+func matchStandardArgmax(greedySlot uint32, idx *bodySlotIndex) (uint32, int64, int64, bool) {
+	argOp, _, exists := idx.opFor(greedySlot)
+	if !exists {
+		return 0, 0, 0, false
+	}
+	ba, ok := bindOp(argOp, "aten.argmax.default", 0, "self", "dim", "keepdim")
+	if !ok || ba[1] == nil || isNoneArg(ba[1]) || !isLastDim2D(ba[1]) {
+		return 0, 0, 0, false
+	}
+	logits2d, ok := argSlot(ba[0])
 	if !ok {
-		return 0, nil, false
+		return 0, 0, 0, false
 	}
-	m3 := idx.meta[src3d]
-	if m3 == nil || len(m3.GetShape()) != 3 || m3.GetShape()[0] != batchSize || m3.GetShape()[1] != 1 || m3.GetShape()[2] != m2.GetShape()[1] {
-		return 0, nil, false
+	if ba[2] != nil && !isNoneArg(ba[2]) {
+		if kd, okK := argBool(ba[2]); !okK || kd {
+			return 0, 0, 0, false
+		}
 	}
-	return src3d, castOp, true
+	return logits2d, 0, 0, true
+}
+
+func matchDistributedTPArgmax(greedySlot uint32, batchSize int64, idx *bodySlotIndex) (uint32, int64, int64, bool) {
+	sqOp, _, ok := idx.opFor(greedySlot)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	bsq, ok := bindOp(sqOp, "aten.squeeze.dim", 0, "self", "dim")
+	if !ok || !isLastDim2D(bsq[1]) {
+		return 0, 0, 0, false
+	}
+	sumSlot, ok := argSlot(bsq[0])
+	if !ok {
+		return 0, 0, 0, false
+	}
+	addOp, _, ok := idx.opFor(sumSlot)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	badd, ok := bindOp(addOp, "aten.add.Tensor", 0, "self", "other", "alpha")
+	if !ok {
+		return 0, 0, 0, false
+	}
+	if badd[2] != nil && !isNoneArg(badd[2]) {
+		if a, okA := argInt(badd[2]); !okA || a != 1 {
+			return 0, 0, 0, false
+		}
+	}
+	a0, ok0 := argSlot(badd[0])
+	a1, ok1 := argSlot(badd[1])
+	if !ok0 || !ok1 {
+		return 0, 0, 0, false
+	}
+	bestRank, shardSize, gIdxSlot, ok := matchTPRankOffsetAndGather(a0, a1, idx)
+	if !ok {
+		bestRank, shardSize, gIdxSlot, ok = matchTPRankOffsetAndGather(a1, a0, idx)
+	}
+	if !ok || shardSize <= 1 {
+		return 0, 0, 0, false
+	}
+	brOp, _, ok := idx.opFor(bestRank)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	bbr, ok := bindOp(brOp, "aten.argmax.default", 0, "self", "dim", "keepdim")
+	if !ok || !isLastDim2D(bbr[1]) {
+		return 0, 0, 0, false
+	}
+	gValsSlot, okGV := argSlot(bbr[0])
+	brKeep, okBK := argBool(bbr[2])
+	if !okGV || !okBK || !brKeep {
+		return 0, 0, 0, false
+	}
+	maxValsSlot, worldSize, ok := matchLastDimTPAllGather(gValsSlot, batchSize, idx)
+	if !ok || worldSize <= 1 {
+		return 0, 0, 0, false
+	}
+	maxIdxSlot, idxWorldSize, ok := matchLastDimTPAllGather(gIdxSlot, batchSize, idx)
+	if !ok || idxWorldSize != worldSize {
+		return 0, 0, 0, false
+	}
+	maxOp, maxOpIdx, ok := idx.opFor(maxValsSlot)
+	if !ok || maxValsSlot != idx.opStarts[maxOpIdx] || maxIdxSlot != idx.opStarts[maxOpIdx]+1 {
+		return 0, 0, 0, false
+	}
+	bm, ok := bindOp(maxOp, "aten.max.dim", 2, "self", "dim", "keepdim")
+	if !ok || !isLastDim2D(bm[1]) {
+		return 0, 0, 0, false
+	}
+	localSlot, okL := argSlot(bm[0])
+	mKeep, okMK := argBool(bm[2])
+	lm := idx.meta[localSlot]
+	if !okL || !okMK || !mKeep || lm == nil || len(lm.GetShape()) != 2 || lm.GetShape()[0] != batchSize || lm.GetShape()[1] != shardSize {
+		return 0, 0, 0, false
+	}
+	return localSlot, shardSize, worldSize, true
+}
+
+func matchTPRankOffsetAndGather(mulSlot, gatherSlot uint32, idx *bodySlotIndex) (uint32, int64, uint32, bool) {
+	mulOp, _, okM := idx.opFor(mulSlot)
+	gatOp, _, okG := idx.opFor(gatherSlot)
+	if !okM || !okG {
+		return 0, 0, 0, false
+	}
+	bm, ok := bindOp(mulOp, "aten.mul.Scalar", 0, "self", "other")
+	if !ok {
+		return 0, 0, 0, false
+	}
+	bestRank, okR := argSlot(bm[0])
+	shardSize, okS := argInt(bm[1])
+	bg, okBG := bindOp(gatOp, "aten.gather.default", 0, "self", "dim", "index", "sparse_grad")
+	if !okR || !okS || !okBG || !isLastDim2D(bg[1]) {
+		return 0, 0, 0, false
+	}
+	gIdxSlot, okGI := argSlot(bg[0])
+	gRank, okGR := argSlot(bg[2])
+	if !okGI || !okGR || gRank != bestRank {
+		return 0, 0, 0, false
+	}
+	return bestRank, shardSize, gIdxSlot, true
+}
+
+func matchLastDimTPAllGather(slot uint32, batchSize int64, idx *bodySlotIndex) (uint32, int64, bool) {
+	op, _, ok := idx.opFor(slot)
+	if !ok {
+		return 0, 0, false
+	}
+	b, ok := bindOp(op, TPAllGatherOp, 0, "x", "dim")
+	if !ok {
+		return 0, 0, false
+	}
+	src, ok := argSlot(b[0])
+	if !ok || (b[1] != nil && !isNoneArg(b[1]) && !isLastDim2D(b[1])) {
+		return 0, 0, false
+	}
+	sm, om := idx.meta[src], idx.meta[slot]
+	if sm == nil || om == nil || len(sm.GetShape()) != 2 || len(om.GetShape()) != 2 ||
+		sm.GetShape()[0] != batchSize || sm.GetShape()[1] != 1 || om.GetShape()[0] != batchSize {
+		return 0, 0, false
+	}
+	return src, om.GetShape()[1], true
 }
 
 func peelLogitsSeqSelect(slot uint32, idx *bodySlotIndex) (uint32, bool) {
