@@ -32,55 +32,84 @@ from .._triton_util import (
 from . import validate_hc_mixes_args
 
 HC_MIXES_MAX_HC: int = 16
+_SM_COUNTS: dict[int, int] = {}
 
 _proj_norm_kernel: Any
+_reduce_sinkhorn_4_kernel: Any
 _reduce_sinkhorn_kernel: Any
-_proj_norm_kernel, _reduce_sinkhorn_kernel = load_triton_kernels(
+_proj_norm_kernel, _reduce_sinkhorn_4_kernel, _reduce_sinkhorn_kernel = load_triton_kernels(
     __package__,
     "hc_mixes_proj_norm_kernel",
+    "hc_mixes_reduce_sinkhorn_4_kernel",
     "hc_mixes_reduce_sinkhorn_kernel",
 )
-_base_applies = make_triton_applies(_proj_norm_kernel, _reduce_sinkhorn_kernel)
+_base_applies = make_triton_applies(
+    _proj_norm_kernel, _reduce_sinkhorn_4_kernel, _reduce_sinkhorn_kernel
+)
+
+
+def _cuda_sm_count(device: torch.device) -> int:
+    """Returns the cached SM count for a CUDA device without forcing host sync."""
+    cuda_mod: Any = torch.cuda
+    idx = device.index if ":" in str(device) else int(cuda_mod.current_device())
+    count = _SM_COUNTS.get(idx)
+    if count is None:
+        props: Any = cuda_mod.get_device_properties(idx)
+        count = int(props.multi_processor_count)
+        _SM_COUNTS[idx] = count
+    return count
 
 
 def _applies(plan: Any, hc: int = 0, **kwargs: Any) -> bool:
     return bool(hc <= HC_MIXES_MAX_HC and _base_applies(plan, **kwargs))
 
 
-def _select_proj_config(
-    rows: int | torch.SymInt, mix_hc: int, k_dim: int
-) -> tuple[int, int, int, int]:
-    """Selects (bn, bk, split_k, num_warps) for the split-K projection and norm kernel."""
+def select_proj_config(
+    rows: int | torch.SymInt, mix_hc: int, k_dim: int, sm_count: int
+) -> tuple[int, int, int, int, int, bool]:
+    """Selects (bn, bk, split_k, num_warps, num_stages, single_tile) for projection and norm."""
     if type(rows) is not int:
         # Avoid guarding on symbolic leading dims (e.g. dynamic prefill sequence lengths).
         bn = 4 if mix_hc >= 16 else (2 if mix_hc >= 4 else 1)
         bk = 512 if k_dim >= 512 else next_pow2(k_dim, minimum=16)
         num_warps = 4 if bk >= 256 else 2
-        return bn, bk, 1, num_warps
+        single_tile = k_dim <= bk
+        num_stages = 1 if single_tile else 2
+        return bn, bk, 1, num_warps, num_stages, single_tile
 
     if rows <= 2 and k_dim >= 2048:
-        # Small-batch decode: use 1 output row per CTA with split-K to maximize SM occupancy
-        # (~192 CTAs for hc=4, mix_hc=24, split_k=8) while keeping stage-2 reduction compact.
+        # Small-batch decode: scale split-K with SM count and prefer exact single-tile splits
+        # (e.g. 480 CTAs on 58-SM L4, 960 CTAs on 188-SM Blackwell) for 128-bit streaming loads
+        # without a K-loop or wave-tail imbalance.
         bn = 1
-        bk = 256
         n_tiles = mix_hc
-        target_ctas = 192
-        split_cap = 8 if mix_hc >= 16 else 16
+        target_ctas = max(256, 4 * sm_count)
+        for bk, warps in ((1024, 4), (512, 2), (256, 1)):
+            if k_dim % bk == 0:
+                sk = k_dim // bk
+                if 1 <= sk <= 64 and rows * n_tiles * sk >= target_ctas:
+                    return bn, bk, sk, warps, 1, True
+        bk = 512
         max_splits = max(1, (k_dim + bk - 1) // bk)
         raw_splits = max(1, (target_ctas + rows * n_tiles - 1) // (rows * n_tiles))
-        split_k = min(next_pow2(raw_splits, minimum=1), max_splits, split_cap)
-        return bn, bk, split_k, 2
+        split_k = min(next_pow2(raw_splits, minimum=1), max_splits, 32)
+        k_chunk = (((k_dim + split_k - 1) // split_k + bk - 1) // bk) * bk
+        single_tile = (k_chunk == bk) and (split_k * bk == k_dim)
+        return bn, bk, split_k, 2, (1 if single_tile else 2), single_tile
 
     bn = 4 if mix_hc >= 16 else (2 if mix_hc >= 4 else 1)
     n_tiles = (mix_hc + bn - 1) // bn
     bk = 512 if k_dim >= 512 else next_pow2(k_dim, minimum=16)
-    target_ctas = 128
+    target_ctas = max(128, 2 * sm_count)
     max_splits = max(1, (k_dim + bk - 1) // bk)
     split_cap = 16 if mix_hc <= 80 else 8
     raw_splits = max(1, (target_ctas + rows * n_tiles - 1) // (rows * n_tiles))
     split_k = min(next_pow2(raw_splits, minimum=1), max_splits, split_cap)
+    k_chunk = (((k_dim + split_k - 1) // split_k + bk - 1) // bk) * bk
+    single_tile = (k_chunk == bk) and (split_k * bk == k_dim)
     num_warps = 4 if bk >= 256 else 2
-    return bn, bk, split_k, num_warps
+    num_stages = 1 if single_tile else 2
+    return bn, bk, split_k, num_warps, num_stages, single_tile
 
 
 def _run_hc_mixes(
@@ -95,7 +124,7 @@ def _run_hc_mixes(
     traced: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Validates inputs and executes fused hc_mixes in two Triton launches."""
-    require_cuda_triton(x, _proj_norm_kernel, _reduce_sinkhorn_kernel)
+    require_cuda_triton(x, _proj_norm_kernel, _reduce_sinkhorn_4_kernel, _reduce_sinkhorn_kernel)
     hc, hidden_size = validate_hc_mixes_args(
         x, hc_fn, hc_scale, hc_base, hc_sinkhorn_iters, norm_eps, hc_eps
     )
@@ -119,20 +148,22 @@ def _run_hc_mixes(
     if type(rows) is int and rows == 0:
         return pre.reshape((*lead, hc)), post.reshape((*lead, hc)), comb.reshape((*lead, hc, hc))
 
-    bn, bk, split_k, proj_warps = _select_proj_config(rows, mix_hc, k_dim)
+    sm_count = _cuda_sm_count(x.device)
+    bn, bk, split_k, proj_warps, proj_stages, single_tile = select_proj_config(
+        rows, mix_hc, k_dim, sm_count
+    )
     n_tiles = (mix_hc + bn - 1) // bn
     k_chunk = (((k_dim + split_k - 1) // split_k + bk - 1) // bk) * bk
     even_k = (k_dim % bk == 0) and (k_chunk % bk == 0)
     even_n = mix_hc % bn == 0
     hc_pad = next_pow2(hc, minimum=2)
     sk_pad = next_pow2(split_k, minimum=1)
-    sinkhorn_warps = 1 if hc_pad <= 8 else 2
+    inv_k = 1.0 / float(k_dim)
 
     partial_mixes = torch.empty((rows, split_k, mix_hc), dtype=torch.float32, device=x.device)
     partial_sq = torch.empty((rows, split_k), dtype=torch.float32, device=x.device)
 
     proj_kern: Any = wrap_triton(_proj_norm_kernel, traced=traced)
-    reduce_kern: Any = wrap_triton(_reduce_sinkhorn_kernel, traced=traced)
 
     with launch_device_context(x.device, traced=traced):
         proj_kern[(rows, n_tiles, split_k)](
@@ -148,26 +179,49 @@ def _run_hc_mixes(
             BK=bk,
             EVEN_K=even_k,
             EVEN_N=even_n,
+            SINGLE_TILE=single_tile,
             num_warps=proj_warps,
+            num_stages=proj_stages,
         )
-        reduce_kern[(rows,)](
-            partial_mixes,
-            partial_sq,
-            sc,
-            base,
-            pre,
-            post,
-            comb,
-            k_dim,
-            float(norm_eps),
-            float(hc_eps),
-            HC=hc,
-            HC_PAD=hc_pad,
-            SPLIT_K=split_k,
-            SK_PAD=sk_pad,
-            ITERS=int(hc_sinkhorn_iters),
-            num_warps=sinkhorn_warps,
-        )
+        if hc == 4:
+            reduce4_kern: Any = wrap_triton(_reduce_sinkhorn_4_kernel, traced=traced)
+            reduce4_kern[(rows,)](
+                partial_mixes,
+                partial_sq,
+                sc,
+                base,
+                pre,
+                post,
+                comb,
+                inv_k,
+                float(norm_eps),
+                float(hc_eps),
+                SPLIT_K=split_k,
+                SK_PAD=sk_pad,
+                ITERS=int(hc_sinkhorn_iters),
+                num_warps=1,
+            )
+        else:
+            sinkhorn_warps = 1 if hc_pad <= 8 else 2
+            reduce_kern: Any = wrap_triton(_reduce_sinkhorn_kernel, traced=traced)
+            reduce_kern[(rows,)](
+                partial_mixes,
+                partial_sq,
+                sc,
+                base,
+                pre,
+                post,
+                comb,
+                inv_k,
+                float(norm_eps),
+                float(hc_eps),
+                HC=hc,
+                HC_PAD=hc_pad,
+                SPLIT_K=split_k,
+                SK_PAD=sk_pad,
+                ITERS=int(hc_sinkhorn_iters),
+                num_warps=sinkhorn_warps,
+            )
 
     return pre.reshape((*lead, hc)), post.reshape((*lead, hc)), comb.reshape((*lead, hc, hc))
 
