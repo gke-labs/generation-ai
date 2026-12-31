@@ -13,15 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for vxpu::fp4_indexed_matvec (reference and Triton CUDA)."""
+"""Unit tests for vxpu::fp4_indexed_matvec and vxpu::fp4_indexed_matvec_swiglu."""
 
 import unittest
 from typing import Any, cast
 
 import torch
+import torch.nn.functional as F
 
 from . import lower, ops, plan, testutil, worker_server
+from .kernel_tools import check as kernel_check
+from .kernel_tools import score as kernel_score
 from .kernels import fp4_indexed_matvec as op_mod
+from .kernels import fp4_indexed_matvec_swiglu as swiglu_op_mod
 from .kernels.fp4_indexed_matvec import gpu_triton as fp4_matvec_triton
 from .models import layers
 
@@ -50,6 +54,17 @@ def _naive_unpack_bmm(
     return out.reshape(M, top_k, N).to(torch.bfloat16)
 
 
+def _reference_swiglu(gu: torch.Tensor, swiglu_limit: float) -> torch.Tensor:
+    """Applies DeepSeek-V4.1 / RoutedExperts contiguous [gate; up] SwiGLU in float32."""
+    gate, up = gu.chunk(2, dim=-1)
+    gf = gate.float()
+    uf = up.float()
+    if swiglu_limit > 0.0:
+        gf = gf.clamp(max=swiglu_limit)
+        uf = uf.clamp(min=-swiglu_limit, max=swiglu_limit)
+    return (F.silu(gf) * uf).to(gu.dtype)
+
+
 class _FP4MatvecModule(torch.nn.Module):
     """Minimal module calling vxpu::fp4_indexed_matvec for export and lowering checks."""
 
@@ -60,6 +75,22 @@ class _FP4MatvecModule(torch.nn.Module):
 
     def forward(self, x: torch.Tensor, expert_indices: torch.Tensor) -> torch.Tensor:
         return cast(torch.Tensor, ops.fp4_indexed_matvec(x, self.packed_weight, self.scale, expert_indices))
+
+
+class _FP4MatvecSwiGLUModule(torch.nn.Module):
+    """Minimal module calling vxpu::fp4_indexed_matvec_swiglu for export and lowering checks."""
+
+    def __init__(self, packed_weight: torch.Tensor, scale: torch.Tensor, swiglu_limit: float = 0.0) -> None:
+        super().__init__()
+        self.register_buffer("packed_weight", packed_weight)
+        self.register_buffer("scale", scale)
+        self.swiglu_limit = swiglu_limit
+
+    def forward(self, x: torch.Tensor, expert_indices: torch.Tensor) -> torch.Tensor:
+        return cast(
+            torch.Tensor,
+            ops.fp4_indexed_matvec_swiglu(x, self.packed_weight, self.scale, expert_indices, self.swiglu_limit),
+        )
 
 
 class FP4IndexedMatvecTest(unittest.TestCase):
@@ -363,6 +394,231 @@ class FP4IndexedMatvecTest(unittest.TestCase):
         lower.lower(gm, plan.Plan("cuda"))
         self.assertIn("vxpu_triton.fp4_indexed_matvec", gm.code)
         torch.testing.assert_close(cast(torch.Tensor, gm(buf_x, buf_idx)), want_g, rtol=2e-2, atol=2e-2)
+
+    def test_swiglu_registration_meta_export_validation_and_cpu_parity(self) -> None:
+        impls = {impl.name: impl for impl in plan.REGISTRY["vxpu::fp4_indexed_matvec_swiglu"]}
+        self.assertIn("gpu_triton", impls)
+        self.assertIn("reference", impls)
+        self.assertTrue(impls["gpu_triton"].lowerable)
+        self.assertTrue(impls["reference"].lowerable)
+        self.assertIn("fp4_indexed_matvec_swiglu", dir(ops))
+
+        resolved = worker_server.resolve_op("vxpu.fp4_indexed_matvec_swiglu.default")
+        self.assertIs(resolved, torch.ops.vxpu.fp4_indexed_matvec_swiglu.default)
+
+        x, w, s, idx = op_mod.inputs("1x128->64 e=16 k=6", device="cpu", seed=11)
+        out_meta = cast(
+            torch.Tensor,
+            ops.fp4_indexed_matvec_swiglu(x.to("meta"), w.to("meta"), s.to("meta"), idx.to("meta"), 10.0),
+        )
+        self.assertTrue(out_meta.is_meta)
+        self.assertEqual(out_meta.shape, (1, 6, 32))
+        self.assertEqual(out_meta.dtype, torch.bfloat16)
+
+        dev, key, ctx = ops.context("vxpu::fp4_indexed_matvec_swiglu", x, w, s, idx, 10.0)
+        self.assertEqual(dev, "cpu")
+        self.assertEqual(key, "1x128->64 e=16 k=6 bs=32 2d limit=10")
+        self.assertEqual(ctx["swiglu_limit"], 10.0)
+
+        # kernel_tools discovery, input builder round-trip, active_bytes hook, and scoring.
+        found_inputs = kernel_check.find_inputs("vxpu::fp4_indexed_matvec_swiglu")
+        found_active_bytes = kernel_check.find_active_bytes("vxpu::fp4_indexed_matvec_swiglu")
+        self.assertIs(found_inputs, swiglu_op_mod.inputs)
+        self.assertIs(found_active_bytes, swiglu_op_mod.active_bytes)
+        self.assertIn("vxpu::fp4_indexed_matvec_swiglu", kernel_score.discover_scorable_ops())
+
+        rx, rw, rs, ridx, rlimit = swiglu_op_mod.inputs(key, device="cpu", seed=11)
+        self.assertEqual((rx.shape, rw.shape, rs.shape, ridx.shape, rlimit), (x.shape, w.shape, s.shape, idx.shape, 10.0))
+        res = kernel_check.run_check("vxpu::fp4_indexed_matvec_swiglu", "reference", key, device="cpu", repeat=1)
+        self.assertTrue(res.passed)
+        out_swiglu = cast(torch.Tensor, ops.fp4_indexed_matvec_swiglu(rx, rw, rs, ridx, rlimit))
+        self.assertEqual(res.bytes, swiglu_op_mod.active_bytes((rx, rw, rs, ridx, rlimit), out_swiglu))
+        with self.assertRaises(ValueError):
+            swiglu_op_mod.inputs("1x64->33 e=8 k=4 limit=10", device="cpu", seed=1)
+        with self.assertRaises(ValueError):
+            swiglu_op_mod.inputs("1x64->32 e=8 k=4 limit=-1", device="cpu", seed=1)
+        with self.assertRaises(ValueError):
+            swiglu_op_mod.inputs("1x64->32 e=8 k=4 limit=5 limit=10", device="cpu", seed=1)
+
+        for limit in (0.0, 10.0):
+            mod = _FP4MatvecSwiGLUModule(w, s, limit)
+            ep = torch.export.export(mod, (x, idx))
+            want = cast(torch.Tensor, ops.fp4_indexed_matvec_swiglu(x, w, s, idx, limit))
+            torch.testing.assert_close(cast(torch.Tensor, ep.module()(x, idx)), want, rtol=0.0, atol=0.0)
+            gm_cpu = torch.export.export(mod, (x, idx)).module()
+            lower.lower(gm_cpu, plan.Plan("cpu"))
+            torch.testing.assert_close(cast(torch.Tensor, gm_cpu(x, idx)), want, rtol=1e-2, atol=1e-2)
+
+        # Validation rejects odd N and negative or non-finite swiglu_limit.
+        with self.assertRaises(ValueError):
+            op_mod.validate_fp4_indexed_matvec_swiglu_args(x, w[:, :-1, :], s[:, :-1, :], idx, 0.0)
+        with self.assertRaises(ValueError):
+            op_mod.validate_fp4_indexed_matvec_swiglu_args(x, w, s, idx, -1.0)
+        with self.assertRaises(ValueError):
+            op_mod.validate_fp4_indexed_matvec_swiglu_args(x, w, s, idx, float("nan"))
+        with self.assertRaises(ValueError):
+            op_mod.validate_fp4_indexed_matvec_swiglu_args(x, w, s, idx, float("inf"))
+
+        # CPU parity against fp4_indexed_matvec + reference SwiGLU (clamped and unclamped).
+        cases = (
+            "1x256->192 e=16 k=6",
+            "8x256->192 e=16 k=6 int8 e8m0",
+            "1x192->256 e=16 k=6 3d",
+            "2x128->96 e=12 k=4 bs=16 float32",
+            "3x170->98 e=10 k=4 bs=10 int8 bfloat16",
+            "20x128->64 e=16 k=4",
+            "0x128->64 e=16 k=6",
+        )
+        for seed, shape in enumerate(cases):
+            cx, cw, cs, cidx = op_mod.inputs(shape, device="cpu", seed=seed + 100)
+            gu_ref = cast(torch.Tensor, ops.fp4_indexed_matvec(cx, cw, cs, cidx))
+            for limit in (0.0, 1.5, 10.0):
+                got = cast(torch.Tensor, ops.fp4_indexed_matvec_swiglu(cx, cw, cs, cidx, limit))
+                want = _reference_swiglu(gu_ref, limit)
+                self.assertEqual(got.shape, (cx.shape[0], cidx.shape[1], cw.shape[1] // 2))
+                self.assertEqual(got.dtype, torch.bfloat16)
+                torch.testing.assert_close(got, want, rtol=3e-2, atol=3e-2)
+
+        # Verify asymmetric gate clamp (max only, negative gate unclamped) vs symmetric up clamp.
+        x_big = torch.full((1, 32), 2.0, dtype=torch.bfloat16)
+        # Nibbles: +6.0 (0x07), -6.0 (0x0F). Scale 1.0 (e8m0 byte 127).
+        w_sign = torch.zeros((1, 4, 16), dtype=torch.uint8)
+        w_sign[0, 0, :] = 0x77  # gate[0] = +6 * 2 * 32 = +384 (> limit)
+        w_sign[0, 1, :] = 0xFF  # gate[1] = -6 * 2 * 32 = -384 (< -limit, stays unclamped -> silu(-384) = 0)
+        w_sign[0, 2, :] = 0x77  # up[0]   = +384 (clamped to +limit)
+        w_sign[0, 3, :] = 0xFF  # up[1]   = -384 (clamped to -limit)
+        s_one = torch.full((1, 4, 1), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+        idx_zero = torch.zeros((1, 1), dtype=torch.int64)
+        got_clamp = cast(torch.Tensor, ops.fp4_indexed_matvec_swiglu(x_big, w_sign, s_one, idx_zero, 10.0))
+        want_clamp = _reference_swiglu(_naive_unpack_bmm(x_big, w_sign, s_one, idx_zero), 10.0)
+        torch.testing.assert_close(got_clamp, want_clamp, rtol=1e-2, atol=1e-2)
+        self.assertAlmostEqual(float(got_clamp[0, 0, 1].item()), 0.0, places=3)
+
+    @testutil.requires_cuda_triton
+    def test_gpu_triton_swiglu_matches_reference_and_unfused(self) -> None:
+        ref = plan.reference_of("vxpu::fp4_indexed_matvec_swiglu")
+        triton_impl = next(i for i in plan.REGISTRY["vxpu::fp4_indexed_matvec_swiglu"] if i.name == "gpu_triton")
+        assert ref is not None
+
+        cases = (
+            "1x5120->1152 e=384 k=6",  # DeepSeek-V4.1-Flash TP=4 gate_up (N_out=576, BN=8)
+            "1x5120->2304 e=384 k=6",  # DeepSeek-V4.1-Flash TP=2 gate_up (N_out=1152, BN=8)
+            "1x5120->4608 e=64 k=6",  # DeepSeek-V4.1-Flash TP=1 gate_up (N_out=2304, BN=8)
+            "1x5120->576 e=64 k=6",  # DeepSeek-V4.1-Flash TP=8 gate_up (N_out=288, BN=4)
+            "4x5120->1152 e=64 k=6",  # multi-token decode
+            "1x576->256 e=64 k=6 3d",  # non-pow2 K=576, BK_TAIL=64, SINGLE_MAIN=True
+            "2x608->134 e=16 k=6",  # odd N_out=67 (non-multiple of BN) + masked BK_TAIL
+            "2x896->512 e=16 k=4 float32",  # rem > BK // 2
+            "2x576->78 e=16 k=4 bfloat16",  # odd N_out=39 with bfloat16 scales
+            "4x512->256 e=32 k=6 bs=16 int8 float32",
+            "3x512->128 e=16 k=4 bs=512 e8m0",  # SCALE_MODE == 1
+            "3x170->98 e=16 k=4 bs=10 int8 float32",  # SCALE_MODE == 2
+            "2x64->34 e=8 k=3 bs=1 e8m0",  # SCALE_MODE == 2 (odd block_size = 1)
+            "0x256->128 e=32 k=6",
+        )
+        for seed, shape in enumerate(cases):
+            x, w, s, idx = op_mod.inputs(shape, device="cuda", seed=seed + 200)
+            gu_unfused = cast(torch.Tensor, ops.fp4_indexed_matvec(x, w, s, idx))
+            for limit in (0.0, 1.5, 10.0):
+                want_ref = cast(torch.Tensor, ref.fn(x, w, s, idx, limit))
+                want_unfused = _reference_swiglu(gu_unfused, limit)
+                got = cast(torch.Tensor, triton_impl.fn(x, w, s, idx, limit))
+                self.assertEqual(got.shape, want_ref.shape)
+                self.assertEqual(got.dtype, torch.bfloat16)
+                torch.testing.assert_close(got, want_ref, rtol=2e-2, atol=2e-2)
+                torch.testing.assert_close(got, want_unfused, rtol=3e-2, atol=3e-2)
+
+                dispatched = cast(torch.Tensor, torch.ops.vxpu.fp4_indexed_matvec_swiglu.default(x, w, s, idx, limit))
+                torch.testing.assert_close(dispatched, got, rtol=0.0, atol=0.0)
+
+        # Verify asymmetric gate clamp vs symmetric up clamp on GPU u32 path.
+        x_big = torch.full((1, 512), 2.0, dtype=torch.bfloat16, device="cuda")
+        w_sign = torch.zeros((1, 16, 256), dtype=torch.uint8, device="cuda")
+        w_sign[0, 0:4, :] = 0x77  # gate > +limit
+        w_sign[0, 4:8, :] = 0xFF  # gate < -limit (must not clamp at -limit)
+        w_sign[0, 8:12, :] = 0x77  # up > +limit (clamps to +limit)
+        w_sign[0, 12:16, :] = 0xFF  # up < -limit (clamps to -limit)
+        s_one = torch.full((1, 16, 16), 127, dtype=torch.uint8, device="cuda").view(torch.float8_e8m0fnu)
+        idx_zero = torch.zeros((1, 1), dtype=torch.int64, device="cuda")
+        got_clamp = cast(torch.Tensor, triton_impl.fn(x_big, w_sign, s_one, idx_zero, 10.0))
+        want_clamp = cast(torch.Tensor, ref.fn(x_big, w_sign, s_one, idx_zero, 10.0))
+        torch.testing.assert_close(got_clamp, want_clamp, rtol=1e-2, atol=1e-2)
+
+        # Verify NaN propagates through clamped SwiGLU for both UE8M0 byte 255 (gate/up) and NaN activations.
+        s_nan_u8 = torch.full((1, 16, 16), 127, dtype=torch.uint8, device="cuda")
+        s_nan_u8[0, 0, 0] = 255  # gate[0] becomes NaN
+        s_nan_u8[0, 9, 0] = 255  # up[1] becomes NaN
+        s_nan = s_nan_u8.view(torch.float8_e8m0fnu)
+        got_s_nan = cast(torch.Tensor, triton_impl.fn(x_big, w_sign, s_nan, idx_zero, 10.0))
+        want_s_nan = cast(torch.Tensor, ref.fn(x_big, w_sign, s_nan, idx_zero, 10.0))
+        self.assertTrue(bool(torch.isnan(got_s_nan[0, 0, 0]).item()))
+        self.assertTrue(bool(torch.isnan(got_s_nan[0, 0, 1]).item()))
+        self.assertFalse(bool(torch.isnan(got_s_nan[0, 0, 2:]).any().item()))
+        torch.testing.assert_close(got_s_nan, want_s_nan, rtol=1e-2, atol=1e-2, equal_nan=True)
+
+        x_nan = x_big.clone()
+        x_nan[0, 0] = float("nan")
+        got_x_nan = cast(torch.Tensor, triton_impl.fn(x_nan, w_sign, s_one, idx_zero, 10.0))
+        want_x_nan = cast(torch.Tensor, ref.fn(x_nan, w_sign, s_one, idx_zero, 10.0))
+        self.assertTrue(bool(torch.isnan(got_x_nan).all().item()))
+        torch.testing.assert_close(got_x_nan, want_x_nan, rtol=1e-2, atol=1e-2, equal_nan=True)
+
+        # Non-contiguous x, int32 OOB/duplicate indices, and int8 weights.
+        x_nc = torch.randn((4, 512), device="cuda", dtype=torch.bfloat16)[:, ::2]
+        _, w_s, s_s, _ = op_mod.inputs("4x256->128 e=8 k=4 int8 e8m0", device="cuda", seed=277)
+        oob = torch.tensor(
+            [[-5, 2, 2, 9], [0, 7, 7, 42], [1, 1, 1, 1], [3, 4, 5, 6]],
+            dtype=torch.int32,
+            device="cuda",
+        )
+        torch.testing.assert_close(
+            cast(torch.Tensor, triton_impl.fn(x_nc, w_s, s_s, oob, 10.0)),
+            cast(torch.Tensor, ref.fn(x_nc, w_s, s_s, oob, 10.0)),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+
+    @testutil.requires_cuda_triton
+    def test_gpu_swiglu_compile_cuda_graph_and_lowering(self) -> None:
+        x, w, s, idx = op_mod.inputs("1x5120->1152 e=64 k=6 int8 e8m0", device="cuda", seed=301)
+        limit = 10.0
+
+        def fn(act: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
+            return cast(
+                torch.Tensor,
+                torch.ops.vxpu.fp4_indexed_matvec_swiglu.default(act, w, s, expert_ids, limit),
+            )
+
+        compiled = cast(Any, torch.compile(fn, mode="reduce-overhead"))
+        for step in range(3):
+            step_x = torch.randn_like(x)
+            step_idx = torch.randint(0, 64, idx.shape, dtype=torch.int64, device="cuda")
+            if step == 2:
+                step_idx[0, 0] = -1
+                step_idx[0, 1] = 64
+            want = _reference_swiglu(_naive_unpack_bmm(step_x, w, s, step_idx), limit)
+            torch.testing.assert_close(cast(torch.Tensor, compiled(step_x, step_idx)), want, rtol=3e-2, atol=3e-2)
+
+        # Explicit CUDA graph capture and replay.
+        buf_x, buf_idx = x.clone(), idx.clone()
+        _ = fn(buf_x, buf_idx)
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            buf_y = fn(buf_x, buf_idx)
+        buf_x.copy_(torch.randn_like(buf_x))
+        buf_idx.copy_(torch.randint(0, 64, idx.shape, dtype=torch.int64, device="cuda"))
+        g.replay()
+        torch.cuda.synchronize()
+        want_g = _reference_swiglu(_naive_unpack_bmm(buf_x, w, s, buf_idx), limit)
+        torch.testing.assert_close(buf_y, want_g, rtol=3e-2, atol=3e-2)
+
+        # Export + vxpu.lower lowering to vxpu_triton::fp4_indexed_matvec_swiglu.
+        mod = _FP4MatvecSwiGLUModule(w, s, limit)
+        gm = torch.export.export(mod, (x, idx)).module()
+        lower.lower(gm, plan.Plan("cuda"))
+        self.assertIn("vxpu_triton.fp4_indexed_matvec_swiglu", gm.code)
+        torch.testing.assert_close(cast(torch.Tensor, gm(buf_x, buf_idx)), want_g, rtol=3e-2, atol=3e-2)
 
 
 if __name__ == "__main__":
