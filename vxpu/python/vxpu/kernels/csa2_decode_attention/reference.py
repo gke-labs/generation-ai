@@ -28,12 +28,17 @@ def _select_rope_step(
     sin: torch.Tensor,
     pos_i64: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Resolves pre-sliced or table-indexed RoPE cos and sin to [1 or B, 1, D_rope // 2]."""
+    """Resolves pre-sliced or table-indexed RoPE cos and sin to [1 or B, S_q, D_rope // 2]."""
+    seq_len = pos_i64.shape[0]
     if cos.ndim == 1:
         return cos.unsqueeze(0).unsqueeze(0), sin.unsqueeze(0).unsqueeze(0)
     if cos.ndim == 2:
+        if cos.shape[0] == seq_len:
+            return cos.unsqueeze(0), sin.unsqueeze(0)
         cos_pos = pos_i64.clamp(0, cos.shape[0] - 1)
         return cos.index_select(0, cos_pos).unsqueeze(0), sin.index_select(0, cos_pos).unsqueeze(0)
+    if cos.shape[1] == seq_len:
+        return cos, sin
     cos_pos = pos_i64.clamp(0, cos.shape[1] - 1)
     return cos.index_select(1, cos_pos), sin.index_select(1, cos_pos)
 
@@ -72,14 +77,14 @@ def csa2_decode_attention(
     window_size: int,
     eps: float = 1e-6,
 ) -> torch.Tensor:
-    """Computes fused b=1 (S == 1) CSA2 sliding-window decode attention with RoPE and KV cache update.
+    """Computes fused CSA2 sliding-window decode or causal verify attention with RoPE and KV cache update.
 
-    Applies trailing interleaved RoPE to q [B, 1, H_q, D], applies RMSNorm and trailing
-    interleaved RoPE to k [B, 1, D] using either pre-sliced cos/sin or full cos/sin tables
-    indexed at cache_pos, updates kv_cache [B, max_cache_len, D] in place at cache_pos,
-    computes sink-augmented CSA2 attention over the sliding window
-    [max(0, pos - window_size + 1), pos], and applies inverse trailing interleaved RoPE
-    to the attention output, returning [B, 1, H_q, D] in q.dtype.
+    Applies trailing interleaved RoPE to q [B, S_q, H_q, D], applies RMSNorm and trailing
+    interleaved RoPE to k [B, S_q, D] using either pre-sliced cos/sin or full cos/sin tables
+    indexed at pos + i, updates kv_cache [B, max_cache_len, D] in place at consecutive
+    positions pos .. pos + S_q - 1, computes sink-augmented causal CSA2 attention over
+    [max(0, pos + i - window_size + 1), pos + i] for each token i, and applies inverse
+    trailing interleaved RoPE to the attention output, returning [B, S_q, H_q, D] in q.dtype.
     """
     validate_csa2_decode_attention_args(
         q, k, kv_norm_weight, cos, sin, kv_cache, cache_pos, attn_sink, scale, window_size, eps
@@ -120,17 +125,17 @@ def _csa2_decode_attention_context(
     eps: float = 1e-6,
 ) -> tuple[str, str, dict[str, Any]]:
     """Extracts device type, shape summary, and planner context for vxpu::csa2_decode_attention."""
-    bsz, num_heads, head_dim, d_rope, max_cache_len = validate_csa2_decode_attention_args(
+    bsz, seq_len, num_heads, head_dim, d_rope, max_cache_len = validate_csa2_decode_attention_args(
         q, k, kv_norm_weight, cos, sin, kv_cache, cache_pos, attn_sink, scale, window_size, eps
     )
-    shape = f"{bsz}x1 h={num_heads} d={head_dim} rope={d_rope} w={int(window_size)} kv={max_cache_len}"
+    shape = f"{bsz}x{seq_len} h={num_heads} d={head_dim} rope={d_rope} w={int(window_size)} kv={max_cache_len}"
     ctx: dict[str, Any] = {
         "head_dim": head_dim,
         "d_rope": d_rope,
         "window_size": int(window_size),
     }
-    if type(bsz) is int:
-        ctx["rows"] = bsz
+    if type(bsz) is int and type(seq_len) is int:
+        ctx["rows"] = bsz * seq_len
     return q.device.type, shape, ctx
 
 
@@ -153,11 +158,12 @@ def _csa2_decode_attention_reference(
     window_size: int,
     eps: float = 1e-6,
 ) -> torch.Tensor:
-    bsz, num_heads, head_dim, _d_rope, max_cache_len = validate_csa2_decode_attention_args(
+    bsz, seq_len, num_heads, head_dim, _d_rope, max_cache_len = validate_csa2_decode_attention_args(
         q, k, kv_norm_weight, cos, sin, kv_cache, cache_pos, attn_sink, scale, window_size, eps
     )
     win = int(window_size)
-    pos_i64 = cache_pos.reshape(1).to(torch.int64)
+    base_pos = cache_pos.reshape(-1)[0:1].to(torch.int64)
+    pos_i64 = base_pos if seq_len == 1 else base_pos + torch.arange(seq_len, device=q.device, dtype=torch.int64)
     cos_step, sin_step = _select_rope_step(cos, sin, pos_i64)
 
     q_rot = _apply_tail_rope(q, cos_step, sin_step)
@@ -168,15 +174,34 @@ def _csa2_decode_attention_reference(
 
     in_bounds = (pos_i64 >= 0) & (pos_i64 < max_cache_len)
     safe_pos = pos_i64.clamp(0, max_cache_len - 1)
-    old_row = kv_cache.index_select(1, safe_pos)
-    new_row = torch.where(in_bounds.view(1, 1, 1), k_rot.to(kv_cache.dtype), old_row)
-    kv_cache.index_copy_(1, safe_pos, new_row)
+    k_cache = k_rot.to(kv_cache.dtype)
+    if seq_len == 1:
+        old_row = kv_cache.index_select(1, safe_pos)
+        new_row = torch.where(in_bounds.view(1, 1, 1), k_cache, old_row)
+        kv_cache.index_copy_(1, safe_pos, new_row)
+    else:
+        # Out-of-bounds clamping can collide only at slot 0 or slot max_cache_len - 1.
+        # Supply the final row value for every colliding index so index_copy_ is race-free.
+        is_first = (pos_i64 == 0) & in_bounds
+        is_last = (pos_i64 == max_cache_len - 1) & in_bounds
+        first_val = torch.where(
+            is_first.any(),
+            k_cache.index_select(1, is_first.to(torch.int64).argmax().reshape(1)),
+            kv_cache[:, 0:1, :],
+        )
+        last_val = torch.where(
+            is_last.any(),
+            k_cache.index_select(1, is_last.to(torch.int64).argmax().reshape(1)),
+            kv_cache[:, -1:, :],
+        )
+        oob_val = torch.where((pos_i64 < 0).view(1, seq_len, 1), first_val, last_val)
+        kv_cache.index_copy_(1, safe_pos, torch.where(in_bounds.view(1, seq_len, 1), k_cache, oob_val))
 
     win_offsets = torch.arange(win, device=q.device, dtype=torch.int64)
-    win_pos = pos_i64.unsqueeze(-1) - (win - 1) + win_offsets  # [1, win]
+    win_pos = pos_i64.unsqueeze(-1) - (win - 1) + win_offsets  # [S_q, win]
     win_valid = (win_pos >= 0) & (win_pos <= pos_i64.unsqueeze(-1)) & (win_pos < max_cache_len)
     win_rows = kv_cache.index_select(1, win_pos.clamp(0, max_cache_len - 1).reshape(-1)).view(
-        bsz, 1, win, head_dim
+        bsz, seq_len, win, head_dim
     )
 
     rows_f = win_rows.float()
