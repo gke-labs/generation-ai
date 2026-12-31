@@ -23,6 +23,21 @@ from ... import ops, plan
 from . import validate_csa2_decode_attention_args
 
 
+def _select_rope_step(
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    pos_i64: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Resolves pre-sliced or table-indexed RoPE cos and sin to [1 or B, 1, D_rope // 2]."""
+    if cos.ndim == 1:
+        return cos.unsqueeze(0).unsqueeze(0), sin.unsqueeze(0).unsqueeze(0)
+    if cos.ndim == 2:
+        cos_pos = pos_i64.clamp(0, cos.shape[0] - 1)
+        return cos.index_select(0, cos_pos).unsqueeze(0), sin.index_select(0, cos_pos).unsqueeze(0)
+    cos_pos = pos_i64.clamp(0, cos.shape[1] - 1)
+    return cos.index_select(1, cos_pos), sin.index_select(1, cos_pos)
+
+
 def _apply_tail_rope(
     x: torch.Tensor,
     cos: torch.Tensor,
@@ -60,8 +75,9 @@ def csa2_decode_attention(
     """Computes fused b=1 (S == 1) CSA2 sliding-window decode attention with RoPE and KV cache update.
 
     Applies trailing interleaved RoPE to q [B, 1, H_q, D], applies RMSNorm and trailing
-    interleaved RoPE to k [B, 1, D], updates kv_cache [B, max_cache_len, D] in place at
-    cache_pos [1], computes sink-augmented CSA2 attention over the sliding window
+    interleaved RoPE to k [B, 1, D] using either pre-sliced cos/sin or full cos/sin tables
+    indexed at cache_pos, updates kv_cache [B, max_cache_len, D] in place at cache_pos,
+    computes sink-augmented CSA2 attention over the sliding window
     [max(0, pos - window_size + 1), pos], and applies inverse trailing interleaved RoPE
     to the attention output, returning [B, 1, H_q, D] in q.dtype.
     """
@@ -141,14 +157,15 @@ def _csa2_decode_attention_reference(
         q, k, kv_norm_weight, cos, sin, kv_cache, cache_pos, attn_sink, scale, window_size, eps
     )
     win = int(window_size)
+    pos_i64 = cache_pos.reshape(1).to(torch.int64)
+    cos_step, sin_step = _select_rope_step(cos, sin, pos_i64)
 
-    q_rot = _apply_tail_rope(q, cos, sin)
+    q_rot = _apply_tail_rope(q, cos_step, sin_step)
 
     k_f = k.float()
     k_norm = (k_f * torch.rsqrt(k_f.pow(2).mean(-1, keepdim=True) + float(eps)) * kv_norm_weight.float()).to(k.dtype)
-    k_rot = _apply_tail_rope(k_norm, cos, sin)
+    k_rot = _apply_tail_rope(k_norm, cos_step, sin_step)
 
-    pos_i64 = cache_pos.to(torch.int64)
     in_bounds = (pos_i64 >= 0) & (pos_i64 < max_cache_len)
     safe_pos = pos_i64.clamp(0, max_cache_len - 1)
     old_row = kv_cache.index_select(1, safe_pos)
@@ -173,7 +190,7 @@ def _csa2_decode_attention_reference(
     safe_denom = torch.where(denom > 0.0, denom, 1.0)
     num = torch.einsum("bmht,bmtd->bmhd", p, rows_f)
     o = torch.where(denom > 0.0, num / safe_denom, 0.0).to(q.dtype)
-    return _apply_tail_rope(o, cos, sin, inverse=True)
+    return _apply_tail_rope(o, cos_step, sin_step, inverse=True)
 
 
 @ops.register_fake("vxpu::csa2_decode_attention")

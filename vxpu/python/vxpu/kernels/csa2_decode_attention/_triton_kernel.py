@@ -33,7 +33,9 @@ def csa2_decode_attention_kernel(
     sq_h,
     sk_b,
     sc_b,
+    sc_t,
     ss_b,
+    ss_t,
     scache_b,
     scache_t,
     scache_d,
@@ -44,6 +46,7 @@ def csa2_decode_attention_kernel(
     eps,
     H,
     max_cache_len,
+    cos_table_len,
     window_size,
     D: tl.constexpr,
     BD: tl.constexpr,
@@ -63,12 +66,20 @@ def csa2_decode_attention_kernel(
     d_offs = tl.arange(0, BD)
     d_mask = d_offs < D
 
+    pos = tl.load(pos_ptr).to(tl.int64)
+    cos_len = tl.cast(cos_table_len, tl.int64)
+    cos_pos = tl.minimum(tl.where(pos > 0, pos, 0), cos_len - 1)
+
     p_offs = tl.arange(0, HALF_BD)
     is_rope_pair = (p_offs >= NOPE_PAIRS) & (p_offs < (NOPE_PAIRS + HALF_ROPE))
     rope_idx = p_offs - NOPE_PAIRS
 
-    c_pair = tl.load(cos_ptr + b * sc_b + rope_idx, mask=is_rope_pair, other=1.0).to(tl.float32)
-    s_pair = tl.load(sin_ptr + b * ss_b + rope_idx, mask=is_rope_pair, other=0.0).to(tl.float32)
+    c_pair = tl.load(
+        cos_ptr + b * sc_b + cos_pos * sc_t + rope_idx, mask=is_rope_pair, other=1.0
+    ).to(tl.float32)
+    s_pair = tl.load(
+        sin_ptr + b * ss_b + cos_pos * ss_t + rope_idx, mask=is_rope_pair, other=0.0
+    ).to(tl.float32)
 
     # K RMSNorm + trailing interleaved RoPE (kept in registers for t == pos to avoid RAW hazards).
     k_ty = k_ptr.dtype.element_ty
@@ -89,7 +100,6 @@ def csa2_decode_attention_kernel(
     k_rot_cache = tl.reshape(tl.join(k_rot0, k_rot1), (BD,)).to(k_ty).to(cache_ty)
     k_cur_f = tl.where(d_mask, k_rot_cache.to(tl.float32), 0.0)
 
-    pos = tl.load(pos_ptr).to(tl.int64)
     max_len = tl.cast(max_cache_len, tl.int64)
     win = tl.cast(window_size, tl.int64)
     pos_valid = (pos >= 0) & (pos < max_len)

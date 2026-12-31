@@ -48,18 +48,20 @@ def validate_csa2_decode_attention_args(
     """Validates tensor ranks, dtypes, devices, shapes, and scalar parameters for vxpu::csa2_decode_attention.
 
     Expects pre-RoPE q [B, 1, H_q, D], pre-norm/pre-RoPE k [B, 1, D], kv_norm_weight [D],
-    cos and sin [1 or B, 1, D_rope // 2], kv_cache [B, max_cache_len, D], cache_pos [1],
-    attn_sink [H_q], positive finite scale, positive window_size, and non-negative finite eps.
+    cos and sin either pre-sliced ([D_rope // 2], [1, D_rope // 2], or [1 or B, 1, D_rope // 2])
+    or full tables ([max_seq_len, D_rope // 2] or [1 or B, max_seq_len, D_rope // 2]) indexed at
+    cache_pos, kv_cache [B, max_cache_len, D], scalar or single-element cache_pos, attn_sink [H_q],
+    positive finite scale, positive window_size, and non-negative finite eps.
     Returns (B, H_q, D, D_rope, max_cache_len).
     """
     if (
         q.ndim != 4
         or k.ndim != 3
         or kv_norm_weight.ndim != 1
-        or cos.ndim != 3
-        or sin.ndim != 3
+        or cos.ndim not in (1, 2, 3)
+        or sin.ndim != cos.ndim
         or kv_cache.ndim != 3
-        or cache_pos.ndim != 1
+        or cache_pos.ndim not in (0, 1, 2)
         or attn_sink.ndim != 1
     ):
         raise ValueError(
@@ -112,9 +114,12 @@ def validate_csa2_decode_attention_args(
             f"csa2_decode_attention: kv_norm_weight must have shape ({head_dim},), got {tuple(kv_norm_weight.shape)}"
         )
 
-    half_rope = cos.shape[2]
+    half_rope = cos.shape[-1]
     d_rope = 2 * half_rope
-    if cos.shape[0] not in (1, bsz) or cos.shape[1] != 1 or half_rope <= 0 or d_rope > head_dim:
+    cos_batch_ok = cos.ndim != 3 or cos.shape[0] in (1, bsz)
+    cos_table_len = 1 if cos.ndim == 1 else cos.shape[-2]
+    cos_table_ok = type(cos_table_len) is not int or cos_table_len > 0
+    if not cos_batch_ok or not cos_table_ok or half_rope <= 0 or d_rope > head_dim:
         raise ValueError(
             f"csa2_decode_attention: cos {tuple(cos.shape)} incompatible with B={bsz}, D={head_dim}"
         )
@@ -129,8 +134,10 @@ def validate_csa2_decode_attention_args(
             f"csa2_decode_attention: kv_cache must have shape ({bsz}, max_cache_len > 0, {head_dim}), "
             f"got {tuple(kv_cache.shape)}"
         )
-    if cache_pos.shape[0] != 1:
-        raise ValueError(f"csa2_decode_attention: cache_pos must have shape (1,), got {tuple(cache_pos.shape)}")
+    if any(dim != 1 for dim in cache_pos.shape):
+        raise ValueError(
+            f"csa2_decode_attention: cache_pos must be a scalar or single-element tensor, got {tuple(cache_pos.shape)}"
+        )
     if attn_sink.shape != (num_heads,):
         raise ValueError(
             f"csa2_decode_attention: attn_sink must have shape ({num_heads},), got {tuple(attn_sink.shape)}"
@@ -151,14 +158,14 @@ def validate_csa2_decode_attention_args(
 def active_bytes(args: tuple[Any, ...], out: Any) -> int:
     """Computes active HBM bytes read and written by vxpu::csa2_decode_attention.
 
-    Counts Q, K, kv_norm_weight, cos, sin, attn_sink, cache_pos, output, one KV
-    cache write when 0 <= pos < max_cache_len, and only the active sliding-window
-    KV rows rather than unused slots of the static cache.
+    Counts Q, K, kv_norm_weight, the active cos and sin rows, attn_sink, cache_pos,
+    output, one KV cache write when 0 <= pos < max_cache_len, and only the active
+    sliding-window KV rows rather than unused slots of the static cache.
     """
     q, k, kv_norm_weight, cos, sin, kv_cache, cache_pos, attn_sink, _scale, window_size = args[:10]
     bsz, _seq, num_heads, head_dim = (int(q.shape[0]), int(q.shape[1]), int(q.shape[2]), int(q.shape[3]))
     max_cache_len = int(kv_cache.shape[1])
-    pos = int(cache_pos[0].item())
+    pos = int(cache_pos.reshape(-1)[0].item())
     win = int(window_size)
     pos_valid = 0 <= pos < max_cache_len
     start_pos = max(0, pos - win + 1)
@@ -174,7 +181,9 @@ def active_bytes(args: tuple[Any, ...], out: Any) -> int:
     q_bytes = bsz * num_heads * head_dim * q.element_size()
     k_bytes = bsz * head_dim * k.element_size()
     w_bytes = kv_norm_weight.numel() * kv_norm_weight.element_size()
-    rope_bytes = cos.numel() * cos.element_size() + sin.numel() * sin.element_size()
+    rope_rows = int(cos.shape[0]) if cos.ndim == 3 else 1
+    rope_elems = rope_rows * int(cos.shape[-1])
+    rope_bytes = rope_elems * (cos.element_size() + sin.element_size())
     sink_bytes = attn_sink.numel() * attn_sink.element_size()
     pos_bytes = cache_pos.numel() * cache_pos.element_size()
     kv_bytes = bsz * kv_rows_touched * head_dim * kv_cache.element_size()
