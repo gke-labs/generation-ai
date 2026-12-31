@@ -17,18 +17,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import struct
 import tempfile
 import unittest
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from unittest import mock
 
 import grpc
 import torch
 
-from vxpu import stream_exec, worker_memory, worker_pb2, worker_pb2_grpc, worker_server
+from vxpu import stream_exec, testutil, worker_memory, worker_pb2, worker_pb2_grpc, worker_server
 
 _CLIENT_H0 = 1 << 63
 
@@ -1215,6 +1217,180 @@ class TestStreamExecCPP(unittest.TestCase):
         self.assertEqual(len(creates), 1)
         self.assertEqual(creates[0][0], _CLIENT_H0 + 2)
         self.assertTrue(torch.equal(creates[0][1], torch.full((4,), 3.0)))
+
+    def test_resolve_device_arg_remaps_matching_type_to_session_device(self) -> None:
+        """Verifies C++ device resolution remaps matching-type specs to session_device."""
+        ext = stream_exec.load()
+        assert ext is not None
+
+        # Multi-GPU TP rank 1 (session_device="cuda:1", thread current device=0, 4 GPUs).
+        self.assertEqual(ext.resolve_device_arg("", "cuda:1", True, 4, 0), "cuda:1")
+        self.assertEqual(ext.resolve_device_arg("cuda", "cuda:1", True, 4, 0), "cuda:1")
+        self.assertEqual(ext.resolve_device_arg("cuda:0", "cuda:1", True, 4, 0), "cuda:1")
+        self.assertEqual(ext.resolve_device_arg("cuda:2", "cuda:1", True, 4, 0), "cuda:1")
+        self.assertEqual(ext.resolve_device_arg("cpu", "cuda:1", True, 4, 0), "cpu")
+        self.assertEqual(ext.resolve_device_arg("cpu:0", "cuda:1", True, 4, 0), "cpu")
+        self.assertIsNone(ext.resolve_device_arg("cuda:4", "cuda:1", True, 4, 0))
+        self.assertIsNone(ext.resolve_device_arg("cuda:-1", "cuda:1", True, 4, 0))
+        self.assertIsNone(ext.resolve_device_arg("xla:0", "cuda:1", True, 4, 0))
+
+        # CPU session preserves explicit CUDA targets and remaps CPU specs to cpu.
+        self.assertEqual(ext.resolve_device_arg("", "cpu", True, 4, 2), "cpu")
+        self.assertEqual(ext.resolve_device_arg("cpu", "cpu", True, 4, 2), "cpu")
+        self.assertEqual(ext.resolve_device_arg("cpu:0", "cpu", True, 4, 2), "cpu")
+        self.assertEqual(ext.resolve_device_arg("cuda", "cpu", True, 4, 2), "cuda:2")
+        self.assertEqual(ext.resolve_device_arg("cuda:1", "cpu", True, 4, 2), "cuda:1")
+        self.assertIsNone(ext.resolve_device_arg("cuda:4", "cpu", True, 4, 2))
+
+        # Without CUDA available, CUDA specs return None so Python raises the exact error.
+        self.assertIsNone(ext.resolve_device_arg("cuda", "cpu", False, 0, -1))
+        self.assertIsNone(ext.resolve_device_arg("cuda:0", "cpu", False, 0, -1))
+        self.assertEqual(ext.resolve_device_arg("cpu", "cpu", False, 0, -1), "cpu")
+
+    def test_cuda_device_context_guards_session_device(self) -> None:
+        """Verifies worker_server._cuda_device_context guards CUDA sessions and no-ops on CPU."""
+        events: list[tuple[str, torch.device]] = []
+
+        @contextlib.contextmanager
+        def _fake_cuda_device(dev: torch.device) -> Generator[None]:
+            events.append(("enter", dev))
+            try:
+                yield
+            finally:
+                events.append(("exit", dev))
+
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "device_count", return_value=4),
+            mock.patch.object(torch.cuda, "device", side_effect=_fake_cuda_device),
+        ):
+            with worker_server._cuda_device_context(torch.device("cpu")):  # pyright: ignore[reportPrivateUsage]
+                pass
+            self.assertEqual(events, [])
+
+            target = torch.device("cuda", 1)
+            with worker_server._cuda_device_context(target):  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(events, [("enter", target)])
+            self.assertEqual(events, [("enter", target), ("exit", target)])
+
+            # Out-of-range index returns a no-op context.
+            events.clear()
+            with worker_server._cuda_device_context(torch.device("cuda", 4)):  # pyright: ignore[reportPrivateUsage]
+                pass
+            self.assertEqual(events, [])
+
+    @testutil.requires_cuda
+    def test_cuda_stream_remaps_device_args_to_session_device(self) -> None:
+        """Verifies CUDA TensorStreamRaw remaps cuda and cuda:0 args to session_device."""
+        target_idx = 1 if torch.cuda.device_count() >= 2 else 0
+        target_dev = torch.device("cuda", target_idx)
+        orig_device = torch.cuda.current_device()
+        torch.cuda.set_device(0)
+        try:
+            sid = self.stub.CreateSession(
+                worker_pb2.CreateSessionRequest(device=f"cuda:{target_idx}")
+            ).session_id
+            h_cuda = _CLIENT_H0 + 1
+            h_cuda0 = _CLIENT_H0 + 2
+            h_default = _CLIENT_H0 + 3
+            h_cpu = _CLIENT_H0 + 4
+            h_copy = _CLIENT_H0 + 5
+
+            replies = self._run_stream(
+                [
+                    worker_pb2.StreamRequest(open_stream=worker_pb2.StreamOpen(session_id=sid)),
+                    worker_pb2.StreamRequest(
+                        run_ops_batch=worker_pb2.StreamRunOpsBatch(
+                            ops=[
+                                worker_pb2.StreamRunOp(
+                                    op="aten.empty.memory_format",
+                                    args=[_arg_seq([_arg_int(4)])],
+                                    kwargs=[
+                                        _kw("dtype", _arg_dtype("float32")),
+                                        _kw("device", _arg_device("cuda")),
+                                    ],
+                                    output_handles=[h_cuda],
+                                ),
+                                worker_pb2.StreamRunOp(
+                                    op="aten.empty.memory_format",
+                                    args=[_arg_seq([_arg_int(4)])],
+                                    kwargs=[
+                                        _kw("dtype", _arg_dtype("float32")),
+                                        _kw("device", _arg_device("cuda:0")),
+                                    ],
+                                    output_handles=[h_cuda0],
+                                ),
+                                worker_pb2.StreamRunOp(
+                                    op="aten.empty.memory_format",
+                                    args=[_arg_seq([_arg_int(4)])],
+                                    kwargs=[
+                                        _kw("dtype", _arg_dtype("float32")),
+                                        _kw("device", _arg_device("")),
+                                    ],
+                                    output_handles=[h_default],
+                                ),
+                                worker_pb2.StreamRunOp(
+                                    op="aten.empty.memory_format",
+                                    args=[_arg_seq([_arg_int(4)])],
+                                    kwargs=[
+                                        _kw("dtype", _arg_dtype("float32")),
+                                        _kw("device", _arg_device("cpu")),
+                                    ],
+                                    output_handles=[h_cpu],
+                                ),
+                                worker_pb2.StreamRunOp(
+                                    op="aten._to_copy.default",
+                                    args=[_arg_h(h_cpu)],
+                                    kwargs=[_kw("device", _arg_device("cuda:0"))],
+                                    output_handles=[h_copy],
+                                ),
+                            ]
+                        )
+                    ),
+                    worker_pb2.StreamRequest(sync=worker_pb2.StreamSync(request_id=1)),
+                ]
+            )
+            self.assertEqual(replies[0].WhichOneof("frame"), "open_ack")
+            self.assertEqual(replies[1].WhichOneof("frame"), "sync_reply")
+
+            session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
+            with session.lock:
+                session.flush_fast_table()
+                for h in (h_cuda, h_cuda0, h_default, h_copy):
+                    self.assertEqual(session.get_tensor_entry(h).tensor.device, target_dev)
+                self.assertEqual(
+                    session.get_tensor_entry(h_cpu).tensor.device, torch.device("cpu")
+                )
+
+            # Verify direct C++ execution guards and restores the calling thread's CUDA device.
+            ext = stream_exec.load()
+            assert ext is not None
+            tbl = ext.SessionHandleTable(f"cuda:{target_idx}")
+            ops = ext.StreamOpTable()
+            ops.intern(1, "aten.empty.memory_format")
+            frame = worker_pb2.StreamRequest(
+                run_ops_batch=worker_pb2.StreamRunOpsBatch(
+                    ops=[
+                        worker_pb2.StreamRunOp(
+                            op_id=1,
+                            args=[_arg_seq([_arg_int(4)])],
+                            kwargs=[
+                                _kw("dtype", _arg_dtype("float32")),
+                                _kw("device", _arg_device("cuda:0")),
+                            ],
+                            output_handles=[_CLIENT_H0 + 10],
+                        )
+                    ]
+                )
+            ).SerializeToString()
+            res = ext.execute_stream_frame(tbl, ops, frame)
+            self.assertEqual(res.status, stream_exec.STATUS_OK)
+            self.assertEqual(torch.cuda.current_device(), 0)
+            _, creates = tbl.take_pending_changes()
+            self.assertEqual(len(creates), 1)
+            self.assertEqual(creates[0][1].device, target_dev)
+        finally:
+            torch.cuda.set_device(orig_device)
 
 
 if __name__ == "__main__":
