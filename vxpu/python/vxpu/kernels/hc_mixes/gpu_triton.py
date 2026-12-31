@@ -78,13 +78,19 @@ def select_proj_config(
         return bn, bk, 1, num_warps, num_stages, single_tile
 
     if rows <= 2 and k_dim >= 2048:
-        # Small-batch decode: scale split-K with SM count and prefer exact single-tile splits
-        # (e.g. 480 CTAs on 58-SM L4, 960 CTAs on 188-SM Blackwell) for 128-bit streaming loads
-        # without a K-loop or wave-tail imbalance.
+        # Small-batch decode: prefer exact single-tile splits without a K-loop.
+        # On wide-SM GPUs (>= 128 SMs, e.g. Blackwell), BK=2048 (SPLIT_K=10, 240 CTAs
+        # for K=20480) keeps proj_norm near the HBM floor while cutting partials by 4x
+        # so reduce_sinkhorn_4 can unroll coalesced loads with zero 2D reduction.
         bn = 1
         n_tiles = mix_hc
-        target_ctas = max(256, 4 * sm_count)
-        for bk, warps in ((1024, 4), (512, 2), (256, 1)):
+        if sm_count >= 128:
+            target_ctas = max(240, sm_count)
+            candidates: tuple[tuple[int, int], ...] = ((2048, 4), (1024, 4), (512, 2), (256, 1))
+        else:
+            target_ctas = max(256, 4 * sm_count)
+            candidates = ((1024, 4), (512, 2), (256, 1))
+        for bk, warps in candidates:
             if k_dim % bk == 0:
                 sk = k_dim // bk
                 if 1 <= sk <= 64 and rows * n_tiles * sk >= target_ctas:
@@ -96,6 +102,18 @@ def select_proj_config(
         k_chunk = (((k_dim + split_k - 1) // split_k + bk - 1) // bk) * bk
         single_tile = (k_chunk == bk) and (split_k * bk == k_dim)
         return bn, bk, split_k, 2, (1 if single_tile else 2), single_tile
+
+    if rows <= 8 and k_dim >= 2048 and sm_count >= 128:
+        # Speculative verify (e.g. rows=4..8) on wide-SM GPUs: use exact single-tile
+        # BN=1 splits so every CTA streams weights in one pass and keeps SPLIT_K <= 20.
+        bn = 1
+        n_tiles = mix_hc
+        target_ctas = max(480, 4 * sm_count)
+        for bk, warps in ((1024, 4), (2048, 4), (512, 2)):
+            if k_dim % bk == 0:
+                sk = k_dim // bk
+                if 1 <= sk <= 20 and rows * n_tiles * sk >= target_ctas:
+                    return bn, bk, sk, warps, 1, True
 
     bn = 4 if mix_hc >= 16 else (2 if mix_hc >= 4 else 1)
     n_tiles = (mix_hc + bn - 1) // bn
@@ -160,8 +178,14 @@ def _run_hc_mixes(
     sk_pad = next_pow2(split_k, minimum=1)
     inv_k = 1.0 / float(k_dim)
 
-    partial_mixes = torch.empty((rows, split_k, mix_hc), dtype=torch.float32, device=x.device)
-    partial_sq = torch.empty((rows, split_k), dtype=torch.float32, device=x.device)
+    packed_sq = hc == 4
+    pm_stride = 32 if packed_sq else mix_hc
+    partial_mixes = torch.empty((rows, split_k, pm_stride), dtype=torch.float32, device=x.device)
+    partial_sq = (
+        partial_mixes
+        if packed_sq
+        else torch.empty((rows, split_k), dtype=torch.float32, device=x.device)
+    )
 
     proj_kern: Any = wrap_triton(_proj_norm_kernel, traced=traced)
 
@@ -175,6 +199,8 @@ def _run_hc_mixes(
             mix_hc,
             k_chunk,
             SPLIT_K=split_k,
+            PM_STRIDE=pm_stride,
+            PACKED_SQ=packed_sq,
             BN=bn,
             BK=bk,
             EVEN_K=even_k,
@@ -187,7 +213,6 @@ def _run_hc_mixes(
             reduce4_kern: Any = wrap_triton(_reduce_sinkhorn_4_kernel, traced=traced)
             reduce4_kern[(rows,)](
                 partial_mixes,
-                partial_sq,
                 sc,
                 base,
                 pre,
@@ -197,7 +222,6 @@ def _run_hc_mixes(
                 float(norm_eps),
                 float(hc_eps),
                 SPLIT_K=split_k,
-                SK_PAD=sk_pad,
                 ITERS=int(hc_sinkhorn_iters),
                 num_warps=1,
             )

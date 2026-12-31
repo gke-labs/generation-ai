@@ -158,10 +158,15 @@ class HCMixesTest(unittest.TestCase):
             hc_mixes_triton.select_proj_config(1, 24, 20480, sm_count=58),
             (1, 1024, 20, 4, 1, True),
         )
-        # 188-SM Blackwell b=1 decode: 40 exact single-tile splits of BK=512 (960 CTAs).
+        # 188-SM Blackwell b=1 decode: 10 exact single-tile splits of BK=2048 (240 CTAs).
         self.assertEqual(
             hc_mixes_triton.select_proj_config(1, 24, 20480, sm_count=188),
-            (1, 512, 40, 2, 1, True),
+            (1, 2048, 10, 4, 1, True),
+        )
+        # 188-SM Blackwell b=4 speculative verify: 20 exact single-tile splits of BK=1024.
+        self.assertEqual(
+            hc_mixes_triton.select_proj_config(4, 24, 20480, sm_count=188),
+            (1, 1024, 20, 4, 1, True),
         )
         # Unaligned k_dim falls back cleanly to multi-tile split-K.
         bn, bk, sk, warps, stages, single_tile = hc_mixes_triton.select_proj_config(
@@ -188,6 +193,7 @@ class HCMixesCudaTest(unittest.TestCase):
             ("1x1x4x5120", 30, 1e-20, 1e-6),
             ("1x1x4x5120", 20, 0.0, 0.0),
             ("1x1x4x750", 20, 1e-20, 1e-6),
+            ("1x4x4x5120", 20, 1e-20, 1e-6),
             ("2x3x4x5120", 20, 1e-20, 1e-6),
             ("4x8x4x256", 20, 1e-20, 1e-6),
             ("1x1x1x64", 5, 1e-6, 1e-6),
@@ -226,9 +232,9 @@ class HCMixesCudaTest(unittest.TestCase):
         for g, w in zip(got_nc, want_nc):
             torch.testing.assert_close(g, w, atol=1e-4, rtol=1e-4)
 
-        # Verify the SPLIT_K > 32 chunked reduction path (k_dim=40960 -> split_k=40) and
-        # dual-potential Sinkhorn stability under large logit magnitudes.
-        args_hi = mixes_mod.inputs("1x1x4x10240 bfloat16", "cuda", seed=43)
+        # Verify the SPLIT_K > 20 chunked reduction path (k_dim=65536 -> split_k=32 on
+        # Blackwell, 64 on L4) and dual-potential Sinkhorn stability under large logit magnitudes.
+        args_hi = mixes_mod.inputs("1x1x4x16384 bfloat16", "cuda", seed=43)
         x_hi, fn_hi, sc_hi, bs_hi, it_hi, ne_hi, he_hi = args_hi
         sc_hi = sc_hi * 50.0
         bs_hi = bs_hi * 50.0
