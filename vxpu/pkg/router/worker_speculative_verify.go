@@ -490,7 +490,7 @@ func widenOpForVerify(
 		return widenBF16MatvecOp(op, remapped, symShapes, origOutMetas[0])
 	case fp4IndexedMatvecWorkerOp, fp4IndexedMatvecSwiGLUWorkerOp:
 		return widenFP4IndexedMatvecOp(op, remapped, symShapes, origOutMetas[0])
-	case hcMixesWorkerOp, hcPreRMSNormWorkerOp, hcPostResidualWorkerOp, hcPostPreRMSNormWorkerOp:
+	case hcMixesWorkerOp, hcPreRMSNormWorkerOp, hcPostResidualWorkerOp, hcPostPreRMSNormWorkerOp, tpAllReduceHCPostPreRMSNormWorkerOp:
 		return widenHCOp(op, remapped, symShapes, origOutMetas)
 	case moeRouterTopKWorkerOp:
 		return widenMoERouterTopKOp(op, remapped, symShapes, origOutMetas)
@@ -842,8 +842,12 @@ func widenHCOp(op, remapped *pb.FunctionOp, symShapes map[uint32]symShape, origO
 			return nil, nil, false
 		}
 		return remapped, []symShape{slices.Clone(syms[1])}, true
-	case hcPostPreRMSNormWorkerOp:
-		b, ok := bindOp(op, hcPostPreRMSNormWorkerOp, 2, "y", "residual", "post", "comb", "pre_mix", "weight", "eps")
+	case hcPostPreRMSNormWorkerOp, tpAllReduceHCPostPreRMSNormWorkerOp:
+		postParam, combParam := "post", "comb"
+		if op.GetOp() == tpAllReduceHCPostPreRMSNormWorkerOp {
+			postParam, combParam = "post_mix", "comb_mix"
+		}
+		b, ok := bindOp(op, op.GetOp(), 2, "y", "residual", postParam, combParam, "pre_mix", "weight", "eps")
 		if !ok || len(origOutMetas) != 2 {
 			return nil, nil, false
 		}
