@@ -763,3 +763,245 @@ def fp4_indexed_matvec_kernel(
         tl.store(y_ptr + p * n64 + n_offs, out.to(y_ptr.dtype.element_ty))
     else:
         tl.store(y_ptr + p * n64 + n_offs, out.to(y_ptr.dtype.element_ty), mask=n_mask)
+
+
+@triton.jit
+def _weighted_sum_u32_step(
+    x_base,
+    w_base,
+    s_base,
+    t_offs,
+    s0_offs,
+    wu_offs,
+    x_lo_offs,
+    x_hi_offs,
+    k_start,
+    k_chunks,
+    num_blocks,
+    BLOCK_SIZE: tl.constexpr,
+    V_ELEMS: tl.constexpr,
+    IS_E8M0: tl.constexpr,
+    MASKED: tl.constexpr,
+):
+    """Loads one K tile of weights, scales, and bf16 activations and returns per-lane scaled sums."""
+    w_o = (k_start // 8) + wu_offs
+    s_o = (k_start // BLOCK_SIZE) + s0_offs
+    x_o = k_start // 4
+    if MASKED:
+        w_m = ((k_start // V_ELEMS) + t_offs < k_chunks)[:, None]
+        s_m = s_o < num_blocks
+        w = tl.load(w_base + w_o, mask=w_m, other=0, eviction_policy="evict_first")
+        s = tl.load(s_base + s_o, mask=s_m, other=0, eviction_policy="evict_first")
+        x_lo = tl.load(x_base + x_o + x_lo_offs, mask=w_m, other=0, eviction_policy="evict_last")
+        x_hi = tl.load(x_base + x_o + x_hi_offs, mask=w_m, other=0, eviction_policy="evict_last")
+    else:
+        w = tl.load(w_base + w_o, eviction_policy="evict_first")
+        s = tl.load(s_base + s_o, eviction_policy="evict_first")
+        x_lo = tl.load(x_base + x_o + x_lo_offs, eviction_policy="evict_last")
+        x_hi = tl.load(x_base + x_o + x_hi_offs, eviction_policy="evict_last")
+    return _decode_scale(s, IS_E8M0) * tl.sum(_u32_dot8_bf16(w, x_lo, x_hi), axis=1)
+
+
+@triton.jit
+def fp4_indexed_matvec_weighted_sum_u32_kernel(
+    x_i64_ptr,
+    w_i32_ptr,
+    s_ptr,
+    idx_ptr,
+    wt_ptr,
+    res_ptr,
+    y_ptr,
+    E,
+    N,
+    K,
+    num_blocks,
+    top_k,
+    stride_xm_i64,
+    stride_xr_i64,
+    stride_we_i32,
+    stride_wn_i32,
+    stride_se,
+    stride_sn,
+    stride_rm,
+    BLOCK_SIZE: tl.constexpr,
+    T: tl.constexpr,
+    V_U32: tl.constexpr,
+    IS_E8M0: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    SINGLE_TILE: tl.constexpr,
+    ALIGN4: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
+):
+    """Zero-barrier packed u32 BF16 kernel computing weighted sum over all top_k experts per CTA."""
+    V_ELEMS: tl.constexpr = V_U32 * 8
+    BK: tl.constexpr = T * V_ELEMS
+    T_PER_S: tl.constexpr = BLOCK_SIZE // V_ELEMS
+
+    pid = tl.program_id(0).to(tl.int64)
+    n64 = tl.cast(N, tl.int64)
+    n_idx = pid % n64
+    m_idx = pid // n64
+
+    t_offs = tl.arange(0, T)
+    s0_offs = t_offs // T_PER_S
+    wu_offs = t_offs[:, None] * V_U32 + tl.arange(0, V_U32)[None, :]
+    x_lo_offs = wu_offs * 2
+    x_hi_offs = wu_offs * 2 + 1
+    k_chunks = K // V_ELEMS
+    k_full_end = (K // BK) * BK
+
+    xm_base = x_i64_ptr + m_idx * tl.cast(stride_xm_i64, tl.int64)
+    xr64 = tl.cast(stride_xr_i64, tl.int64)
+    sn64 = tl.cast(stride_sn, tl.int64)
+    se64 = tl.cast(stride_se, tl.int64)
+    idx_base = idx_ptr + m_idx * top_k
+    wt_base = wt_ptr + m_idx * top_k
+    if ALIGN4:
+        we4 = tl.cast(stride_we_i32, tl.int64) >> 2
+        wn4 = tl.cast(stride_wn_i32, tl.int64) >> 2
+    else:
+        we64 = tl.cast(stride_we_i32, tl.int64)
+        wn64 = tl.cast(stride_wn_i32, tl.int64)
+
+    acc = tl.zeros((T,), dtype=tl.float32)
+    for r_idx in range(top_k):
+        e = tl.load(idx_base + r_idx).to(tl.int64)
+        e = tl.minimum(tl.maximum(e, 0), E - 1)
+        wt = tl.load(wt_base + r_idx).to(tl.float32)
+
+        x_base = xm_base + r_idx * xr64
+        if ALIGN4:
+            w_base = w_i32_ptr + (e * we4 + n_idx * wn4) * 4
+        else:
+            w_base = w_i32_ptr + e * we64 + n_idx * wn64
+        s_base = s_ptr + e * se64 + n_idx * sn64
+
+        if SINGLE_TILE:
+            acc += wt * _weighted_sum_u32_step(
+                x_base, w_base, s_base,
+                t_offs, s0_offs, wu_offs, x_lo_offs, x_hi_offs,
+                0, k_chunks, num_blocks, BLOCK_SIZE, V_ELEMS, IS_E8M0, not EVEN_K,
+            )
+        else:
+            for k_start in range(0, K if EVEN_K else k_full_end, BK):
+                acc += wt * _weighted_sum_u32_step(
+                    x_base, w_base, s_base,
+                    t_offs, s0_offs, wu_offs, x_lo_offs, x_hi_offs,
+                    k_start, k_chunks, num_blocks, BLOCK_SIZE, V_ELEMS, IS_E8M0, False,
+                )
+            if not EVEN_K:
+                acc += wt * _weighted_sum_u32_step(
+                    x_base, w_base, s_base,
+                    t_offs, s0_offs, wu_offs, x_lo_offs, x_hi_offs,
+                    k_full_end, k_chunks, num_blocks, BLOCK_SIZE, V_ELEMS, IS_E8M0, True,
+                )
+
+    out = tl.sum(acc, axis=0)
+    if HAS_RESIDUAL:
+        out += tl.load(res_ptr + m_idx * tl.cast(stride_rm, tl.int64) + n_idx).to(tl.float32)
+    tl.store(y_ptr + m_idx * n64 + n_idx, out.to(y_ptr.dtype.element_ty))
+
+
+@triton.jit
+def fp4_indexed_matvec_weighted_sum_kernel(
+    x_ptr,
+    w_ptr,
+    s_ptr,
+    idx_ptr,
+    wt_ptr,
+    res_ptr,
+    y_ptr,
+    E,
+    N,
+    K,
+    num_blocks,
+    top_k,
+    stride_xm,
+    stride_xr,
+    stride_we,
+    stride_wn,
+    stride_se,
+    stride_sn,
+    stride_rm,
+    BLOCK_SIZE: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    IS_E8M0: tl.constexpr,
+    SCALE_MODE: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    EVEN_N: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
+):
+    """General Triton weighted-sum kernel supporting float16, arbitrary block_size, and unaligned K."""
+    pid = tl.program_id(0).to(tl.int64)
+    n64 = tl.cast(N, tl.int64)
+    n_blocks = (n64 + BN - 1) // BN
+    nb = pid % n_blocks
+    m_idx = pid // n_blocks
+
+    n_offs = nb * BN + tl.arange(0, BN).to(tl.int64)
+    n_mask = n_offs < n64
+    k_half = K // 2
+
+    xm_base = x_ptr + m_idx * tl.cast(stride_xm, tl.int64)
+    xr64 = tl.cast(stride_xr, tl.int64)
+    we64 = tl.cast(stride_we, tl.int64)
+    wn64 = tl.cast(stride_wn, tl.int64)
+    se64 = tl.cast(stride_se, tl.int64)
+    sn64 = tl.cast(stride_sn, tl.int64)
+    idx_base = idx_ptr + m_idx * top_k
+    wt_base = wt_ptr + m_idx * top_k
+
+    out = tl.zeros((BN,), dtype=tl.float32)
+    for r_idx in range(top_k):
+        e = tl.load(idx_base + r_idx).to(tl.int64)
+        e = tl.minimum(tl.maximum(e, 0), E - 1)
+        wt = tl.load(wt_base + r_idx).to(tl.float32)
+
+        x_base = xm_base + r_idx * xr64
+        w_base = w_ptr + e * we64 + n_offs[:, None] * wn64
+        s_base = s_ptr + e * se64 + n_offs[:, None] * sn64
+
+        if SCALE_MODE == 0:
+            BLOCKS_PER_BK: tl.constexpr = BK // BLOCK_SIZE
+            acc_s = tl.zeros((BN, BLOCKS_PER_BK), dtype=tl.float32)
+            for k_start in range(0, K, BK):
+                x_lo, x_hi = _load_x_pair(x_base, k_start, K, BK, EVEN_K)
+                acc_s += _mode0_dot(
+                    w_base, s_base, n_mask, k_start, k_half, num_blocks, x_lo, x_hi,
+                    BLOCK_SIZE, BN, BK, IS_E8M0, EVEN_K, EVEN_N,
+                )
+            out += wt * tl.sum(acc_s, axis=1)
+        else:
+            BK_HALF: tl.constexpr = BK // 2
+            kb_range = tl.arange(0, BK_HALF)
+            e_out = tl.zeros((BN,), dtype=tl.float32)
+            for k_start in range(0, K, BK):
+                x_lo, x_hi = _load_x_pair(x_base, k_start, K, BK, False)
+                w_lo, w_hi = _load_w_f32(w_base, n_mask, k_start, k_half, BK, False, False)
+                kb_offs = (k_start // 2) + kb_range
+                w_mask = n_mask[:, None] & (kb_offs[None, :] < k_half)
+                ks_lo = (2 * kb_offs) // BLOCK_SIZE
+                ks_hi = (2 * kb_offs + 1) // BLOCK_SIZE
+                s_lo = _decode_scale(
+                    tl.load(s_base + ks_lo[None, :], mask=w_mask & (ks_lo[None, :] < num_blocks), other=0),
+                    IS_E8M0,
+                )
+                s_hi = _decode_scale(
+                    tl.load(s_base + ks_hi[None, :], mask=w_mask & (ks_hi[None, :] < num_blocks), other=0),
+                    IS_E8M0,
+                )
+                e_out += tl.sum((w_lo * s_lo) * x_lo[None, :] + (w_hi * s_hi) * x_hi[None, :], axis=1)
+            out += wt * e_out
+
+    if HAS_RESIDUAL:
+        res_base = res_ptr + m_idx * tl.cast(stride_rm, tl.int64) + n_offs
+        if EVEN_N:
+            out += tl.load(res_base).to(tl.float32)
+        else:
+            out += tl.load(res_base, mask=n_mask, other=0.0).to(tl.float32)
+
+    if EVEN_N:
+        tl.store(y_ptr + m_idx * n64 + n_offs, out.to(y_ptr.dtype.element_ty))
+    else:
+        tl.store(y_ptr + m_idx * n64 + n_offs, out.to(y_ptr.dtype.element_ty), mask=n_mask)

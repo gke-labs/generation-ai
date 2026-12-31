@@ -13,9 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fused Triton CUDA variants (gpu_triton) of vxpu::fp4_indexed_matvec(_swiglu)."""
+"""Fused Triton CUDA variants (gpu_triton) of vxpu::fp4_indexed_matvec(_swiglu/_weighted_sum)."""
 
-from typing import Any, cast
+from typing import Any, Optional, cast
 
 import torch
 
@@ -30,17 +30,23 @@ from .._triton_util import (
     require_cuda_triton,
     wrap_triton,
 )
-from . import validate_fp4_indexed_matvec_args, validate_fp4_indexed_matvec_swiglu_args
+from . import (
+    validate_fp4_indexed_matvec_args,
+    validate_fp4_indexed_matvec_swiglu_args,
+    validate_fp4_indexed_matvec_weighted_sum_args,
+)
 
 _MIN_U32_CAPABILITY: tuple[int, int] = (8, 0)
 _MIN_WIDE_SM_COUNT: int = 100
 _DEVICE_INFO: dict[int | None, tuple[int, bool]] = {}
 
-_swiglu_u32_kernel, _u32_kernel, _kernel = load_triton_kernels(
+_swiglu_u32_kernel, _u32_kernel, _kernel, _ws_u32_kernel, _ws_kernel = load_triton_kernels(
     __package__,
     "fp4_indexed_matvec_swiglu_u32_kernel",
     "fp4_indexed_matvec_u32_kernel",
     "fp4_indexed_matvec_kernel",
+    "fp4_indexed_matvec_weighted_sum_u32_kernel",
+    "fp4_indexed_matvec_weighted_sum_kernel",
 )
 
 
@@ -380,4 +386,214 @@ def gpu_triton_swiglu(
         )
     return _run_fp4_indexed_matvec(
         x, packed_weight, scale, expert_indices, True, swiglu_limit, traced=False
+    )
+
+
+def select_weighted_sum_vec_tiles(K: int, block_size: int) -> tuple[int, int, int, bool] | None:
+    """Selects (T, V_U32, num_warps, single_tile) for zero-barrier BF16 weighted sum.
+
+    Uses 128-bit weight loads (V_U32=4, BK=2048) for K > 1024 when K and block_size are
+    multiples of 32, eliminating the K-loop on K <= 2048 (such as DeepSeek-V4.1-Flash
+    down_proj K=1152). Returns None when K or block_size is not 16-aligned or does not
+    divide the tile width.
+    """
+    if K < 16 or K % 16 != 0 or block_size < 16 or block_size % 16 != 0:
+        return None
+    if K <= 512:
+        t_size = next_pow2(K // 16, minimum=16)
+        bk = t_size * 16
+        if bk % block_size != 0:
+            return None
+        return t_size, 2, 1, True
+    if K > 1024 and K % 32 == 0 and block_size >= 32 and block_size % 32 == 0 and 2048 % block_size == 0:
+        return 64, 4, 2, K <= 2048
+    if 1024 % block_size != 0:
+        return None
+    return 64, 2, 2, K <= 1024
+
+
+def _run_fp4_indexed_matvec_weighted_sum(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+    expert_weights: torch.Tensor,
+    residual: Optional[torch.Tensor] = None,
+    *,
+    traced: bool = False,
+) -> torch.Tensor:
+    """Validates inputs and runs FP4 indexed matvec weighted sum on CUDA in one launch."""
+    require_cuda_triton(x, _ws_kernel)
+    E, N, K, num_blocks, top_k = validate_fp4_indexed_matvec_weighted_sum_args(
+        x, packed_weight, scale, expert_indices, expert_weights, residual
+    )
+    m = expert_indices.shape[0]
+    y = torch.empty((m, N), dtype=x.dtype, device=x.device)
+    if type(m) is int and m == 0:
+        return y
+
+    x3 = x.unsqueeze(0) if x.ndim == 2 else (x if x.ndim == 3 else x.reshape(m, top_k, K))
+    x_c = x3 if x3.is_contiguous() else x3.contiguous()
+    w_u8 = packed_weight if packed_weight.dtype == torch.uint8 else packed_weight.view(torch.uint8)
+    w_c = w_u8 if w_u8.stride(2) == 1 else w_u8.contiguous()
+
+    is_e8m0 = scale.dtype == torch.float8_e8m0fnu
+    s_raw = scale.view(torch.uint8) if is_e8m0 else scale
+    s_c = s_raw if s_raw.stride(2) == 1 else s_raw.contiguous()
+
+    idx_c = expert_indices if expert_indices.is_contiguous() else expert_indices.contiguous()
+    wt_c = expert_weights if expert_weights.is_contiguous() else expert_weights.contiguous()
+    has_residual = residual is not None
+    if residual is not None:
+        res_c = residual if residual.stride(1) == 1 else residual.contiguous()
+        stride_rm = res_c.stride(0)
+        res_arg = res_c
+    else:
+        stride_rm = 0
+        # Pass a read-only input tensor as dummy pointer when HAS_RESIDUAL is False so
+        # wrap_triton never sees None or an aliased output buffer.
+        res_arg = x_c
+
+    stride_xm = x_c.stride(0)
+    stride_xr = x_c.stride(1)
+    block_size = K // num_blocks
+    _, supports_u32 = _cuda_device_info(x.device)
+    w_u32_aligned = (
+        supports_u32
+        and w_c.stride(1) % 4 == 0
+        and w_c.stride(0) % 4 == 0
+        and w_c.storage_offset() % 4 == 0
+    )
+    if (
+        w_u32_aligned
+        and _ws_u32_kernel is not None
+        and x_c.dtype == torch.bfloat16
+        and x_c.storage_offset() % 4 == 0
+        and stride_xm % 4 == 0
+        and stride_xr % 4 == 0
+    ):
+        vec_cfg = select_weighted_sum_vec_tiles(K, block_size)
+        if vec_cfg is not None:
+            t_size, v_u32, vec_warps, single_tile = vec_cfg
+            vec_bk = t_size * v_u32 * 8
+            x_i64 = x_c.view(torch.int64)
+            w_i32 = w_c.view(torch.int32)
+            align4 = w_i32.stride(1) % 4 == 0 and w_i32.stride(0) % 4 == 0
+            kern: Any = wrap_triton(_ws_u32_kernel, traced=traced)
+            with launch_device_context(x.device, traced=traced):
+                kern[(N * m,)](
+                    x_i64,
+                    w_i32,
+                    s_c,
+                    idx_c,
+                    wt_c,
+                    res_arg,
+                    y,
+                    E,
+                    N,
+                    K,
+                    num_blocks,
+                    top_k,
+                    stride_xm // 4,
+                    stride_xr // 4,
+                    w_i32.stride(0),
+                    w_i32.stride(1),
+                    s_c.stride(0),
+                    s_c.stride(1),
+                    stride_rm,
+                    BLOCK_SIZE=block_size,
+                    T=t_size,
+                    V_U32=v_u32,
+                    IS_E8M0=is_e8m0,
+                    EVEN_K=(K % vec_bk == 0),
+                    SINGLE_TILE=single_tile,
+                    ALIGN4=align4,
+                    HAS_RESIDUAL=has_residual,
+                    num_warps=vec_warps,
+                    num_stages=1,
+                )
+            return y
+
+    bk = min(512, next_pow2(K, minimum=16))
+    scale_mode = 0 if (bk % block_size == 0 and block_size % 2 == 0) else 2
+    bn = 8
+    num_warps = 4 if bk >= 128 else 2
+    n_blocks = (N + bn - 1) // bn
+    kern = wrap_triton(_ws_kernel, traced=traced)
+    with launch_device_context(x.device, traced=traced):
+        kern[(n_blocks * m,)](
+            x_c,
+            w_c,
+            s_c,
+            idx_c,
+            wt_c,
+            res_arg,
+            y,
+            E,
+            N,
+            K,
+            num_blocks,
+            top_k,
+            stride_xm,
+            stride_xr,
+            w_c.stride(0),
+            w_c.stride(1),
+            s_c.stride(0),
+            s_c.stride(1),
+            stride_rm,
+            BLOCK_SIZE=block_size,
+            BN=bn,
+            BK=bk,
+            IS_E8M0=is_e8m0,
+            SCALE_MODE=scale_mode,
+            EVEN_K=(K % bk == 0),
+            EVEN_N=(N % bn == 0),
+            HAS_RESIDUAL=has_residual,
+            num_warps=num_warps,
+            num_stages=2,
+        )
+    return y
+
+
+@register_triton_op("vxpu_triton::fp4_indexed_matvec_weighted_sum")
+def _fp4_indexed_matvec_weighted_sum_triton_op(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+    expert_weights: torch.Tensor,
+    residual: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    return _run_fp4_indexed_matvec_weighted_sum(
+        x, packed_weight, scale, expert_indices, expert_weights, residual, traced=True
+    )
+
+
+@plan.implementation(
+    "vxpu::fp4_indexed_matvec_weighted_sum",
+    "gpu_triton",
+    when="fused Triton CUDA FP4 E2M1 indexed matvec weighted sum with optional residual add",
+    applies=make_triton_applies(_ws_u32_kernel, _ws_kernel),
+)
+def gpu_triton_weighted_sum(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+    expert_weights: torch.Tensor,
+    residual: Optional[torch.Tensor] = None,
+    *,
+    tk: Any = None,
+) -> torch.Tensor:
+    """Computes weighted sum across active FP4 experts plus optional residual on CUDA in one launch."""
+    if tk is not None:
+        op_ns: Any = getattr(torch.ops, "vxpu_triton")
+        return cast(
+            torch.Tensor,
+            op_ns.fp4_indexed_matvec_weighted_sum(
+                x, packed_weight, scale, expert_indices, expert_weights, residual
+            ),
+        )
+    return _run_fp4_indexed_matvec_weighted_sum(
+        x, packed_weight, scale, expert_indices, expert_weights, residual, traced=False
     )

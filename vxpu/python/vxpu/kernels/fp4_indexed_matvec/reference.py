@@ -13,16 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Custom ops, selection contexts, fakes, and references for vxpu::fp4_indexed_matvec(_swiglu)."""
+"""Custom ops, selection contexts, fakes, and references for vxpu::fp4_indexed_matvec(_swiglu/_weighted_sum)."""
 
-from typing import Any, cast
+from typing import Any, Optional, cast
 
 import torch
 import torch.nn.functional as F
 from torch._subclasses.fake_tensor import is_fake
 
 from ... import ops, plan
-from . import validate_fp4_indexed_matvec_args, validate_fp4_indexed_matvec_swiglu_args
+from . import (
+    validate_fp4_indexed_matvec_args,
+    validate_fp4_indexed_matvec_swiglu_args,
+    validate_fp4_indexed_matvec_weighted_sum_args,
+)
 
 # Decode batches on host CPU slice active experts directly out of the packed bank
 # without allocating a gathered [M * top_k, N, K // 2] weight copy.
@@ -285,3 +289,159 @@ def _fp4_indexed_matvec_swiglu_fake(
         x, packed_weight, scale, expert_indices, swiglu_limit
     )
     return x.new_empty((x.shape[0], top_k, N))
+
+
+def _eval_fp4_indexed_matvec_weighted_sum(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+    expert_weights: torch.Tensor,
+    residual: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Computes float32-accumulated weighted expert sum plus optional residual for FP4 weights."""
+    E, N, K, _, top_k = validate_fp4_indexed_matvec_weighted_sum_args(
+        x, packed_weight, scale, expert_indices, expert_weights, residual
+    )
+    m = expert_indices.shape[0]
+    if type(m) is int and m == 0:
+        return x.new_empty((0, N))
+    x3 = x.unsqueeze(0) if x.ndim == 2 else (x if x.ndim == 3 else x.reshape(m, top_k, K))
+
+    if _is_eager_cpu(x) and type(m) is int and m <= _CPU_SLICE_MAX_M:
+        idx_2d = expert_indices.to(torch.int64).clamp(0, E - 1)
+        wt_f32 = expert_weights.to(torch.float32)
+        x_f32 = x3.to(torch.float32)
+        out_f32 = (
+            residual.to(torch.float32).clone()
+            if residual is not None
+            else torch.zeros((m, N), dtype=torch.float32, device=x.device)
+        )
+        positions_by_expert: dict[int, list[tuple[int, int]]] = {}
+        for m_idx in range(m):
+            for r_idx in range(top_k):
+                expert_id = int(idx_2d[m_idx, r_idx].item())
+                positions_by_expert.setdefault(expert_id, []).append((m_idx, r_idx))
+        for expert_id, positions in positions_by_expert.items():
+            w_f32 = _unpack_fp4_f32(packed_weight[expert_id], scale[expert_id])
+            if len(positions) == 1:
+                m_idx, r_idx = positions[0]
+                out_f32[m_idx].add_(torch.mv(w_f32, x_f32[m_idx, r_idx]), alpha=float(wt_f32[m_idx, r_idx].item()))
+            else:
+                x_vecs = torch.stack([x_f32[m_idx, r_idx] for m_idx, r_idx in positions], dim=0)
+                y_vecs = torch.matmul(x_vecs, w_f32.t())
+                for pos_idx, (m_idx, r_idx) in enumerate(positions):
+                    out_f32[m_idx].add_(y_vecs[pos_idx], alpha=float(wt_f32[m_idx, r_idx].item()))
+        return out_f32.to(x.dtype)
+
+    idx = expert_indices.to(torch.int64).clamp(0, E - 1).reshape(-1)
+    w_f32 = _unpack_fp4_f32(
+        torch.index_select(packed_weight, 0, idx),
+        torch.index_select(scale, 0, idx),
+    )
+    x_flat = x3.reshape(-1, K).to(torch.float32)
+    per_expert = torch.bmm(w_f32, x_flat.unsqueeze(-1)).squeeze(-1).reshape(m, top_k, N)
+    out_f32 = (per_expert * expert_weights.to(torch.float32).unsqueeze(-1)).sum(dim=1)
+    if residual is not None:
+        out_f32 = out_f32 + residual.to(torch.float32)
+    return out_f32.to(x.dtype)
+
+
+@ops.register_op(
+    "vxpu::fp4_indexed_matvec_weighted_sum", mutates_args=()
+)  # pure tensor work on every device: capturable
+def fp4_indexed_matvec_weighted_sum(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+    expert_weights: torch.Tensor,
+    residual: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Computes weighted sum across active FP4 E2M1 experts with optional residual add.
+
+    Computes sum_k(expert_weights[m, k] * fp4_matvec(x[m, k], W[expert_indices[m, k]])) + residual[m]
+    in float32 and casts to x.dtype. Accepts x as [M, top_k, K], [top_k, K] (M=1), or
+    [B, S, top_k, K] (M=B*S) in bfloat16 or float16, expert_indices and expert_weights as
+    [M, top_k], and optional residual [M, N]. Returns [M, N] in x.dtype.
+    """
+    _, N, _, _, _ = validate_fp4_indexed_matvec_weighted_sum_args(
+        x, packed_weight, scale, expert_indices, expert_weights, residual
+    )
+    if x.is_meta:
+        return x.new_empty((expert_indices.shape[0], N))
+    return cast(
+        torch.Tensor,
+        ops.select(
+            "vxpu::fp4_indexed_matvec_weighted_sum",
+            x,
+            packed_weight,
+            scale,
+            expert_indices,
+            expert_weights,
+            residual,
+        ).fn(x, packed_weight, scale, expert_indices, expert_weights, residual),
+    )
+
+
+@ops.register_context("vxpu::fp4_indexed_matvec_weighted_sum")
+def _fp4_indexed_matvec_weighted_sum_context(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+    expert_weights: torch.Tensor,
+    residual: Optional[torch.Tensor] = None,
+) -> tuple[str, str, dict[str, Any]]:
+    """Extracts device type, shape summary, and metadata for vxpu::fp4_indexed_matvec_weighted_sum."""
+    E, N, K, num_blocks, top_k = validate_fp4_indexed_matvec_weighted_sum_args(
+        x, packed_weight, scale, expert_indices, expert_weights, residual
+    )
+    block_size = K // num_blocks
+    m = expert_indices.shape[0]
+    ctx: dict[str, Any] = {
+        "E": E,
+        "N": N,
+        "K": K,
+        "top_k": top_k,
+        "block_size": block_size,
+        "has_residual": residual is not None,
+    }
+    if type(m) is int:
+        ctx["rows"] = m
+    suffix = " residual" if residual is not None else ""
+    return x.device.type, f"{m}x{K}->{N} e={E} k={top_k} bs={block_size}{suffix}", ctx
+
+
+@plan.implementation(
+    "vxpu::fp4_indexed_matvec_weighted_sum",
+    "reference",
+    when="unpacks selected FP4 E2M1 expert weights and computes float32 weighted sum plus optional residual",
+    reference=True,
+)
+def _fp4_indexed_matvec_weighted_sum_reference(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+    expert_weights: torch.Tensor,
+    residual: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    return _eval_fp4_indexed_matvec_weighted_sum(
+        x, packed_weight, scale, expert_indices, expert_weights, residual
+    )
+
+
+@ops.register_fake("vxpu::fp4_indexed_matvec_weighted_sum")
+def _fp4_indexed_matvec_weighted_sum_fake(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+    expert_weights: torch.Tensor,
+    residual: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    _, N, _, _, _ = validate_fp4_indexed_matvec_weighted_sum_args(
+        x, packed_weight, scale, expert_indices, expert_weights, residual
+    )
+    return x.new_empty((expert_indices.shape[0], N))

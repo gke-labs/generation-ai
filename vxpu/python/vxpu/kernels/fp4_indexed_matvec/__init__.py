@@ -25,6 +25,8 @@ SCORE_SHAPES: tuple[str, ...] = ("1x5120->2304 e=384 k=6", "8x5120->2304 e=384 k
 _PACKED_DTYPES: frozenset[torch.dtype] = frozenset((torch.uint8, torch.int8))
 _SCALE_DTYPES: frozenset[torch.dtype] = frozenset((torch.float8_e8m0fnu, torch.float32, torch.bfloat16))
 _INDEX_DTYPES: frozenset[torch.dtype] = frozenset((torch.int32, torch.int64))
+_WS_X_DTYPES: frozenset[torch.dtype] = frozenset((torch.bfloat16, torch.float16))
+_WS_WEIGHT_DTYPES: frozenset[torch.dtype] = frozenset((torch.float32, torch.bfloat16, torch.float16))
 
 _WEIGHT_DTYPE_NAMES: dict[str, torch.dtype] = {
     "uint8": torch.uint8,
@@ -141,6 +143,107 @@ def validate_fp4_indexed_matvec_swiglu_args(
             f"fp4_indexed_matvec_swiglu: swiglu_limit must be finite and non-negative, got {swiglu_limit}"
         )
     return E, n2 // 2, K, num_blocks, top_k
+
+
+def validate_fp4_indexed_matvec_weighted_sum_args(
+    x: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    expert_indices: torch.Tensor,
+    expert_weights: torch.Tensor,
+    residual: torch.Tensor | None = None,
+) -> tuple[int, int, int, int, int]:
+    """Validates arguments for vxpu::fp4_indexed_matvec_weighted_sum.
+
+    Accepts x as [M, top_k, K], [top_k, K] (M=1), or [B, S, top_k, K] (M=B*S) in bfloat16 or
+    float16, expert_indices and expert_weights as [M, top_k], and optional residual [M, N].
+    Returns (E, N, K, num_blocks, top_k) without specializing a symbolic leading M dimension.
+    """
+    if x.ndim not in (2, 3, 4):
+        raise ValueError(
+            f"fp4_indexed_matvec_weighted_sum: x must have rank 2, 3, or 4, got {tuple(x.shape)}"
+        )
+    if x.dtype not in _WS_X_DTYPES:
+        raise ValueError(
+            f"fp4_indexed_matvec_weighted_sum: x must be bfloat16 or float16, got {x.dtype}"
+        )
+    if packed_weight.ndim != 3 or packed_weight.dtype not in _PACKED_DTYPES:
+        raise ValueError(
+            f"fp4_indexed_matvec_weighted_sum: packed_weight must be rank-3 uint8/int8, got "
+            f"{tuple(packed_weight.shape)} ({packed_weight.dtype})"
+        )
+    if scale.ndim != 3 or scale.dtype not in _SCALE_DTYPES:
+        raise ValueError(
+            f"fp4_indexed_matvec_weighted_sum: scale must be rank-3 e8m0/float32/bfloat16, got "
+            f"{tuple(scale.shape)} ({scale.dtype})"
+        )
+    if expert_indices.ndim != 2 or expert_indices.dtype not in _INDEX_DTYPES:
+        raise ValueError(
+            f"fp4_indexed_matvec_weighted_sum: expert_indices must be rank-2 int32/int64, got "
+            f"{tuple(expert_indices.shape)} ({expert_indices.dtype})"
+        )
+    if expert_weights.ndim != 2 or expert_weights.dtype not in _WS_WEIGHT_DTYPES:
+        raise ValueError(
+            f"fp4_indexed_matvec_weighted_sum: expert_weights must be rank-2 float32/bfloat16/float16, got "
+            f"{tuple(expert_weights.shape)} ({expert_weights.dtype})"
+        )
+    if (
+        packed_weight.device != x.device
+        or scale.device != x.device
+        or expert_indices.device != x.device
+        or expert_weights.device != x.device
+    ):
+        raise ValueError(
+            f"fp4_indexed_matvec_weighted_sum: all tensors must match x device ({x.device})"
+        )
+
+    E = int(packed_weight.shape[0])
+    N = int(packed_weight.shape[1])
+    k_half = int(packed_weight.shape[2])
+    num_blocks = int(scale.shape[2])
+    top_k = int(expert_indices.shape[1])
+    if E <= 0 or N <= 0 or k_half <= 0 or num_blocks <= 0 or top_k <= 0:
+        raise ValueError(
+            f"fp4_indexed_matvec_weighted_sum: E ({E}), N ({N}), K//2 ({k_half}), "
+            f"num_blocks ({num_blocks}), and top_k ({top_k}) must be positive"
+        )
+    K = k_half * 2
+    if int(x.shape[-1]) != K or int(x.shape[-2]) != top_k:
+        raise ValueError(
+            f"fp4_indexed_matvec_weighted_sum: x trailing dims {tuple(x.shape[-2:])} must match ({top_k}, {K})"
+        )
+    if int(scale.shape[0]) != E or int(scale.shape[1]) != N or K % num_blocks != 0:
+        raise ValueError(
+            f"fp4_indexed_matvec_weighted_sum: scale shape {tuple(scale.shape)} incompatible with "
+            f"packed_weight ({E}, {N}, {k_half})"
+        )
+    m_x = 1 if x.ndim == 2 else (x.shape[0] if x.ndim == 3 else x.shape[0] * x.shape[1])
+    if expert_indices.shape[0] != m_x:
+        raise ValueError(
+            f"fp4_indexed_matvec_weighted_sum: expert_indices rows ({expert_indices.shape[0]}) "
+            f"must match x tokens ({m_x})"
+        )
+    if expert_weights.shape[0] != expert_indices.shape[0] or int(expert_weights.shape[1]) != top_k:
+        raise ValueError(
+            f"fp4_indexed_matvec_weighted_sum: expert_weights shape {tuple(expert_weights.shape)} "
+            f"must match expert_indices {tuple(expert_indices.shape)}"
+        )
+    if residual is not None:
+        if residual.device != x.device:
+            raise ValueError(
+                f"fp4_indexed_matvec_weighted_sum: residual device ({residual.device}) must match x ({x.device})"
+            )
+        if residual.dtype not in (x.dtype, torch.float32):
+            raise ValueError(
+                f"fp4_indexed_matvec_weighted_sum: residual dtype ({residual.dtype}) must match "
+                f"x ({x.dtype}) or float32"
+            )
+        if residual.ndim != 2 or residual.shape[0] != expert_indices.shape[0] or int(residual.shape[1]) != N:
+            raise ValueError(
+                f"fp4_indexed_matvec_weighted_sum: residual shape {tuple(residual.shape)} must be "
+                f"({expert_indices.shape[0]}, {N})"
+            )
+    return E, N, K, num_blocks, top_k
 
 
 def active_bytes(args: tuple[Any, ...], out: Any) -> int:
