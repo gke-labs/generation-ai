@@ -1350,8 +1350,8 @@ class TestStreamExecCPP(unittest.TestCase):
                     worker_pb2.StreamRequest(sync=worker_pb2.StreamSync(request_id=1)),
                 ]
             )
-            self.assertEqual(replies[0].WhichOneof("frame"), "open_ack")
-            self.assertEqual(replies[1].WhichOneof("frame"), "sync_reply")
+            self.assertEqual(replies[0].WhichOneof("frame"), "stream_opened", msg=str(replies[0]))
+            self.assertEqual(replies[1].WhichOneof("frame"), "sync_reply", msg=str(replies[1]))
 
             session = self.servicer._sessions[sid]  # pyright: ignore[reportPrivateUsage]
             with session.lock:
