@@ -63,7 +63,7 @@ def _load_w_1d(ptr, row_valid, offs, lim, EVEN_K: tl.constexpr, EVEN_N: tl.const
 
 @triton.jit
 def _load_vec16_w(ptr, row_valid, k_offs, chunk_mask, EVEN_K: tl.constexpr, EVEN_N: tl.constexpr):
-    """Loads a (T, 16) FP8 weight tile with streaming eviction policy as float32."""
+    """Loads a (T, V) FP8 weight tile with streaming eviction policy as float32."""
     if EVEN_K and EVEN_N:
         return tl.load(ptr + k_offs, eviction_policy="evict_first").to(tl.float32)
     if EVEN_K:
@@ -79,28 +79,33 @@ def _load_vec16_w(ptr, row_valid, k_offs, chunk_mask, EVEN_K: tl.constexpr, EVEN
 def fp8_block_matvec_vec16_kernel(
     x_ptr, w_ptr, s_ptr, bias_ptr, y_ptr, N, K, SK,
     BLOCK_N_SCALE: tl.constexpr, BLOCK_K_SCALE: tl.constexpr,
-    BN: tl.constexpr, T: tl.constexpr,
+    BN: tl.constexpr, T: tl.constexpr, V: tl.constexpr,
     EVEN_K: tl.constexpr, EVEN_N: tl.constexpr, SINGLE_TILE: tl.constexpr,
     HAS_BIAS: tl.constexpr,
 ):
-    """128-bit vectorized M=1 FP8 matvec with thread-local 16-element dot and post-scaling.
+    """Vectorized M=1 FP8 matvec with thread-local V-element dot and post-scaling.
 
-    Each thread loads a contiguous 16-byte FP8 slice (ld.global.v4.b32) inside one
-    BLOCK_K_SCALE block, reduces the 16 products in registers, and scales once per chunk.
-    Holding one scalar accumulator per row cuts register usage and supports single-tile
-    execution without a K-loop on short projections.
+    Each thread loads a contiguous V-byte FP8 slice (V=16 for 128-bit loads or V=8 for
+    64-bit loads with higher warp occupancy) inside one BLOCK_K_SCALE block, reduces the
+    V products in registers, and scales once per chunk. Holding one scalar accumulator
+    per row cuts register usage and supports single-tile execution without a K-loop on
+    short projections.
     """
-    V: tl.constexpr = 16
     BK: tl.constexpr = T * V
     V_PER_SCALE: tl.constexpr = BLOCK_K_SCALE // V
 
     pid_n = tl.program_id(0).to(tl.int64)
     n0 = pid_n * BN
-    k64, sk64 = tl.cast(K, tl.int64), tl.cast(SK, tl.int64)
+    # Express V-aligned row strides as literal multiples of V so Triton emits
+    # coalesced vector loads even on non-power-of-two K strides such as 576.
+    k64 = (tl.cast(K, tl.int64) // V) * V
+    sk64 = tl.cast(SK, tl.int64)
     s_row = s_ptr + (n0 // BLOCK_N_SCALE) * sk64
-    w0_base, w1_base = w_ptr + n0 * k64, w_ptr + (n0 + 1) * k64
+    w0_base = w_ptr + n0 * k64
+    w1_base = w0_base + k64
 
     t_offs = tl.arange(0, T)
+    s0_offs = t_offs // V_PER_SCALE
     kv_offs = t_offs[:, None] * V + tl.arange(0, V)[None, :]
     k_chunks = K // V
 
@@ -108,14 +113,13 @@ def fp8_block_matvec_vec16_kernel(
     a1 = tl.zeros((T,), dtype=tl.float32)
 
     if SINGLE_TILE:
-        s_offs = t_offs // V_PER_SCALE
         tm = (t_offs < k_chunks)[:, None]
         if EVEN_K:
-            s_vec = tl.load(s_row + s_offs, eviction_policy="evict_last").to(tl.float32)
+            s_vec = tl.load(s_row + s0_offs, eviction_policy="evict_last").to(tl.float32)
             x_vec = tl.load(x_ptr + kv_offs, eviction_policy="evict_last").to(tl.float32)
         else:
             s_vec = tl.load(
-                s_row + s_offs, mask=s_offs < SK, other=0.0, eviction_policy="evict_last"
+                s_row + s0_offs, mask=s0_offs < SK, other=0.0, eviction_policy="evict_last"
             ).to(tl.float32)
             x_vec = tl.load(
                 x_ptr + kv_offs, mask=tm, other=0.0, eviction_policy="evict_last"
@@ -130,7 +134,7 @@ def fp8_block_matvec_vec16_kernel(
         dummy_mask = t_offs[:, None] >= 0
         for k_start in range(0, K if EVEN_K else k_full_end, BK):
             k_offs = k_start + kv_offs
-            s_offs = (k_start // BLOCK_K_SCALE) + (t_offs // V_PER_SCALE)
+            s_offs = (k_start // BLOCK_K_SCALE) + s0_offs
             s_vec = tl.load(s_row + s_offs, eviction_policy="evict_last").to(tl.float32)
             x_vec = tl.load(x_ptr + k_offs, eviction_policy="evict_last").to(tl.float32)
             w0 = _load_vec16_w(w0_base, n0 < N, k_offs, dummy_mask, True, EVEN_N)
@@ -140,7 +144,7 @@ def fp8_block_matvec_vec16_kernel(
                 a1 += s_vec * tl.sum(w1 * x_vec, axis=1)
         if not EVEN_K:
             k_offs = k_full_end + kv_offs
-            s_offs = (k_full_end // BLOCK_K_SCALE) + (t_offs // V_PER_SCALE)
+            s_offs = (k_full_end // BLOCK_K_SCALE) + s0_offs
             tm = ((k_full_end // V) + t_offs < k_chunks)[:, None]
             s_vec = tl.load(
                 s_row + s_offs, mask=s_offs < SK, other=0.0, eviction_policy="evict_last"

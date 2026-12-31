@@ -265,19 +265,21 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
         self.assertFalse(gpu_triton_mod.select_matvec_tiles(1, 128, 128, 128, 128)[5])
         self.assertFalse(gpu_triton_mod.select_matvec_tiles(1, 64, 512, 32, 17)[5])
 
-        # Vectorized M=1 tile selection adapts BN and warps to SM count across the
-        # five DeepSeek-V4.1 TP=4 shapes and falls back when unaligned.
-        self.assertEqual(gpu_triton_mod.select_vec16_tiles(1664, 5120, 32, 32, 58), (2, 64, 2, False))
-        self.assertEqual(gpu_triton_mod.select_vec16_tiles(2048, 1536, 32, 32, 58), (2, 32, 1, False))
-        self.assertEqual(gpu_triton_mod.select_vec16_tiles(5120, 3072, 32, 32, 58), (2, 64, 2, False))
-        self.assertEqual(gpu_triton_mod.select_vec16_tiles(1152, 5120, 32, 32, 58), (2, 64, 2, False))
-        self.assertEqual(gpu_triton_mod.select_vec16_tiles(5120, 576, 32, 32, 58), (2, 64, 1, True))
-        self.assertEqual(gpu_triton_mod.select_vec16_tiles(1664, 5120, 32, 32, 188), (1, 64, 2, False))
-        self.assertEqual(gpu_triton_mod.select_vec16_tiles(2048, 1536, 32, 32, 188), (2, 128, 4, True))
-        self.assertEqual(gpu_triton_mod.select_vec16_tiles(5120, 3072, 32, 32, 188), (2, 64, 2, False))
-        self.assertEqual(gpu_triton_mod.select_vec16_tiles(1152, 5120, 32, 32, 188), (1, 128, 4, False))
-        self.assertEqual(gpu_triton_mod.select_vec16_tiles(5120, 576, 32, 32, 188), (2, 64, 2, True))
-        self.assertEqual(gpu_triton_mod.select_vec16_tiles(2048, 2048, 128, 128, 58), (2, 64, 2, False))
+        # Vectorized M=1 tile selection adapts BN, vector width V, and warps to SM count
+        # across the five DeepSeek-V4.1 TP=4 shapes and falls back when unaligned.
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(1664, 5120, 32, 32, 58), (2, 64, 16, 2, False))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(2048, 1536, 32, 32, 58), (2, 128, 16, 4, True))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(5120, 3072, 32, 32, 58), (2, 64, 16, 2, False))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(1152, 5120, 32, 32, 58), (2, 64, 16, 2, False))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(5120, 576, 32, 32, 58), (2, 64, 16, 1, True))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(512, 5120, 32, 32, 58), (2, 128, 8, 4, False))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(1664, 5120, 32, 32, 188), (2, 128, 8, 4, False))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(2048, 1536, 32, 32, 188), (2, 128, 16, 4, True))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(5120, 3072, 32, 32, 188), (2, 64, 16, 2, False))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(1152, 5120, 32, 32, 188), (2, 128, 8, 4, False))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(5120, 576, 32, 32, 188), (2, 64, 16, 1, True))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(2048, 2048, 128, 128, 58), (2, 64, 16, 2, False))
+        self.assertEqual(gpu_triton_mod.select_vec16_tiles(128, 5120, 32, 32, 188), (1, 128, 16, 4, False))
         self.assertIsNone(gpu_triton_mod.select_vec16_tiles(130, 195, 128, 128, 58))
         self.assertIsNone(gpu_triton_mod.select_vec16_tiles(64, 512, 32, 17, 58))
 
@@ -381,6 +383,9 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
             ("1x3072->5120 bn=32 bk=32 float16", 5e-3),
             ("1x5120->1152 bn=32 bk=32", 2e-2),
             ("1x5120->576 bn=32 bk=32 bias", 2e-2),
+            ("1x5120->352 bn=32 bk=32", 2e-2),
+            ("1x5120->513 bn=32 bk=32 float16 bias", 5e-3),
+            ("1x2560->512 bn=32 bk=32 float32 bias", 1e-4),
             ("1x576->5120 bn=32 bk=32", 2e-2),
             ("1x576->5121 bn=32 bk=32 bias", 2e-2),
             ("1x576->576 bn=32 bk=32 float32 bias", 1e-4),
