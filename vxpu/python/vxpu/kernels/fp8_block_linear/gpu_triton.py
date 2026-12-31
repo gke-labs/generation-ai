@@ -32,31 +32,36 @@ from .._triton_util import (
 from . import DEFAULT_BLOCK_K, DEFAULT_BLOCK_N, validate_fp8_block_linear_args
 
 _MIN_FP8_CAPABILITY: tuple[int, int] = (8, 9)
+_MIN_SM100_CAPABILITY: tuple[int, int] = (10, 0)
 _MATVEC_MAX_ROWS: int = 4
-_SM_COUNTS: dict[int, int] = {}
+_DEVICE_INFO: dict[int, tuple[int, bool]] = {}
 
-_matvec_vec16_kernel, _matvec_1d_kernel, _matvec_kernel, _gemm_kernel = load_triton_kernels(
-    __package__,
-    "fp8_block_matvec_vec16_kernel",
-    "fp8_block_matvec_1d_kernel",
-    "fp8_block_matvec_kernel",
-    "fp8_block_gemm_kernel",
+_matvec_u32_kernel, _matvec_vec16_kernel, _matvec_1d_kernel, _matvec_kernel, _gemm_kernel = (
+    load_triton_kernels(
+        __package__,
+        "fp8_block_matvec_u32_kernel",
+        "fp8_block_matvec_vec16_kernel",
+        "fp8_block_matvec_1d_kernel",
+        "fp8_block_matvec_kernel",
+        "fp8_block_gemm_kernel",
+    )
 )
 _base_triton_applies = make_triton_applies(
-    _matvec_vec16_kernel, _matvec_1d_kernel, _matvec_kernel, _gemm_kernel
+    _matvec_u32_kernel, _matvec_vec16_kernel, _matvec_1d_kernel, _matvec_kernel, _gemm_kernel
 )
 
 
-def _cuda_sm_count(device: torch.device) -> int:
-    """Returns the cached SM count for a CUDA device without forcing host sync."""
+def _cuda_device_info(device: torch.device) -> tuple[int, bool]:
+    """Returns cached (sm_count, supports_sm100_fp8_bf16) without forcing host sync."""
     idx = device.index
-    count = _SM_COUNTS.get(idx)
-    if count is None:
+    info = _DEVICE_INFO.get(idx)
+    if info is None:
         cuda_mod: Any = torch.cuda
         props: Any = cuda_mod.get_device_properties(idx)
-        count = int(props.multi_processor_count)
-        _SM_COUNTS[idx] = count
-    return count
+        cap = (int(props.major), int(props.minor))
+        info = (int(props.multi_processor_count), cap >= _MIN_SM100_CAPABILITY)
+        _DEVICE_INFO[idx] = info
+    return info
 
 
 def _applies(plan: Any, **ctx: Any) -> bool:
@@ -65,6 +70,44 @@ def _applies(plan: Any, **ctx: Any) -> bool:
         return False
     major, minor = torch.cuda.get_device_capability()
     return (major, minor) >= _MIN_FP8_CAPABILITY
+
+
+def select_u32_tiles(
+    N: int, K: int, block_n: int, block_k: int, sm_count: int
+) -> tuple[int, int, int, int, bool] | None:
+    """Selects (BN, T, V, num_warps, single_tile) for packed int32/int64 M=1 BF16 matvec.
+
+    Returns None when K or block_k is not 16-element aligned or when a multi-tile
+    BK=1024 loop cannot align with block_k. Uses BN=4 for very short K (<= 256), V=32
+    for 32-aligned K in (256, 512], 2-warp single-tile for K in (512, 1024] to keep
+    register usage below 40, and BN=1 128-bit W-pipelined tiles on narrow-N wide-K
+    projections to avoid tail-wave quantization on high-SM GPUs.
+    """
+    if K % 16 != 0 or block_k < 16 or block_k % 16 != 0:
+        return None
+    can_bn2 = block_n % 2 == 0 and N >= 2 * sm_count
+    can_bn4 = block_n % 4 == 0 and N >= 4 * sm_count
+    bn2 = 2 if (can_bn2 and N >= 10 * sm_count) else 1
+
+    if K <= 256:
+        if can_bn4 and N >= 16 * sm_count:
+            return 4, 32, 8, 1, True
+        return bn2, next_pow2(K // 16, minimum=16), 16, 1, True
+    if K <= 512:
+        if K % 32 == 0 and block_k % 32 == 0:
+            return bn2, 16, 32, 1, True
+        return bn2, 32, 16, 1, True
+    if K <= 1024:
+        return bn2, 64, 16, 2, True
+    if K <= 1280:
+        return bn2, 128, 16, 4, True
+    if K < 2048:
+        if N < 16 * sm_count and 1024 % block_k == 0:
+            return 1, 64, 16, 2, False
+        return bn2, 128, 16, 4, True
+    if 1024 % block_k != 0:
+        return None
+    return bn2, 64, 16, 2, False
 
 
 def select_vec16_tiles(
@@ -215,7 +258,42 @@ def _launch_fp8_block_linear(
 
     if type(M) is int and M <= _MATVEC_MAX_ROWS:
         if M == 1:
-            vec16_cfg = select_vec16_tiles(N, K, block_n, block_k, _cuda_sm_count(x2.device))
+            sm_count, use_sm100 = _cuda_device_info(x2.device)
+            if (
+                x2.dtype == torch.bfloat16
+                and _matvec_u32_kernel is not None
+                and w_c.storage_offset() % 4 == 0
+                and x2.storage_offset() % 4 == 0
+            ):
+                u32_cfg = select_u32_tiles(N, K, block_n, block_k, sm_count)
+                if u32_cfg is not None:
+                    bn, t_size, vec_size, num_warps, single_tile = u32_cfg
+                    bk = t_size * vec_size
+                    matvec_u32_kernel: Any = wrap_triton(_matvec_u32_kernel, traced=traced)
+                    matvec_u32_kernel[((N + bn - 1) // bn,)](
+                        x2.view(torch.int64),
+                        w_c.view(torch.int32),
+                        sc_c,
+                        bias_arg,
+                        y,
+                        N,
+                        K,
+                        sk,
+                        BLOCK_N_SCALE=block_n,
+                        BLOCK_K_SCALE=block_k,
+                        BN=bn,
+                        T=t_size,
+                        V=vec_size,
+                        USE_SM100=use_sm100,
+                        EVEN_K=(K % bk == 0),
+                        EVEN_N=(N % bn == 0),
+                        SINGLE_TILE=single_tile,
+                        HAS_BIAS=has_bias,
+                        num_warps=num_warps,
+                        num_stages=1,
+                    )
+                    return
+            vec16_cfg = select_vec16_tiles(N, K, block_n, block_k, sm_count)
             if vec16_cfg is not None:
                 bn, t_size, vec_size, num_warps, single_tile = vec16_cfg
                 bk = t_size * vec_size
@@ -292,7 +370,9 @@ def _run_fp8_block_linear(
     traced: bool = False,
 ) -> torch.Tensor:
     """Validates inputs and executes block-scaled FP8 linear eagerly or through wrap_triton."""
-    require_cuda_triton(x, _matvec_vec16_kernel, _matvec_1d_kernel, _matvec_kernel, _gemm_kernel)
+    require_cuda_triton(
+        x, _matvec_u32_kernel, _matvec_vec16_kernel, _matvec_1d_kernel, _matvec_kernel, _gemm_kernel
+    )
 
     K, N = validate_fp8_block_linear_args(x, weight, weight_scale_inv, bias, block_n, block_k)
     is_2d = x.ndim == 2
