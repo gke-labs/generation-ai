@@ -76,6 +76,230 @@ def _load_vec16_w(ptr, row_valid, k_offs, chunk_mask, EVEN_K: tl.constexpr, EVEN
 
 
 @triton.jit
+def _load_u32_w(ptr, row_valid, offs, mask, EVEN_K: tl.constexpr, EVEN_N: tl.constexpr):
+    """Loads a packed int32 FP8 weight tile with streaming eviction policy."""
+    if EVEN_K and EVEN_N:
+        return tl.load(ptr + offs, eviction_policy="evict_first")
+    if EVEN_K:
+        return tl.load(ptr + offs, mask=row_valid, other=0, eviction_policy="evict_first")
+    if EVEN_N:
+        return tl.load(ptr + offs, mask=mask, other=0, eviction_policy="evict_first")
+    return tl.load(ptr + offs, mask=row_valid & mask, other=0, eviction_policy="evict_first")
+
+
+@triton.jit
+def _u32_dot4_bf16(w_i32, x_i64, USE_SM100: tl.constexpr):
+    """Computes an exact float32 dot of 4 packed e4m3fn weights with 4 packed bf16 inputs.
+
+    On SM >= 10.0, cvt.rn.bf16x2.e4m3x2 converts two FP8 weights directly to bfloat16x2
+    so INT32 shift/mask widens them to exact float32 without stalling the F2F unit. On
+    SM 8.9-9.x, cvt.rn.f16x2.e4m3x2 + cvt.f32.f16 provides the bit-exact fallback.
+    """
+    if USE_SM100:
+        return tl.inline_asm_elementwise(
+            asm="""
+            {
+                .reg .b16 %b0, %b1;
+                .reg .b32 %x01, %x23, %w01, %w23, %t0, %t1, %t2, %t3, %u0, %u1, %u2, %u3;
+                .reg .f32 %fw0, %fw1, %fw2, %fw3, %fx0, %fx1, %fx2, %fx3, %acc;
+                mov.b32 {%b0, %b1}, $1;
+                mov.b64 {%x01, %x23}, $2;
+                cvt.rn.bf16x2.e4m3x2 %w01, %b0;
+                cvt.rn.bf16x2.e4m3x2 %w23, %b1;
+                shl.b32 %t0, %w01, 16; and.b32 %t1, %w01, 0xffff0000;
+                shl.b32 %t2, %w23, 16; and.b32 %t3, %w23, 0xffff0000;
+                shl.b32 %u0, %x01, 16; and.b32 %u1, %x01, 0xffff0000;
+                shl.b32 %u2, %x23, 16; and.b32 %u3, %x23, 0xffff0000;
+                mov.b32 %fw0, %t0; mov.b32 %fw1, %t1; mov.b32 %fw2, %t2; mov.b32 %fw3, %t3;
+                mov.b32 %fx0, %u0; mov.b32 %fx1, %u1; mov.b32 %fx2, %u2; mov.b32 %fx3, %u3;
+                mul.rn.f32 %acc, %fw0, %fx0;
+                fma.rn.f32 %acc, %fw1, %fx1, %acc;
+                fma.rn.f32 %acc, %fw2, %fx2, %acc;
+                fma.rn.f32 $0,   %fw3, %fx3, %acc;
+            }
+            """,
+            constraints="=f,r,l",
+            args=[w_i32, x_i64],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    return tl.inline_asm_elementwise(
+        asm="""
+        {
+            .reg .b16 %b0, %b1, %h0, %h1, %h2, %h3;
+            .reg .b32 %x01, %x23, %w01, %w23, %u0, %u1, %u2, %u3;
+            .reg .f32 %fw0, %fw1, %fw2, %fw3, %fx0, %fx1, %fx2, %fx3, %acc;
+            mov.b32 {%b0, %b1}, $1;
+            mov.b64 {%x01, %x23}, $2;
+            cvt.rn.f16x2.e4m3x2 %w01, %b0;
+            cvt.rn.f16x2.e4m3x2 %w23, %b1;
+            mov.b32 {%h0, %h1}, %w01;
+            mov.b32 {%h2, %h3}, %w23;
+            cvt.f32.f16 %fw0, %h0; cvt.f32.f16 %fw1, %h1;
+            cvt.f32.f16 %fw2, %h2; cvt.f32.f16 %fw3, %h3;
+            shl.b32 %u0, %x01, 16; and.b32 %u1, %x01, 0xffff0000;
+            shl.b32 %u2, %x23, 16; and.b32 %u3, %x23, 0xffff0000;
+            mov.b32 %fx0, %u0; mov.b32 %fx1, %u1; mov.b32 %fx2, %u2; mov.b32 %fx3, %u3;
+            mul.rn.f32 %acc, %fw0, %fx0;
+            fma.rn.f32 %acc, %fw1, %fx1, %acc;
+            fma.rn.f32 %acc, %fw2, %fx2, %acc;
+            fma.rn.f32 $0,   %fw3, %fx3, %acc;
+        }
+        """,
+        constraints="=f,r,l",
+        args=[w_i32, x_i64],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def fp8_block_matvec_u32_kernel(
+    x_i64_ptr, w_i32_ptr, s_ptr, bias_ptr, y_ptr, N, K, SK,
+    BLOCK_N_SCALE: tl.constexpr, BLOCK_K_SCALE: tl.constexpr,
+    BN: tl.constexpr, T: tl.constexpr, V: tl.constexpr,
+    USE_SM100: tl.constexpr,
+    EVEN_K: tl.constexpr, EVEN_N: tl.constexpr, SINGLE_TILE: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+):
+    """Packed int32(FP8) + int64(BF16) M=1 matvec with W-only 2-stage pipelining.
+
+    Viewing four FP8 weights as int32 and four bfloat16 activations as int64 aligns both
+    operands to the same (T, V // 4) layout with zero shared-memory layout conversion.
+    Multi-tile loops prefetch the next weight tile before loading L1/L2 activations and
+    computing the current PTX dot product so cold DRAM loads overlap with arithmetic.
+    """
+    BK: tl.constexpr = T * V
+    V_U32: tl.constexpr = V // 4
+    V_PER_SCALE: tl.constexpr = BLOCK_K_SCALE // V
+
+    pid_n = tl.program_id(0).to(tl.int64)
+    n0 = pid_n * BN
+    # Express V-aligned int32 row strides as literal multiples of V_U32 so Triton emits
+    # coalesced vector loads on non-power-of-two K strides such as 384, 576, and 1536.
+    ku64 = (tl.cast(K // 4, tl.int64) // V_U32) * V_U32
+    sk64 = tl.cast(SK, tl.int64)
+    s_row = s_ptr + (n0 // BLOCK_N_SCALE) * sk64
+    w0_base = w_i32_ptr + n0 * ku64
+
+    t_offs = tl.arange(0, T)
+    s0_offs = t_offs // V_PER_SCALE
+    wu_offs = t_offs[:, None] * V_U32 + tl.arange(0, V_U32)[None, :]
+    k_chunks = K // V
+
+    a0 = tl.zeros((T,), dtype=tl.float32)
+    a1 = tl.zeros((T,), dtype=tl.float32)
+    a2 = tl.zeros((T,), dtype=tl.float32)
+    a3 = tl.zeros((T,), dtype=tl.float32)
+
+    if SINGLE_TILE:
+        tm = (t_offs < k_chunks)[:, None]
+        w0 = _load_u32_w(w0_base, n0 < N, wu_offs, tm, EVEN_K, EVEN_N)
+        w1 = _load_u32_w(w0_base + ku64, n0 + 1 < N, wu_offs, tm, EVEN_K, EVEN_N) if BN >= 2 else w0
+        w2 = _load_u32_w(w0_base + 2 * ku64, n0 + 2 < N, wu_offs, tm, EVEN_K, EVEN_N) if BN >= 4 else w0
+        w3 = _load_u32_w(w0_base + 3 * ku64, n0 + 3 < N, wu_offs, tm, EVEN_K, EVEN_N) if BN >= 4 else w0
+        if EVEN_K:
+            x_v = tl.load(x_i64_ptr + wu_offs, eviction_policy="evict_last")
+            s_vec = tl.load(s_row + s0_offs, eviction_policy="evict_last").to(tl.float32)
+        else:
+            x_v = tl.load(x_i64_ptr + wu_offs, mask=tm, other=0, eviction_policy="evict_last")
+            s_vec = tl.load(
+                s_row + s0_offs, mask=s0_offs < SK, other=0.0, eviction_policy="evict_last"
+            ).to(tl.float32)
+        a0 = s_vec * tl.sum(_u32_dot4_bf16(w0, x_v, USE_SM100), axis=1)
+        if BN >= 2:
+            a1 = s_vec * tl.sum(_u32_dot4_bf16(w1, x_v, USE_SM100), axis=1)
+        if BN >= 4:
+            a2 = s_vec * tl.sum(_u32_dot4_bf16(w2, x_v, USE_SM100), axis=1)
+            a3 = s_vec * tl.sum(_u32_dot4_bf16(w3, x_v, USE_SM100), axis=1)
+    else:
+        # Caller guarantees K > BK whenever SINGLE_TILE is False, so k_full_end >= BK.
+        k_full_end = (K // BK) * BK
+        dummy = t_offs[:, None] >= 0
+        w0_cur = _load_u32_w(w0_base, n0 < N, wu_offs, dummy, True, EVEN_N)
+        w1_cur = _load_u32_w(w0_base + ku64, n0 + 1 < N, wu_offs, dummy, True, EVEN_N) if BN >= 2 else w0_cur
+        w2_cur = _load_u32_w(w0_base + 2 * ku64, n0 + 2 < N, wu_offs, dummy, True, EVEN_N) if BN >= 4 else w0_cur
+        w3_cur = _load_u32_w(w0_base + 3 * ku64, n0 + 3 < N, wu_offs, dummy, True, EVEN_N) if BN >= 4 else w0_cur
+
+        for k_next in tl.range(BK, K if EVEN_K else k_full_end, BK, loop_unroll_factor=2):
+            k_cur = k_next - BK
+            w_nxt_offs = (k_next // 4) + wu_offs
+            w_cur_offs = (k_cur // 4) + wu_offs
+            s_cur_offs = (k_cur // BLOCK_K_SCALE) + s0_offs
+            w0_nxt = _load_u32_w(w0_base, n0 < N, w_nxt_offs, dummy, True, EVEN_N)
+            w1_nxt = _load_u32_w(w0_base + ku64, n0 + 1 < N, w_nxt_offs, dummy, True, EVEN_N) if BN >= 2 else w0_nxt
+            w2_nxt = _load_u32_w(w0_base + 2 * ku64, n0 + 2 < N, w_nxt_offs, dummy, True, EVEN_N) if BN >= 4 else w0_nxt
+            w3_nxt = _load_u32_w(w0_base + 3 * ku64, n0 + 3 < N, w_nxt_offs, dummy, True, EVEN_N) if BN >= 4 else w0_nxt
+            x_cur = tl.load(x_i64_ptr + w_cur_offs, eviction_policy="evict_last")
+            s_cur = tl.load(s_row + s_cur_offs, eviction_policy="evict_last").to(tl.float32)
+            a0 += s_cur * tl.sum(_u32_dot4_bf16(w0_cur, x_cur, USE_SM100), axis=1)
+            if BN >= 2:
+                a1 += s_cur * tl.sum(_u32_dot4_bf16(w1_cur, x_cur, USE_SM100), axis=1)
+            if BN >= 4:
+                a2 += s_cur * tl.sum(_u32_dot4_bf16(w2_cur, x_cur, USE_SM100), axis=1)
+                a3 += s_cur * tl.sum(_u32_dot4_bf16(w3_cur, x_cur, USE_SM100), axis=1)
+            w0_cur, w1_cur, w2_cur, w3_cur = w0_nxt, w1_nxt, w2_nxt, w3_nxt
+
+        k_last = (K if EVEN_K else k_full_end) - BK
+        w_last_offs = (k_last // 4) + wu_offs
+        s_last_offs = (k_last // BLOCK_K_SCALE) + s0_offs
+        if not EVEN_K:
+            w_t_offs = (k_full_end // 4) + wu_offs
+            tm = ((k_full_end // V) + t_offs < k_chunks)[:, None]
+            w0_t = _load_u32_w(w0_base, n0 < N, w_t_offs, tm, False, EVEN_N)
+            w1_t = _load_u32_w(w0_base + ku64, n0 + 1 < N, w_t_offs, tm, False, EVEN_N) if BN >= 2 else w0_t
+            w2_t = _load_u32_w(w0_base + 2 * ku64, n0 + 2 < N, w_t_offs, tm, False, EVEN_N) if BN >= 4 else w0_t
+            w3_t = _load_u32_w(w0_base + 3 * ku64, n0 + 3 < N, w_t_offs, tm, False, EVEN_N) if BN >= 4 else w0_t
+        x_last = tl.load(x_i64_ptr + w_last_offs, eviction_policy="evict_last")
+        s_last = tl.load(s_row + s_last_offs, eviction_policy="evict_last").to(tl.float32)
+        a0 += s_last * tl.sum(_u32_dot4_bf16(w0_cur, x_last, USE_SM100), axis=1)
+        if BN >= 2:
+            a1 += s_last * tl.sum(_u32_dot4_bf16(w1_cur, x_last, USE_SM100), axis=1)
+        if BN >= 4:
+            a2 += s_last * tl.sum(_u32_dot4_bf16(w2_cur, x_last, USE_SM100), axis=1)
+            a3 += s_last * tl.sum(_u32_dot4_bf16(w3_cur, x_last, USE_SM100), axis=1)
+        if not EVEN_K:
+            s_t_offs = (k_full_end // BLOCK_K_SCALE) + s0_offs
+            x_t = tl.load(x_i64_ptr + w_t_offs, mask=tm, other=0, eviction_policy="evict_last")
+            s_t = tl.load(
+                s_row + s_t_offs, mask=s_t_offs < SK, other=0.0, eviction_policy="evict_last"
+            ).to(tl.float32)
+            a0 += s_t * tl.sum(_u32_dot4_bf16(w0_t, x_t, USE_SM100), axis=1)
+            if BN >= 2:
+                a1 += s_t * tl.sum(_u32_dot4_bf16(w1_t, x_t, USE_SM100), axis=1)
+            if BN >= 4:
+                a2 += s_t * tl.sum(_u32_dot4_bf16(w2_t, x_t, USE_SM100), axis=1)
+                a3 += s_t * tl.sum(_u32_dot4_bf16(w3_t, x_t, USE_SM100), axis=1)
+
+    if BN == 1:
+        out = tl.sum(a0, axis=0)
+        if EVEN_N or (n0 < N):
+            if HAS_BIAS:
+                out += tl.load(bias_ptr + n0).to(tl.float32)
+            tl.store(y_ptr + n0, out.to(y_ptr.dtype.element_ty))
+    elif BN == 2:
+        out = tl.sum(tl.join(a0, a1), axis=0)
+        n_offs = n0 + tl.arange(0, 2)
+        if HAS_BIAS:
+            out += _load_vec_f32(bias_ptr, n_offs, N, EVEN_N, "")
+        if EVEN_N:
+            tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty))
+        else:
+            tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty), mask=n_offs < N)
+    else:
+        out = tl.sum(tl.reshape(tl.join(tl.join(a0, a2), tl.join(a1, a3)), (T, 4)), axis=0)
+        n_offs = n0 + tl.arange(0, 4)
+        if HAS_BIAS:
+            out += _load_vec_f32(bias_ptr, n_offs, N, EVEN_N, "")
+        if EVEN_N:
+            tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty))
+        else:
+            tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty), mask=n_offs < N)
+
+
+@triton.jit
 def fp8_block_matvec_vec16_kernel(
     x_ptr, w_ptr, s_ptr, bias_ptr, y_ptr, N, K, SK,
     BLOCK_N_SCALE: tl.constexpr, BLOCK_K_SCALE: tl.constexpr,

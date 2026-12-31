@@ -283,6 +283,25 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
         self.assertIsNone(gpu_triton_mod.select_vec16_tiles(130, 195, 128, 128, 58))
         self.assertIsNone(gpu_triton_mod.select_vec16_tiles(64, 512, 32, 17, 58))
 
+        # Packed u32 M=1 tile selection covers all DeepSeek-V4.1 TP=4 decode shapes on both
+        # 58-SM (L4) and 188-SM (Blackwell) GPUs and falls back when unaligned.
+        self.assertEqual(gpu_triton_mod.select_u32_tiles(1664, 5120, 32, 32, 58), (2, 64, 16, 2, False))
+        self.assertEqual(gpu_triton_mod.select_u32_tiles(2048, 1536, 32, 32, 58), (2, 128, 16, 4, True))
+        self.assertEqual(gpu_triton_mod.select_u32_tiles(5120, 384, 32, 32, 58), (2, 16, 32, 1, True))
+        self.assertEqual(gpu_triton_mod.select_u32_tiles(5120, 256, 32, 32, 58), (4, 32, 8, 1, True))
+        self.assertEqual(gpu_triton_mod.select_u32_tiles(1664, 5120, 32, 32, 188), (1, 64, 16, 2, False))
+        self.assertEqual(gpu_triton_mod.select_u32_tiles(1408, 5120, 32, 32, 188), (1, 64, 16, 2, False))
+        self.assertEqual(gpu_triton_mod.select_u32_tiles(1152, 5120, 32, 32, 188), (1, 64, 16, 2, False))
+        self.assertEqual(gpu_triton_mod.select_u32_tiles(2048, 1536, 32, 32, 188), (1, 64, 16, 2, False))
+        self.assertEqual(gpu_triton_mod.select_u32_tiles(2048, 1280, 32, 32, 188), (2, 128, 16, 4, True))
+        self.assertEqual(gpu_triton_mod.select_u32_tiles(5120, 576, 32, 32, 188), (2, 64, 16, 2, True))
+        self.assertEqual(gpu_triton_mod.select_u32_tiles(5120, 384, 32, 32, 188), (2, 16, 32, 1, True))
+        self.assertEqual(gpu_triton_mod.select_u32_tiles(5120, 256, 32, 32, 188), (4, 32, 8, 1, True))
+        self.assertEqual(gpu_triton_mod.select_u32_tiles(5120, 3072, 32, 32, 188), (2, 64, 16, 2, False))
+        self.assertEqual(gpu_triton_mod.select_u32_tiles(5120, 368, 32, 16, 188), (2, 32, 16, 1, True))
+        self.assertIsNone(gpu_triton_mod.select_u32_tiles(130, 195, 128, 128, 188))
+        self.assertIsNone(gpu_triton_mod.select_u32_tiles(64, 512, 32, 17, 188))
+
     def test_selection_context_and_shape_scoped_table(self) -> None:
         """Verifies ops.context formats {rows}x{K}->{N}, stays symbolic-safe, and matches shape tables."""
         from torch._subclasses.fake_tensor import FakeTensorMode
@@ -379,7 +398,13 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
             ("1x5120->1536 bn=32 bk=32", 2e-2),
             ("1x5120->1664 bn=32 bk=32", 2e-2),
             ("1x5120->1664 bn=32 bk=32 bias", 2e-2),
+            ("1x5120->1408 bn=32 bk=32 bias", 2e-2),
             ("1x1536->2048 bn=32 bk=32 bias", 2e-2),
+            ("1x1280->2048 bn=32 bk=32 bias", 2e-2),
+            ("1x384->5120 bn=32 bk=32", 2e-2),
+            ("1x384->5121 bn=32 bk=32 bias", 2e-2),
+            ("1x256->5120 bn=32 bk=32", 2e-2),
+            ("1x256->5121 bn=32 bk=32 bias", 2e-2),
             ("1x3072->5120 bn=32 bk=32 float16", 5e-3),
             ("1x5120->1152 bn=32 bk=32", 2e-2),
             ("1x5120->576 bn=32 bk=32 bias", 2e-2),
@@ -425,7 +450,7 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
             self.assertEqual(got.dtype, want.dtype)
             torch.testing.assert_close(got, want, rtol=tol, atol=tol)
 
-        # Verify empty/zero-row and 1D inputs on CUDA.
+        # Verify empty/zero-row, 1D, unaligned storage-offset, and SM 8.9 fallback paths on CUDA.
         x_base, w, sc, bias, bn, bk = fp8_block_mod.inputs("1x195->130 bias", device="cuda", seed=19)
         for x_edge in (
             torch.empty((0, 195), dtype=x_base.dtype, device="cuda"),
@@ -442,6 +467,25 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
                 self.assertEqual(got_edge.dtype, want_edge.dtype)
                 if x_edge.numel() > 0:
                     torch.testing.assert_close(got_edge, want_edge, rtol=2e-2, atol=2e-2)
+
+        x_fb, w_fb, sc_fb, b_fb, bn_fb, bk_fb = fp8_block_mod.inputs(
+            "1x1536->2048 bn=32 bk=32 bias", device="cuda", seed=23
+        )
+        want_fb = cast(
+            torch.Tensor,
+            ops_mod.call("vxpu::fp8_block_linear", ref_impl.fn, x_fb, w_fb, sc_fb, b_fb, bn_fb, bk_fb),
+        )
+        # Non-4-aligned storage_offset on x falls back cleanly from u32 to vec16.
+        x_buf = torch.empty((1, 1537), dtype=x_fb.dtype, device="cuda")
+        x_buf[:, 1:].copy_(x_fb)
+        got_unaligned = gpu_triton_mod.gpu_triton(x_buf[:, 1:], w_fb, sc_fb, b_fb, bn_fb, bk_fb)
+        torch.testing.assert_close(got_unaligned, want_fb, rtol=2e-2, atol=2e-2)
+        # Exercise the SM 8.9-9.x f16x2 PTX fallback even on SM >= 10.0 GPUs.
+        cuda_mod: Any = torch.cuda
+        sm_count = int(cuda_mod.get_device_properties(x_fb.device).multi_processor_count)
+        with mock.patch.object(gpu_triton_mod, "_cuda_device_info", return_value=(sm_count, False)):
+            got_sm89 = gpu_triton_mod.gpu_triton(x_fb, w_fb, sc_fb, b_fb, bn_fb, bk_fb)
+        torch.testing.assert_close(got_sm89, want_fb, rtol=2e-2, atol=2e-2)
 
         for shape in ("1x2048->2048", "1x4096->4096", "64x1024->2048 bias"):
             res = run_check(
@@ -470,6 +514,8 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
 
         for shape in (
             "1x256->128",
+            "1x256->5120 bn=32 bk=32",
+            "1x384->5120 bn=32 bk=32",
             "1x195->130 bias",
             "1x576->5120 bn=32 bk=32",
             "1x1536->2048 bn=32 bk=32",
@@ -478,6 +524,7 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
             "4x3072->5120 bn=32 bk=32",
             "32x256->128 bias",
         ):
+            torch.compiler.reset()
             x, w, sc, bias, bn, bk = fp8_block_mod.inputs(shape, device="cuda", seed=29)
             mod = _FP8BlockLinearModule(w, sc, bias, bn, bk).eval()
             compiled = torch.compile(mod, mode="reduce-overhead")
