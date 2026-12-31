@@ -69,31 +69,41 @@ def _applies(plan: Any, **ctx: Any) -> bool:
 
 def select_vec16_tiles(
     N: int, K: int, block_n: int, block_k: int, sm_count: int
-) -> tuple[int, int, int, bool] | None:
-    """Selects (BN, T, num_warps, single_tile) for 128-bit vectorized M=1 FP8 matvec.
+) -> tuple[int, int, int, int, bool] | None:
+    """Selects (BN, T, V, num_warps, single_tile) for vectorized M=1 FP8 matvec.
 
     Returns None when K or block_k is not 16-element aligned or when the main K-tile
-    cannot align cleanly with block_k. Adapts BN and warp count to sm_count so narrow-N
-    projections fill high-SM GPUs without paying a second Split-K launch.
+    cannot align cleanly with block_k. Adapts BN, vector width V, and warp count to
+    sm_count so narrow-N wide-K projections keep BN=2 activation/scale reuse and exact
+    BK=1024 divisibility at 4 warps/CTA on high-SM GPUs without a second Split-K launch.
     """
     if K % 16 != 0 or block_k < 16 or block_k % 16 != 0:
         return None
-    bn = 1 if (N < 10 * sm_count or block_n % 2 != 0) else 2
+    can_bn2 = block_n % 2 == 0 and N >= 2 * sm_count
+    bn = 2 if (can_bn2 and N >= 10 * sm_count) else 1
     if K <= 512:
         t_size = next_pow2(K // 16, minimum=16)
-        return bn, t_size, 1, True
+        return bn, t_size, 16, 1, True
     if K <= 1024:
-        num_warps = 1 if (bn == 2 and (N // bn) >= 16 * sm_count) else 2
-        return bn, 64, num_warps, True
+        # A single warp covers BK=1024 with zero bar.sync and zero shared memory
+        # once CTA count fills the GPU's SMs.
+        num_warps = 1 if (bn == 2 and (N // bn) >= 12 * sm_count) else 2
+        return bn, 64, 16, num_warps, True
     if K <= 2048 and K % 1024 != 0:
-        if N >= 16 * sm_count and K % 512 == 0 and 512 % block_k == 0:
-            return bn, 32, 1, False
-        return bn, 128, 4, True
-    if K >= 2048 and bn == 1 and N < 8 * sm_count and 2048 % block_k == 0:
-        return bn, 128, 4, (K == 2048)
+        return bn, 128, 16, 4, True
     if 1024 % block_k != 0:
         return None
-    return bn, 64, 2, False
+    if K >= 2048 and N < 10 * sm_count:
+        # Narrow-N wide-K projections on wide-SM GPUs (such as 1664x5120 and
+        # 1152x5120 on 188-SM Blackwell) pair V=8 with T=128 and 4 warps/CTA to
+        # keep BN=2 (halving activation/scale L1/L2 traffic and CTA count vs BN=1)
+        # and exact BK=1024 divisibility at 33 registers (100% occupancy).
+        if can_bn2:
+            return 2, 128, 8, 4, False
+        if N < 8 * sm_count and 2048 % block_k == 0:
+            return 1, 128, 16, 4, (K == 2048)
+        return 1, 64, 16, 2, False
+    return bn, 64, 16, 2, False
 
 
 def select_matvec_tiles(
@@ -207,16 +217,16 @@ def _launch_fp8_block_linear(
         if M == 1:
             vec16_cfg = select_vec16_tiles(N, K, block_n, block_k, _cuda_sm_count(x2.device))
             if vec16_cfg is not None:
-                bn, t_size, num_warps, single_tile = vec16_cfg
-                bk = t_size * 16
+                bn, t_size, vec_size, num_warps, single_tile = vec16_cfg
+                bk = t_size * vec_size
                 matvec_vec16_kernel: Any = wrap_triton(_matvec_vec16_kernel, traced=traced)
                 matvec_vec16_kernel[((N + bn - 1) // bn,)](
                     x2, w_c, sc_c, bias_arg, y, N, K, sk,
                     BLOCK_N_SCALE=block_n, BLOCK_K_SCALE=block_k,
-                    BN=bn, T=t_size,
+                    BN=bn, T=t_size, V=vec_size,
                     EVEN_K=(K % bk == 0), EVEN_N=(N % bn == 0),
                     SINGLE_TILE=single_tile, HAS_BIAS=has_bias,
-                    num_warps=num_warps, num_stages=2,
+                    num_warps=num_warps, num_stages=1 if single_tile else 2,
                 )
                 return
         bn, bk, bk_tail, num_warps, scale_mode, use_1d = select_matvec_tiles(
