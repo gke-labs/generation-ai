@@ -23,7 +23,7 @@ import torch
 from .. import variant
 from .._triton_util import (
     launch_device_context,
-    load_triton_kernel,
+    load_triton_kernels,
     make_triton_applies,
     next_pow2,
     register_triton_op,
@@ -35,8 +35,10 @@ from . import validate_csa2_decode_attention_args
 CSA2_DECODE_ATTENTION_MAX_HEAD_DIM: int = 256
 _LOG2E: float = 1.0 / math.log(2.0)
 
-_kernel: Any = load_triton_kernel(__package__, "csa2_decode_attention_kernel")
-_base_applies = make_triton_applies(_kernel, max_head_dim=CSA2_DECODE_ATTENTION_MAX_HEAD_DIM)
+_kernel, _verify_kernel = load_triton_kernels(
+    __package__, "csa2_decode_attention_kernel", "csa2_verify_attention_kernel"
+)
+_base_applies = make_triton_applies(_kernel, _verify_kernel, max_head_dim=CSA2_DECODE_ATTENTION_MAX_HEAD_DIM)
 
 
 def _applies(plan: Any, head_dim: int = 0, **kwargs: Any) -> bool:
@@ -58,9 +60,9 @@ def _run_csa2_decode_attention(
     *,
     traced: bool = False,
 ) -> torch.Tensor:
-    """Validates inputs and executes fused CSA2 decode attention in one Triton launch."""
-    require_cuda_triton(q, _kernel)
-    bsz, num_heads, head_dim, d_rope, max_cache_len = validate_csa2_decode_attention_args(
+    """Validates inputs and executes fused CSA2 decode or verify attention in one Triton launch."""
+    require_cuda_triton(q, _kernel, _verify_kernel)
+    bsz, seq_len, num_heads, head_dim, d_rope, max_cache_len = validate_csa2_decode_attention_args(
         q, k, kv_norm_weight, cos, sin, kv_cache, cache_pos, attn_sink, scale, window_size, eps
     )
     if head_dim > CSA2_DECODE_ATTENTION_MAX_HEAD_DIM:
@@ -76,11 +78,11 @@ def _run_csa2_decode_attention(
     kw_in = kv_norm_weight if kv_norm_weight.stride(0) == 1 else kv_norm_weight.contiguous()
     cos_in = cos if cos.stride(-1) == 1 else cos.contiguous()
     sin_in = sin if sin.stride(-1) == 1 else sin.contiguous()
-    pos_1d = cache_pos.reshape(1) if cache_pos.ndim != 1 else cache_pos
+    pos_1d = cache_pos.reshape(-1)
     pos_in = pos_1d if pos_1d.is_contiguous() else pos_1d.contiguous()
     sink_in = attn_sink if attn_sink.is_contiguous() else attn_sink.contiguous()
 
-    out = torch.empty((bsz, 1, num_heads, head_dim), dtype=q.dtype, device=q.device)
+    out = torch.empty((bsz, seq_len, num_heads, head_dim), dtype=q.dtype, device=q.device)
     is_fp32 = q_in.dtype == torch.float32 or kv_cache.dtype != q_in.dtype
     bd = next_pow2(head_dim, minimum=16)
     block_h = min(32, next_pow2(num_heads, minimum=16))
@@ -115,48 +117,95 @@ def _run_csa2_decode_attention(
     nope_pairs = (head_dim - d_rope) // 2
     half_rope = d_rope // 2
 
-    kern: Any = wrap_triton(_kernel, traced=traced)
     with launch_device_context(q.device, traced=traced):
-        kern[(bsz, h_tiles)](
-            q_in,
-            k_in,
-            kw_in,
-            cos_in,
-            sin_in,
-            kv_cache,
-            pos_in,
-            sink_in,
-            out,
-            q_in.stride(0),
-            q_in.stride(2),
-            k_in.stride(0),
-            sc_b,
-            sc_t,
-            ss_b,
-            ss_t,
-            kv_cache.stride(0),
-            kv_cache.stride(1),
-            kv_cache.stride(2),
-            sink_in.stride(0),
-            out.stride(0),
-            out.stride(2),
-            float(scale) * _LOG2E,
-            float(eps),
-            num_heads,
-            max_cache_len,
-            cos_table_len,
-            int(window_size),
-            D=head_dim,
-            BD=bd,
-            HALF_BD=bd // 2,
-            NOPE_PAIRS=nope_pairs,
-            HALF_ROPE=half_rope,
-            BLOCK_H=block_h,
-            BLOCK_T=block_t,
-            IS_FP32=is_fp32,
-            num_warps=4,
-            num_stages=num_stages,
-        )
+        if type(seq_len) is int and seq_len == 1:
+            kern: Any = wrap_triton(_kernel, traced=traced)
+            kern[(bsz, h_tiles)](
+                q_in,
+                k_in,
+                kw_in,
+                cos_in,
+                sin_in,
+                kv_cache,
+                pos_in,
+                sink_in,
+                out,
+                q_in.stride(0),
+                q_in.stride(2),
+                k_in.stride(0),
+                sc_b,
+                sc_t,
+                ss_b,
+                ss_t,
+                kv_cache.stride(0),
+                kv_cache.stride(1),
+                kv_cache.stride(2),
+                sink_in.stride(0),
+                out.stride(0),
+                out.stride(2),
+                float(scale) * _LOG2E,
+                float(eps),
+                num_heads,
+                max_cache_len,
+                cos_table_len,
+                int(window_size),
+                D=head_dim,
+                BD=bd,
+                HALF_BD=bd // 2,
+                NOPE_PAIRS=nope_pairs,
+                HALF_ROPE=half_rope,
+                BLOCK_H=block_h,
+                BLOCK_T=block_t,
+                IS_FP32=is_fp32,
+                num_warps=4,
+                num_stages=num_stages,
+            )
+        else:
+            kern_v: Any = wrap_triton(_verify_kernel, traced=traced)
+            kern_v[(bsz, seq_len, h_tiles)](
+                q_in,
+                k_in,
+                kw_in,
+                cos_in,
+                sin_in,
+                kv_cache,
+                pos_in,
+                sink_in,
+                out,
+                q_in.stride(0),
+                q_in.stride(1),
+                q_in.stride(2),
+                k_in.stride(0),
+                k_in.stride(1),
+                sc_b,
+                sc_t,
+                ss_b,
+                ss_t,
+                kv_cache.stride(0),
+                kv_cache.stride(1),
+                kv_cache.stride(2),
+                sink_in.stride(0),
+                out.stride(0),
+                out.stride(1),
+                out.stride(2),
+                float(scale) * _LOG2E,
+                float(eps),
+                seq_len,
+                num_heads,
+                max_cache_len,
+                cos_table_len,
+                int(window_size),
+                D=head_dim,
+                BD=bd,
+                HALF_BD=bd // 2,
+                NOPE_PAIRS=nope_pairs,
+                HALF_ROPE=half_rope,
+                BLOCK_H=block_h,
+                BLOCK_T=block_t,
+                IS_FP32=is_fp32,
+                num_warps=4,
+                num_stages=num_stages,
+            )
     return out
 
 

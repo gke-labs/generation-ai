@@ -44,15 +44,16 @@ def validate_csa2_decode_attention_args(
     scale: float,
     window_size: int,
     eps: float = 1e-6,
-) -> tuple[int, int, int, int, int]:
+) -> tuple[int, int, int, int, int, int]:
     """Validates tensor ranks, dtypes, devices, shapes, and scalar parameters for vxpu::csa2_decode_attention.
 
-    Expects pre-RoPE q [B, 1, H_q, D], pre-norm/pre-RoPE k [B, 1, D], kv_norm_weight [D],
-    cos and sin either pre-sliced ([D_rope // 2], [1, D_rope // 2], or [1 or B, 1, D_rope // 2])
-    or full tables ([max_seq_len, D_rope // 2] or [1 or B, max_seq_len, D_rope // 2]) indexed at
-    cache_pos, kv_cache [B, max_cache_len, D], scalar or single-element cache_pos, attn_sink [H_q],
-    positive finite scale, positive window_size, and non-negative finite eps.
-    Returns (B, H_q, D, D_rope, max_cache_len).
+    Expects pre-RoPE q [B, S_q, H_q, D], pre-norm/pre-RoPE k [B, S_q, D], kv_norm_weight [D],
+    cos and sin either pre-sliced ([S_q, D_rope // 2] or [1 or B, S_q, D_rope // 2], plus
+    [D_rope // 2] when S_q == 1) or full tables ([max_seq_len, D_rope // 2] or
+    [1 or B, max_seq_len, D_rope // 2]) indexed at pos + i, kv_cache [B, max_cache_len, D],
+    cache_pos as either a scalar/single-element starting position or a length-S_q tensor of
+    consecutive positions, attn_sink [H_q], positive finite scale, positive window_size, and
+    non-negative finite eps. Returns (B, S_q, H_q, D, D_rope, max_cache_len).
     """
     if (
         q.ndim != 4
@@ -101,14 +102,15 @@ def validate_csa2_decode_attention_args(
             )
 
     bsz, seq_len, num_heads, head_dim = q.shape
-    if seq_len != 1:
-        raise ValueError(f"csa2_decode_attention: requires S == 1 decode input, got q={tuple(q.shape)}")
-    if (type(bsz) is int and bsz <= 0) or num_heads <= 0 or head_dim <= 0:
+    if (type(bsz) is int and bsz <= 0) or (type(seq_len) is int and seq_len <= 0) or num_heads <= 0 or head_dim <= 0:
         raise ValueError(
-            f"csa2_decode_attention: B, H_q, and D must be positive, got B={bsz}, H_q={num_heads}, D={head_dim}"
+            f"csa2_decode_attention: B, S_q, H_q, and D must be positive, "
+            f"got B={bsz}, S_q={seq_len}, H_q={num_heads}, D={head_dim}"
         )
-    if k.shape != (bsz, 1, head_dim):
-        raise ValueError(f"csa2_decode_attention: k must have shape ({bsz}, 1, {head_dim}), got {tuple(k.shape)}")
+    if k.shape != (bsz, seq_len, head_dim):
+        raise ValueError(
+            f"csa2_decode_attention: k must have shape ({bsz}, {seq_len}, {head_dim}), got {tuple(k.shape)}"
+        )
     if kv_norm_weight.shape != (head_dim,):
         raise ValueError(
             f"csa2_decode_attention: kv_norm_weight must have shape ({head_dim},), got {tuple(kv_norm_weight.shape)}"
@@ -118,10 +120,12 @@ def validate_csa2_decode_attention_args(
     d_rope = 2 * half_rope
     cos_batch_ok = cos.ndim != 3 or cos.shape[0] in (1, bsz)
     cos_table_len = 1 if cos.ndim == 1 else cos.shape[-2]
-    cos_table_ok = type(cos_table_len) is not int or cos_table_len > 0
+    cos_table_ok = (type(cos_table_len) is not int or cos_table_len > 0) and (
+        type(cos_table_len) is not int or type(seq_len) is not int or cos_table_len >= seq_len
+    )
     if not cos_batch_ok or not cos_table_ok or half_rope <= 0 or d_rope > head_dim:
         raise ValueError(
-            f"csa2_decode_attention: cos {tuple(cos.shape)} incompatible with B={bsz}, D={head_dim}"
+            f"csa2_decode_attention: cos {tuple(cos.shape)} incompatible with B={bsz}, S_q={seq_len}, D={head_dim}"
         )
     if sin.shape != cos.shape:
         raise ValueError(
@@ -134,9 +138,16 @@ def validate_csa2_decode_attention_args(
             f"csa2_decode_attention: kv_cache must have shape ({bsz}, max_cache_len > 0, {head_dim}), "
             f"got {tuple(kv_cache.shape)}"
         )
-    if any(dim != 1 for dim in cache_pos.shape):
+    if cache_pos.ndim == 0:
+        pos_shape_ok = True
+    elif cache_pos.ndim == 1:
+        pos_shape_ok = cache_pos.shape[0] in (1, seq_len)
+    else:
+        pos_shape_ok = cache_pos.shape in ((1, 1), (1, seq_len), (seq_len, 1))
+    if not pos_shape_ok:
         raise ValueError(
-            f"csa2_decode_attention: cache_pos must be a scalar or single-element tensor, got {tuple(cache_pos.shape)}"
+            f"csa2_decode_attention: cache_pos must be a scalar, single-element, or length-{seq_len} tensor, "
+            f"got {tuple(cache_pos.shape)}"
         )
     if attn_sink.shape != (num_heads,):
         raise ValueError(
@@ -152,36 +163,31 @@ def validate_csa2_decode_attention_args(
     if not math.isfinite(eps_f) or eps_f < 0.0:
         raise ValueError(f"csa2_decode_attention: eps must be finite and non-negative, got {eps!r}")
 
-    return bsz, num_heads, head_dim, d_rope, max_cache_len
+    return bsz, seq_len, num_heads, head_dim, d_rope, max_cache_len
 
 
 def active_bytes(args: tuple[Any, ...], out: Any) -> int:
     """Computes active HBM bytes read and written by vxpu::csa2_decode_attention.
 
     Counts Q, K, kv_norm_weight, the active cos and sin rows, attn_sink, cache_pos,
-    output, one KV cache write when 0 <= pos < max_cache_len, and only the active
-    sliding-window KV rows rather than unused slots of the static cache.
+    output, in-bounds KV cache writes for pos .. pos + S_q - 1, and only the active
+    historical sliding-window KV rows rather than unused slots of the static cache.
     """
     q, k, kv_norm_weight, cos, sin, kv_cache, cache_pos, attn_sink, _scale, window_size = args[:10]
-    bsz, _seq, num_heads, head_dim = (int(q.shape[0]), int(q.shape[1]), int(q.shape[2]), int(q.shape[3]))
+    bsz, seq_len, num_heads, head_dim = (int(q.shape[0]), int(q.shape[1]), int(q.shape[2]), int(q.shape[3]))
     max_cache_len = int(kv_cache.shape[1])
     pos = int(cache_pos.reshape(-1)[0].item())
     win = int(window_size)
-    pos_valid = 0 <= pos < max_cache_len
+    kv_writes = max(0, min(max_cache_len, pos + seq_len) - max(0, pos))
     start_pos = max(0, pos - win + 1)
-    if pos < 0:
-        hist_end = 0
-    elif pos_valid:
-        hist_end = pos
-    else:
-        hist_end = min(pos + 1, max_cache_len)
+    hist_end = min(max(0, pos), max_cache_len)
     hist_rows = max(0, hist_end - start_pos)
-    kv_rows_touched = hist_rows + (1 if pos_valid else 0)
+    kv_rows_touched = hist_rows + kv_writes
 
-    q_bytes = bsz * num_heads * head_dim * q.element_size()
-    k_bytes = bsz * head_dim * k.element_size()
+    q_bytes = bsz * seq_len * num_heads * head_dim * q.element_size()
+    k_bytes = bsz * seq_len * head_dim * k.element_size()
     w_bytes = kv_norm_weight.numel() * kv_norm_weight.element_size()
-    rope_rows = int(cos.shape[0]) if cos.ndim == 3 else 1
+    rope_rows = (int(cos.shape[0]) if cos.ndim == 3 else 1) * seq_len
     rope_elems = rope_rows * int(cos.shape[-1])
     rope_bytes = rope_elems * (cos.element_size() + sin.element_size())
     sink_bytes = attn_sink.numel() * attn_sink.element_size()
@@ -210,18 +216,18 @@ def inputs(
 ]:
     """Builds deterministic synthetic inputs for vxpu::csa2_decode_attention.
 
-    Parses '<B>x1 h=<H> d=<D> rope=<D_rope> w=<window> kv=<max_cache_len> [pos=<pos>] [eps=<float>] [dtype]'.
-    When pos= is omitted, defaults to min(200, max_cache_len - 1).
+    Parses '<B>x<S_q> h=<H> d=<D> rope=<D_rope> w=<window> kv=<max_cache_len> [pos=<pos>] [eps=<float>] [dtype]'.
+    When pos= is omitted, defaults to min(200, max(0, max_cache_len - S_q)).
     """
     parts = shapes.strip().split()
     if not parts or "x" not in parts[0]:
         raise ValueError(
             f"csa2_decode_attention: invalid shapes {shapes!r}; "
-            "expected '<B>x1 h=<H> d=<D> rope=<D_rope> w=<window> kv=<max_cache_len> [pos=<pos>] [dtype]'"
+            "expected '<B>x<S_q> h=<H> d=<D> rope=<D_rope> w=<window> kv=<max_cache_len> [pos=<pos>] [dtype]'"
         )
     bsz, seq_len = (int(v) for v in parts[0].split("x", 1))
-    if seq_len != 1:
-        raise ValueError(f"csa2_decode_attention: expected S == 1 in {shapes!r}, got {seq_len}")
+    if bsz <= 0 or seq_len <= 0:
+        raise ValueError(f"csa2_decode_attention: expected positive B and S_q in {shapes!r}, got B={bsz}, S_q={seq_len}")
 
     kv: dict[str, int] = {"h": 16, "d": 128, "rope": 64, "w": 128, "kv": 256}
     pos_override: int | None = None
@@ -245,19 +251,19 @@ def inputs(
     d_rope = kv["rope"]
     window_size = kv["w"]
     max_cache_len = kv["kv"]
-    pos_val = min(200, max_cache_len - 1) if pos_override is None else pos_override
+    pos_val = min(200, max(0, max_cache_len - seq_len)) if pos_override is None else pos_override
     if d_rope <= 0 or d_rope % 2 != 0 or d_rope > head_dim:
         raise ValueError(f"csa2_decode_attention: rope ({d_rope}) must be even and in (0, {head_dim}]")
 
     gen = torch.Generator(device="cpu").manual_seed(seed)
-    q = (torch.randn(bsz, 1, num_heads, head_dim, generator=gen) * 0.5).to(device=device, dtype=dtype)
-    k = (torch.randn(bsz, 1, head_dim, generator=gen) * 0.5).to(device=device, dtype=dtype)
+    q = (torch.randn(bsz, seq_len, num_heads, head_dim, generator=gen) * 0.5).to(device=device, dtype=dtype)
+    k = (torch.randn(bsz, seq_len, head_dim, generator=gen) * 0.5).to(device=device, dtype=dtype)
     kv_norm_weight = (1.0 + 0.05 * torch.randn(head_dim, generator=gen)).to(device=device, dtype=dtype)
-    angles = torch.randn(1, 1, d_rope // 2, generator=gen, dtype=torch.float32) * math.pi
+    angles = torch.randn(1, seq_len, d_rope // 2, generator=gen, dtype=torch.float32) * math.pi
     cos = angles.cos().to(device=device)
     sin = angles.sin().to(device=device)
     kv_cache = (torch.randn(bsz, max_cache_len, head_dim, generator=gen) * 0.5).to(device=device, dtype=dtype)
-    cache_pos = torch.tensor([pos_val], dtype=torch.int64, device=device)
+    cache_pos = torch.arange(pos_val, pos_val + seq_len, dtype=torch.int64, device=device)
     attn_sink = (torch.randn(num_heads, generator=gen) * 0.5).to(device=device, dtype=torch.float32)
     scale = float(head_dim**-0.5)
     return q, k, kv_norm_weight, cos, sin, kv_cache, cache_pos, attn_sink, scale, window_size, eps
