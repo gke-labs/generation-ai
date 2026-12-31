@@ -948,35 +948,38 @@ class TPRuntimeTest(unittest.TestCase):
                     ops.tp_all_reduce_hc_post_pre_rmsnorm(y_in, res_in, post_in, comb_in, pre_in, w_in, eps),
                 )
 
-        compiled = cast(Any, torch.compile(_Mod(), mode="reduce-overhead", fullgraph=True))
-        for _ in range(3):
-            got_next, got_normed = cast(
-                tuple[torch.Tensor, torch.Tensor],
-                compiled(y, residual, post, comb, pre_mix, weight),
-            )
-            torch.testing.assert_close(got_next, want_next, atol=2e-2, rtol=2e-2)
-            torch.testing.assert_close(got_normed, want_normed, atol=2e-2, rtol=2e-2)
+        try:
+            compiled = cast(Any, torch.compile(_Mod(), mode="reduce-overhead", fullgraph=True))
+            for _ in range(3):
+                got_next, got_normed = cast(
+                    tuple[torch.Tensor, torch.Tensor],
+                    compiled(y, residual, post, comb, pre_mix, weight),
+                )
+                torch.testing.assert_close(got_next, want_next, atol=2e-2, rtol=2e-2)
+                torch.testing.assert_close(got_normed, want_normed, atol=2e-2, rtol=2e-2)
 
-        graph = torch.cuda.CUDAGraph()
-        static_y = y.clone()
-        static_res = residual.clone()
-        static_post = post.clone()
-        static_comb = comb.clone()
-        static_pre = pre_mix.clone()
-        static_w = weight.clone()
-        ops.tp_all_reduce_hc_post_pre_rmsnorm(static_y, static_res, static_post, static_comb, static_pre, static_w, eps)
-        torch.cuda.synchronize()
-        with torch.cuda.graph(graph):
-            cg_next, cg_normed = cast(
-                tuple[torch.Tensor, torch.Tensor],
-                ops.tp_all_reduce_hc_post_pre_rmsnorm(
-                    static_y, static_res, static_post, static_comb, static_pre, static_w, eps
-                ),
-            )
-        graph.replay()
-        torch.cuda.synchronize()
-        torch.testing.assert_close(cg_next, want_next, atol=2e-2, rtol=2e-2)
-        torch.testing.assert_close(cg_normed, want_normed, atol=2e-2, rtol=2e-2)
+            graph = torch.cuda.CUDAGraph()
+            static_y = y.clone()
+            static_res = residual.clone()
+            static_post = post.clone()
+            static_comb = comb.clone()
+            static_pre = pre_mix.clone()
+            static_w = weight.clone()
+            ops.tp_all_reduce_hc_post_pre_rmsnorm(static_y, static_res, static_post, static_comb, static_pre, static_w, eps)
+            torch.cuda.synchronize()
+            with torch.cuda.graph(graph):
+                cg_next, cg_normed = cast(
+                    tuple[torch.Tensor, torch.Tensor],
+                    ops.tp_all_reduce_hc_post_pre_rmsnorm(
+                        static_y, static_res, static_post, static_comb, static_pre, static_w, eps
+                    ),
+                )
+            graph.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(cg_next, want_next, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(cg_normed, want_normed, atol=2e-2, rtol=2e-2)
+        finally:
+            torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
 
 
 if __name__ == "__main__":
