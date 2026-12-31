@@ -242,6 +242,17 @@ class FP4IndexedMatvecTest(unittest.TestCase):
         self.assertEqual(select_tiles(97, 170, 10, 4), (8, 256, 0, 4, 2, False))
         self.assertEqual(select_tiles(128, 576, 4, 6), (8, 512, 64, 4, 0, False))
 
+        # Wide-SM zero-barrier SwiGLU tile selector: disabled on 58-SM L4, enabled on 188-SM Blackwell.
+        self.assertIsNone(fp4_matvec_triton.select_swiglu_vec_tiles(5120, 32, 58))
+        self.assertEqual(fp4_matvec_triton.select_swiglu_vec_tiles(5120, 32, 188), (64, 2, 2, False))
+        self.assertEqual(fp4_matvec_triton.select_swiglu_vec_tiles(1536, 32, 188), (64, 2, 2, False))
+        self.assertEqual(fp4_matvec_triton.select_swiglu_vec_tiles(576, 32, 188), (64, 2, 2, True))
+        self.assertEqual(fp4_matvec_triton.select_swiglu_vec_tiles(512, 16, 188), (32, 2, 1, True))
+        self.assertEqual(fp4_matvec_triton.select_swiglu_vec_tiles(256, 32, 188), (16, 2, 1, True))
+        self.assertIsNone(fp4_matvec_triton.select_swiglu_vec_tiles(170, 10, 188))
+        self.assertIsNone(fp4_matvec_triton.select_swiglu_vec_tiles(5120, 8, 188))
+        self.assertIsNone(fp4_matvec_triton.select_swiglu_vec_tiles(2048, 2048, 188))
+
     @testutil.requires_cuda_triton
     def test_gpu_triton_matches_naive_and_reference(self) -> None:
         ref = plan.reference_of("vxpu::fp4_indexed_matvec")
@@ -506,6 +517,7 @@ class FP4IndexedMatvecTest(unittest.TestCase):
             "1x5120->4608 e=64 k=6",  # DeepSeek-V4.1-Flash TP=1 gate_up (N_out=2304, BN=8)
             "1x5120->576 e=64 k=6",  # DeepSeek-V4.1-Flash TP=8 gate_up (N_out=288, BN=4)
             "4x5120->1152 e=64 k=6",  # multi-token decode
+            "1x1536->134 e=16 k=6",  # multi-tile K > 1024 with masked tail + odd N_out=67
             "1x576->256 e=64 k=6 3d",  # non-pow2 K=576, BK_TAIL=64, SINGLE_MAIN=True
             "2x608->134 e=16 k=6",  # odd N_out=67 (non-multiple of BN) + masked BK_TAIL
             "2x896->512 e=16 k=4 float32",  # rem > BK // 2
@@ -577,6 +589,53 @@ class FP4IndexedMatvecTest(unittest.TestCase):
             rtol=2e-2,
             atol=2e-2,
         )
+
+        # Direct coverage of wide-SM zero-barrier _swiglu_u32_kernel so L4 CI tests it too.
+        swiglu_vec_kern = getattr(fp4_matvec_triton, "_swiglu_u32_kernel")
+        if torch.cuda.get_device_capability(x_big.device) >= (8, 0):
+            for spec, limit in (
+                ("1x5120->1152 e=32 k=6", 10.0),
+                ("1x1536->134 e=16 k=6", 10.0),
+                ("2x576->78 e=16 k=4 bfloat16", 0.0),
+                ("4x512->256 e=16 k=6 bs=16 int8 float32", 1.5),
+            ):
+                vx, vw, vs, vidx = op_mod.inputs(spec, device="cuda", seed=299)
+                vE, vN, vK, vnb, vtk = op_mod.validate_fp4_indexed_matvec_swiglu_args(vx, vw, vs, vidx, limit)
+                vbs = vK // vnb
+                cfg = fp4_matvec_triton.select_swiglu_vec_tiles(vK, vbs, 188)
+                assert cfg is not None
+                vt, vv, vwarps, vsingle = cfg
+                vw_i32 = (vw if vw.dtype == torch.uint8 else vw.view(torch.uint8)).view(torch.int32)
+                vs_e8m0 = vs.dtype == torch.float8_e8m0fnu
+                vs_raw = vs.view(torch.uint8) if vs_e8m0 else vs
+                vy = torch.empty((vx.shape[0], vtk, vN), dtype=vx.dtype, device="cuda")
+                swiglu_vec_kern[(vN * vx.shape[0] * vtk,)](
+                    vx.view(torch.int64), vw_i32, vs_raw, vidx, vy, vE, vN, vK, vnb, vtk,
+                    vx.stride(0) // 4, (vx.stride(1) // 4) if vx.ndim == 3 else 0,
+                    vw_i32.stride(0), vw_i32.stride(1), vs_raw.stride(0), vs_raw.stride(1),
+                    BLOCK_SIZE=vbs, T=vt, V_U32=vv, IS_E8M0=vs_e8m0,
+                    EVEN_K=(vK % (vt * vv * 8) == 0), SINGLE_TILE=vsingle,
+                    ALIGN4=(vw_i32.stride(1) % 4 == 0 and vw_i32.stride(0) % 4 == 0),
+                    swiglu_limit=limit, HAS_LIMIT=(limit > 0.0), num_warps=vwarps, num_stages=1,
+                )
+                torch.testing.assert_close(vy, cast(torch.Tensor, ref.fn(vx, vw, vs, vidx, limit)), rtol=2e-2, atol=2e-2)
+
+            # Verify asymmetric clamp and PropagateNan.ALL on _swiglu_u32_kernel directly.
+            for x_in, s_in in ((x_big, s_one), (x_big, s_nan), (x_nan, s_one)):
+                vy_n = torch.empty((1, 1, 8), dtype=torch.bfloat16, device="cuda")
+                w_i32_n = w_sign.view(torch.int32)
+                s_u8_n = s_in.view(torch.uint8)
+                swiglu_vec_kern[(8,)](
+                    x_in.view(torch.int64), w_i32_n, s_u8_n, idx_zero, vy_n, 1, 8, 512, 16, 1,
+                    x_in.stride(0) // 4, 0, w_i32_n.stride(0), w_i32_n.stride(1),
+                    s_u8_n.stride(0), s_u8_n.stride(1),
+                    BLOCK_SIZE=32, T=32, V_U32=2, IS_E8M0=True, EVEN_K=True, SINGLE_TILE=True,
+                    ALIGN4=True, swiglu_limit=10.0, HAS_LIMIT=True, num_warps=1, num_stages=1,
+                )
+                torch.testing.assert_close(
+                    vy_n, cast(torch.Tensor, ref.fn(x_in, w_sign, s_in, idx_zero, 10.0)),
+                    rtol=1e-2, atol=1e-2, equal_nan=True,
+                )
 
     @testutil.requires_cuda_triton
     def test_gpu_swiglu_compile_cuda_graph_and_lowering(self) -> None:
