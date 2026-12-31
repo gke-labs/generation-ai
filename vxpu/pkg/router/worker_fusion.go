@@ -260,8 +260,8 @@ func rewriteDefineFunctionWithPagedKV(req *pb.DefineFunctionRequest, device stri
 			})
 		}
 	}
-	if kernelplan.NormalizeDeviceType(device) == "tpu" && hasWhileLoop(cur.GetOps()) {
-		if lowered, lowerSummary := lowerTPUWhileLoops(cur); len(lowerSummary) > 0 {
+	if hasWhileLoop(cur.GetOps()) {
+		if lowered, lowerSummary := lowerWhileLoopsForDevice(cur, device); len(lowerSummary) > 0 {
 			cur = lowered
 			summary = append(summary, lowerSummary...)
 		}

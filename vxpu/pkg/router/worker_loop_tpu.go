@@ -21,11 +21,13 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pb "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1"
+	"github.com/gke-labs/generation-ai/vxpu/pkg/kernelplan"
 )
 
 const (
-	whileLoopFixedScanRuleName = "while_loop_fixed_scan"
-	whileLoopSubgraphsRuleName = "while_loop_subgraphs"
+	whileLoopFixedScanRuleName      = "while_loop_fixed_scan"
+	whileLoopFixedSubgraphsRuleName = "while_loop_fixed_subgraphs"
+	whileLoopSubgraphsRuleName      = "while_loop_subgraphs"
 )
 
 type intDtypeSpec struct {
@@ -44,12 +46,20 @@ var scalarIntDtypes = map[string]intDtypeSpec{
 	"int8": {"int8", math.MinInt8, math.MaxInt8}, "uint8": {"uint8", 0, math.MaxUint8},
 }
 
-// lowerTPUWhileLoops assigns an explicit WhileLoopLowering to every
-// UNSPECIFIED WhileLoopOp targeting TPU. It selects SCAN with a proven
-// fixed_iterations count for constant-bound counter loops (and trivially true
-// loops bounded by max_iterations) and selects SUBGRAPHS otherwise, except
-// inside an explicit NATIVE or SCAN outer loop where SUBGRAPHS is invalid.
-func lowerTPUWhileLoops(req *pb.DefineFunctionRequest) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
+// lowerWhileLoopsForDevice assigns an explicit WhileLoopLowering to eligible
+// UNSPECIFIED WhileLoopOp nodes for TPU and CUDA targets. On TPU, it selects
+// SCAN with a proven fixed_iterations count for constant-bound counter loops
+// (and trivially true loops bounded by max_iterations) and selects SUBGRAPHS
+// otherwise, except inside an explicit NATIVE or SCAN outer loop where
+// SUBGRAPHS is invalid. On CUDA, it selects SUBGRAPHS with a proven
+// fixed_iterations count outside explicit NATIVE or SCAN outer loops so
+// TensorWorker skips per-step cond evaluation and device-to-host syncs, while
+// leaving dynamic and early-exit loops untouched.
+func lowerWhileLoopsForDevice(req *pb.DefineFunctionRequest, device string) (*pb.DefineFunctionRequest, []*pb.FunctionRewriteRuleInfo) {
+	normDev := kernelplan.NormalizeDeviceType(device)
+	if normDev != "tpu" && normDev != "cuda" {
+		return req, nil
+	}
 	if req == nil || len(req.GetOps()) == 0 || slices.Contains(req.GetBoundInputHandles(), 0) {
 		return req, nil
 	}
@@ -63,18 +73,48 @@ func lowerTPUWhileLoops(req *pb.DefineFunctionRequest) (*pb.DefineFunctionReques
 	if !ok {
 		return req, nil
 	}
-	scanCount, subgraphsCount, _ := applyTPUWhileLoops(root, false)
-	if scanCount == 0 && subgraphsCount == 0 {
+	var scanCount, fixedSubgraphsCount, subgraphsCount int
+	if normDev == "tpu" {
+		scanCount, subgraphsCount, _ = applyTPUWhileLoops(root, false)
+	} else {
+		fixedSubgraphsCount = applyCUDAWhileLoops(root, false)
+	}
+	if scanCount == 0 && fixedSubgraphsCount == 0 && subgraphsCount == 0 {
 		return req, nil
 	}
 	var summary []*pb.FunctionRewriteRuleInfo
 	if scanCount > 0 {
 		summary = append(summary, &pb.FunctionRewriteRuleInfo{Rule: whileLoopFixedScanRuleName, AppliedCount: uint32(scanCount)})
 	}
+	if fixedSubgraphsCount > 0 {
+		summary = append(summary, &pb.FunctionRewriteRuleInfo{Rule: whileLoopFixedSubgraphsRuleName, AppliedCount: uint32(fixedSubgraphsCount)})
+	}
 	if subgraphsCount > 0 {
 		summary = append(summary, &pb.FunctionRewriteRuleInfo{Rule: whileLoopSubgraphsRuleName, AppliedCount: uint32(subgraphsCount)})
 	}
 	return out, summary
+}
+
+func applyCUDAWhileLoops(g *loopGraph, insideWholeGraph bool) int {
+	fixedSubgraphsCount := 0
+	for i := range g.ops {
+		wl := g.ops[i].op.GetWhileLoop()
+		if wl == nil {
+			continue
+		}
+		lw := wl.GetLowering()
+		childWhole := insideWholeGraph || lw == pb.WhileLoopLowering_WHILE_LOOP_LOWERING_NATIVE || lw == pb.WhileLoopLowering_WHILE_LOOP_LOWERING_SCAN
+		fixedSubgraphsCount += applyCUDAWhileLoops(g.ops[i].cond, childWhole)
+		fixedSubgraphsCount += applyCUDAWhileLoops(g.ops[i].body, childWhole)
+		if lw != pb.WhileLoopLowering_WHILE_LOOP_LOWERING_UNSPECIFIED || insideWholeGraph {
+			continue
+		}
+		if iters, ok := detectFixedWhileLoopIterations(g, i); ok {
+			wl.Lowering, wl.FixedIterations = pb.WhileLoopLowering_WHILE_LOOP_LOWERING_SUBGRAPHS, iters
+			fixedSubgraphsCount++
+		}
+	}
+	return fixedSubgraphsCount
 }
 
 func applyTPUWhileLoops(g *loopGraph, insideWholeGraph bool) (scanCount, subgraphsCount int, hasSubgraphs bool) {

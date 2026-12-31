@@ -1235,6 +1235,13 @@ counter or a trivially true condition with `max_iterations`, it sets
 as one on-device program without host syncs. Otherwise, the router sets
 `WHILE_LOOP_LOWERING_SUBGRAPHS` so the TPU executor compiles the loop's
 subgraphs directly instead of failing on unsupported `higher_order.while_loop`.
+On CUDA sessions, the same pass annotates each `WHILE_LOOP_LOWERING_UNSPECIFIED`
+loop with a proven positive constant trip count when it is not nested inside an
+explicit `WHILE_LOOP_LOWERING_NATIVE` or `WHILE_LOOP_LOWERING_SCAN` loop. It
+sets `WHILE_LOOP_LOWERING_SUBGRAPHS` and `fixed_iterations` so `TensorWorker`
+runs the fixed host loop without compiling or evaluating `cond`, avoiding
+per-step device-to-host synchronization. Dynamic and EOS-stopping loops on CUDA
+stay `WHILE_LOOP_LOWERING_UNSPECIFIED`.
 
 After SSA fusion and loop buffer donation, `vxpu-router` runs a lossless
 speculative decoding transform on CPU and CUDA `WhileLoopOp` decode graphs at
