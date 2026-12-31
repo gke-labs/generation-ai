@@ -50,10 +50,10 @@ _base_applies = make_triton_applies(
 
 def _cuda_sm_count(device: torch.device) -> int:
     """Returns the cached SM count for a CUDA device without forcing host sync."""
-    idx = device.index
+    cuda_mod: Any = torch.cuda
+    idx = device.index if ":" in str(device) else int(cuda_mod.current_device())
     count = _SM_COUNTS.get(idx)
     if count is None:
-        cuda_mod: Any = torch.cuda
         props: Any = cuda_mod.get_device_properties(idx)
         count = int(props.multi_processor_count)
         _SM_COUNTS[idx] = count

@@ -243,6 +243,54 @@ class HCMixesCudaTest(unittest.TestCase):
         for g, w in zip(got_hi, want_hi):
             torch.testing.assert_close(g, w, atol=1e-4, rtol=1e-4)
 
+        # Verify hc_eps=0.0 with extreme comb logit spread (reducible support + near-FLT_MIN
+        # entry) stays finite and matches reference without u_i * v_j overflow to NaN.
+        x_ext = torch.zeros((1, 1, 4, 64), device="cuda", dtype=torch.bfloat16)
+        fn_ext = torch.zeros((24, 256), device="cuda", dtype=torch.float32)
+        sc_ext = torch.zeros((3,), device="cuda", dtype=torch.float32)
+        bs_ext = torch.zeros((24,), device="cuda", dtype=torch.float32)
+        bs_ext[8:] = torch.tensor(
+            [
+                -87.0,
+                -200.0,
+                -200.0,
+                0.0,
+                -200.0,
+                0.0,
+                -200.0,
+                -200.0,
+                -200.0,
+                0.0,
+                0.0,
+                -200.0,
+                -200.0,
+                -200.0,
+                -200.0,
+                0.0,
+            ],
+            device="cuda",
+            dtype=torch.float32,
+        )
+        for iters_ext in (4, 20):
+            got_ext = cast(
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+                triton_impl.fn(x_ext, fn_ext, sc_ext, bs_ext, iters_ext, 1e-20, 0.0),
+            )
+            want_ext = cast(
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+                ref_impl.fn(x_ext, fn_ext, sc_ext, bs_ext, iters_ext, 1e-20, 0.0),
+            )
+            for g, w in zip(got_ext, want_ext):
+                self.assertTrue(bool(torch.isfinite(g).all()))
+                torch.testing.assert_close(g, w, atol=1e-4, rtol=1e-4)
+
+        # Verify _cuda_sm_count resolves unindexed torch.device("cuda") cleanly.
+        sm_count_fn: Any = getattr(hc_mixes_triton, "_cuda_sm_count")
+        self.assertEqual(
+            sm_count_fn(torch.device("cuda")),
+            sm_count_fn(torch.device("cuda:0")),
+        )
+
     def test_compile_lower_and_cudagraph_capture(self) -> None:
         args = mixes_mod.inputs("1x1x4x5120 bfloat16", "cuda", seed=19)
         x, hc_fn, hc_scale, hc_base, iters, norm_eps, hc_eps = args

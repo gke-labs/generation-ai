@@ -60,6 +60,35 @@ def _load_w_1d(ptr, row_valid, offs, lim, EVEN_K: tl.constexpr, EVEN_N: tl.const
 
 
 @triton.jit
+def _load_norm_scales(
+    partial_sq_ptr,
+    scale_ptr,
+    row,
+    inv_k_f32,
+    norm_eps_f32,
+    SPLIT_K: tl.constexpr,
+    SK_PAD: tl.constexpr,
+):
+    """Reduces partial sum-of-squares across SPLIT_K and returns rsqrt-scaled (s0, s1, s2)."""
+    if SPLIT_K == 1:
+        sq_sum = tl.load(partial_sq_ptr + row).to(tl.float32)
+    else:
+        sk_offs = tl.arange(0, SK_PAD)
+        if SPLIT_K == SK_PAD:
+            sq_vals = tl.load(partial_sq_ptr + row * SPLIT_K + sk_offs).to(tl.float32)
+        else:
+            sq_vals = tl.load(
+                partial_sq_ptr + row * SPLIT_K + sk_offs, mask=sk_offs < SPLIT_K, other=0.0
+            ).to(tl.float32)
+        sq_sum = tl.sum(sq_vals, axis=0)
+    rsqrt = tl.rsqrt(sq_sum * inv_k_f32 + norm_eps_f32)
+    s0 = tl.load(scale_ptr).to(tl.float32) * rsqrt
+    s1 = tl.load(scale_ptr + 1).to(tl.float32) * rsqrt
+    s2 = tl.load(scale_ptr + 2).to(tl.float32) * rsqrt
+    return s0, s1, s2
+
+
+@triton.jit
 def hc_mixes_proj_norm_kernel(
     x_ptr,
     w_ptr,
@@ -158,6 +187,55 @@ def hc_mixes_proj_norm_kernel(
 
 
 @triton.jit
+def _dual_sinkhorn_4x4_step(
+    a00,
+    a01,
+    a02,
+    a03,
+    a10,
+    a11,
+    a12,
+    a13,
+    a20,
+    a21,
+    a22,
+    a23,
+    a30,
+    a31,
+    a32,
+    a33,
+    u0,
+    u1,
+    u2,
+    u3,
+    v0,
+    v1,
+    v2,
+    v3,
+    hc_eps_f32,
+):
+    """Performs one row-then-column dual-potential Sinkhorn update for a 4x4 matrix."""
+    s0 = (a00 * v0 + a01 * v1) + (a02 * v2 + a03 * v3)
+    s1 = (a10 * v0 + a11 * v1) + (a12 * v2 + a13 * v3)
+    s2 = (a20 * v0 + a21 * v1) + (a22 * v2 + a23 * v3)
+    s3 = (a30 * v0 + a31 * v1) + (a32 * v2 + a33 * v3)
+    u0 = u0 * _rcp_fast(u0 * s0 + hc_eps_f32)
+    u1 = u1 * _rcp_fast(u1 * s1 + hc_eps_f32)
+    u2 = u2 * _rcp_fast(u2 * s2 + hc_eps_f32)
+    u3 = u3 * _rcp_fast(u3 * s3 + hc_eps_f32)
+
+    k0 = (a00 * u0 + a10 * u1) + (a20 * u2 + a30 * u3)
+    k1 = (a01 * u0 + a11 * u1) + (a21 * u2 + a31 * u3)
+    k2 = (a02 * u0 + a12 * u1) + (a22 * u2 + a32 * u3)
+    k3 = (a03 * u0 + a13 * u1) + (a23 * u2 + a33 * u3)
+    v0 = v0 * _rcp_fast(v0 * k0 + hc_eps_f32)
+    v1 = v1 * _rcp_fast(v1 * k1 + hc_eps_f32)
+    v2 = v2 * _rcp_fast(v2 * k2 + hc_eps_f32)
+    v3 = v3 * _rcp_fast(v3 * k3 + hc_eps_f32)
+    return u0, u1, u2, u3, v0, v1, v2, v3
+
+
+@triton.jit
 def _dual_sinkhorn_4x4(
     a00,
     a01,
@@ -180,9 +258,9 @@ def _dual_sinkhorn_4x4(
 ):
     """Runs registerized 4x4 Sinkhorn-Knopp via dual scaling potentials u and v.
 
-    Maintains C = diag(u) @ A @ diag(v) in scalar registers with zero warp shuffles
-    and updates only the 4-element u and v vectors per iteration before forming the
-    final 4x4 matrix once.
+    Absorbs the initial column normalization into A so every column begins with
+    unit sum and dual potentials stay bounded even when hc_eps is zero, then
+    updates only the 4-element u and v vectors per iteration with zero shuffles.
     """
     m0 = tl.maximum(tl.maximum(a00, a01), tl.maximum(a02, a03))
     m1 = tl.maximum(tl.maximum(a10, a11), tl.maximum(a12, a13))
@@ -228,71 +306,112 @@ def _dual_sinkhorn_4x4(
     a32 = a32 * ir3 + hc_eps_f32
     a33 = a33 * ir3 + hc_eps_f32
 
+    ic0 = _rcp_fast((a00 + a10) + (a20 + a30) + hc_eps_f32)
+    ic1 = _rcp_fast((a01 + a11) + (a21 + a31) + hc_eps_f32)
+    ic2 = _rcp_fast((a02 + a12) + (a22 + a32) + hc_eps_f32)
+    ic3 = _rcp_fast((a03 + a13) + (a23 + a33) + hc_eps_f32)
+    a00 = a00 * ic0
+    a10 = a10 * ic0
+    a20 = a20 * ic0
+    a30 = a30 * ic0
+    a01 = a01 * ic1
+    a11 = a11 * ic1
+    a21 = a21 * ic1
+    a31 = a31 * ic1
+    a02 = a02 * ic2
+    a12 = a12 * ic2
+    a22 = a22 * ic2
+    a32 = a32 * ic2
+    a03 = a03 * ic3
+    a13 = a13 * ic3
+    a23 = a23 * ic3
+    a33 = a33 * ic3
+
     u0 = 1.0
     u1 = 1.0
     u2 = 1.0
     u3 = 1.0
-    v0 = _rcp_fast((a00 + a10) + (a20 + a30) + hc_eps_f32)
-    v1 = _rcp_fast((a01 + a11) + (a21 + a31) + hc_eps_f32)
-    v2 = _rcp_fast((a02 + a12) + (a22 + a32) + hc_eps_f32)
-    v3 = _rcp_fast((a03 + a13) + (a23 + a33) + hc_eps_f32)
+    v0 = 1.0
+    v1 = 1.0
+    v2 = 1.0
+    v3 = 1.0
 
     if ITERS <= 24:
         for _ in tl.static_range(ITERS - 1):
-            s0 = (a00 * v0 + a01 * v1) + (a02 * v2 + a03 * v3)
-            s1 = (a10 * v0 + a11 * v1) + (a12 * v2 + a13 * v3)
-            s2 = (a20 * v0 + a21 * v1) + (a22 * v2 + a23 * v3)
-            s3 = (a30 * v0 + a31 * v1) + (a32 * v2 + a33 * v3)
-            u0 = u0 * _rcp_fast(u0 * s0 + hc_eps_f32)
-            u1 = u1 * _rcp_fast(u1 * s1 + hc_eps_f32)
-            u2 = u2 * _rcp_fast(u2 * s2 + hc_eps_f32)
-            u3 = u3 * _rcp_fast(u3 * s3 + hc_eps_f32)
-
-            k0 = (a00 * u0 + a10 * u1) + (a20 * u2 + a30 * u3)
-            k1 = (a01 * u0 + a11 * u1) + (a21 * u2 + a31 * u3)
-            k2 = (a02 * u0 + a12 * u1) + (a22 * u2 + a32 * u3)
-            k3 = (a03 * u0 + a13 * u1) + (a23 * u2 + a33 * u3)
-            v0 = v0 * _rcp_fast(v0 * k0 + hc_eps_f32)
-            v1 = v1 * _rcp_fast(v1 * k1 + hc_eps_f32)
-            v2 = v2 * _rcp_fast(v2 * k2 + hc_eps_f32)
-            v3 = v3 * _rcp_fast(v3 * k3 + hc_eps_f32)
+            u0, u1, u2, u3, v0, v1, v2, v3 = _dual_sinkhorn_4x4_step(
+                a00,
+                a01,
+                a02,
+                a03,
+                a10,
+                a11,
+                a12,
+                a13,
+                a20,
+                a21,
+                a22,
+                a23,
+                a30,
+                a31,
+                a32,
+                a33,
+                u0,
+                u1,
+                u2,
+                u3,
+                v0,
+                v1,
+                v2,
+                v3,
+                hc_eps_f32,
+            )
     else:
         for _ in range(ITERS - 1):
-            s0 = (a00 * v0 + a01 * v1) + (a02 * v2 + a03 * v3)
-            s1 = (a10 * v0 + a11 * v1) + (a12 * v2 + a13 * v3)
-            s2 = (a20 * v0 + a21 * v1) + (a22 * v2 + a23 * v3)
-            s3 = (a30 * v0 + a31 * v1) + (a32 * v2 + a33 * v3)
-            u0 = u0 * _rcp_fast(u0 * s0 + hc_eps_f32)
-            u1 = u1 * _rcp_fast(u1 * s1 + hc_eps_f32)
-            u2 = u2 * _rcp_fast(u2 * s2 + hc_eps_f32)
-            u3 = u3 * _rcp_fast(u3 * s3 + hc_eps_f32)
-
-            k0 = (a00 * u0 + a10 * u1) + (a20 * u2 + a30 * u3)
-            k1 = (a01 * u0 + a11 * u1) + (a21 * u2 + a31 * u3)
-            k2 = (a02 * u0 + a12 * u1) + (a22 * u2 + a32 * u3)
-            k3 = (a03 * u0 + a13 * u1) + (a23 * u2 + a33 * u3)
-            v0 = v0 * _rcp_fast(v0 * k0 + hc_eps_f32)
-            v1 = v1 * _rcp_fast(v1 * k1 + hc_eps_f32)
-            v2 = v2 * _rcp_fast(v2 * k2 + hc_eps_f32)
-            v3 = v3 * _rcp_fast(v3 * k3 + hc_eps_f32)
+            u0, u1, u2, u3, v0, v1, v2, v3 = _dual_sinkhorn_4x4_step(
+                a00,
+                a01,
+                a02,
+                a03,
+                a10,
+                a11,
+                a12,
+                a13,
+                a20,
+                a21,
+                a22,
+                a23,
+                a30,
+                a31,
+                a32,
+                a33,
+                u0,
+                u1,
+                u2,
+                u3,
+                v0,
+                v1,
+                v2,
+                v3,
+                hc_eps_f32,
+            )
 
     return (
-        (u0 * v0) * a00,
-        (u0 * v1) * a01,
-        (u0 * v2) * a02,
-        (u0 * v3) * a03,
-        (u1 * v0) * a10,
-        (u1 * v1) * a11,
-        (u1 * v2) * a12,
-        (u1 * v3) * a13,
-        (u2 * v0) * a20,
-        (u2 * v1) * a21,
-        (u2 * v2) * a22,
-        (u2 * v3) * a23,
-        (u3 * v0) * a30,
-        (u3 * v1) * a31,
-        (u3 * v2) * a32,
-        (u3 * v3) * a33,
+        u0 * (v0 * a00),
+        u0 * (v1 * a01),
+        u0 * (v2 * a02),
+        u0 * (v3 * a03),
+        u1 * (v0 * a10),
+        u1 * (v1 * a11),
+        u1 * (v2 * a12),
+        u1 * (v3 * a13),
+        u2 * (v0 * a20),
+        u2 * (v1 * a21),
+        u2 * (v2 * a22),
+        u2 * (v3 * a23),
+        u3 * (v0 * a30),
+        u3 * (v1 * a31),
+        u3 * (v2 * a32),
+        u3 * (v3 * a33),
     )
 
 
@@ -318,22 +437,9 @@ def hc_mixes_reduce_sinkhorn_4_kernel(
     norm_eps_f32 = tl.cast(norm_eps, tl.float32)
     hc_eps_f32 = tl.cast(hc_eps, tl.float32)
 
-    if SPLIT_K == 1:
-        sq_sum = tl.load(partial_sq_ptr + row).to(tl.float32)
-    else:
-        sk_offs = tl.arange(0, SK_PAD)
-        if SPLIT_K == SK_PAD:
-            sq_vals = tl.load(partial_sq_ptr + row * SPLIT_K + sk_offs).to(tl.float32)
-        else:
-            sq_vals = tl.load(
-                partial_sq_ptr + row * SPLIT_K + sk_offs, mask=sk_offs < SPLIT_K, other=0.0
-            ).to(tl.float32)
-        sq_sum = tl.sum(sq_vals, axis=0)
-    rsqrt = tl.rsqrt(sq_sum * inv_k_f32 + norm_eps_f32)
-
-    s0 = tl.load(scale_ptr).to(tl.float32) * rsqrt
-    s1 = tl.load(scale_ptr + 1).to(tl.float32) * rsqrt
-    s2 = tl.load(scale_ptr + 2).to(tl.float32) * rsqrt
+    s0, s1, s2 = _load_norm_scales(
+        partial_sq_ptr, scale_ptr, row, inv_k_f32, norm_eps_f32, SPLIT_K, SK_PAD
+    )
 
     pm_row = partial_mixes_ptr + row * (SPLIT_K * 24)
     col = tl.arange(0, 32)
@@ -493,22 +599,9 @@ def hc_mixes_reduce_sinkhorn_kernel(
     norm_eps_f32 = tl.cast(norm_eps, tl.float32)
     hc_eps_f32 = tl.cast(hc_eps, tl.float32)
 
-    if SPLIT_K == 1:
-        sq_sum = tl.load(partial_sq_ptr + row).to(tl.float32)
-    else:
-        sk_offs = tl.arange(0, SK_PAD)
-        if SPLIT_K == SK_PAD:
-            sq_vals = tl.load(partial_sq_ptr + row * SPLIT_K + sk_offs).to(tl.float32)
-        else:
-            sq_vals = tl.load(
-                partial_sq_ptr + row * SPLIT_K + sk_offs, mask=sk_offs < SPLIT_K, other=0.0
-            ).to(tl.float32)
-        sq_sum = tl.sum(sq_vals, axis=0)
-    rsqrt = tl.rsqrt(sq_sum * inv_k_f32 + norm_eps_f32)
-
-    s0 = tl.load(scale_ptr).to(tl.float32) * rsqrt
-    s1 = tl.load(scale_ptr + 1).to(tl.float32) * rsqrt
-    s2 = tl.load(scale_ptr + 2).to(tl.float32) * rsqrt
+    s0, s1, s2 = _load_norm_scales(
+        partial_sq_ptr, scale_ptr, row, inv_k_f32, norm_eps_f32, SPLIT_K, SK_PAD
+    )
 
     pm_row = partial_mixes_ptr + row * (SPLIT_K * MIX_HC)
     r = tl.arange(0, HC_PAD)
