@@ -13,12 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fused Triton CUDA variant (gpu_triton) of vxpu::fp8_block_linear."""
+"""Fused Triton CUDA variants (gpu_triton) of vxpu::fp8_block_linear(_swiglu)."""
 
 from typing import Any, Optional, cast
 
 import torch
 
+from ... import plan
 from .. import variant
 from .._triton_util import (
     launch_device_context,
@@ -29,7 +30,13 @@ from .._triton_util import (
     require_cuda_triton,
     wrap_triton,
 )
-from . import DEFAULT_BLOCK_K, DEFAULT_BLOCK_N, validate_fp8_block_linear_args
+from . import (
+    DEFAULT_BLOCK_K,
+    DEFAULT_BLOCK_N,
+    apply_swiglu_f32,
+    validate_fp8_block_linear_args,
+    validate_fp8_block_linear_swiglu_args,
+)
 
 _MIN_FP8_CAPABILITY: tuple[int, int] = (8, 9)
 _MIN_SM100_CAPABILITY: tuple[int, int] = (10, 0)
@@ -73,7 +80,7 @@ def _applies(plan: Any, **ctx: Any) -> bool:
 
 
 def select_u32_tiles(
-    N: int, K: int, block_n: int, block_k: int, sm_count: int
+    N: int, K: int, block_n: int, block_k: int, sm_count: int, *, fuse_swiglu: bool = False
 ) -> tuple[int, int, int, int, bool] | None:
     """Selects (BN, T, V, num_warps, single_tile) for packed int32/int64 M=1 BF16 matvec.
 
@@ -81,17 +88,24 @@ def select_u32_tiles(
     BK=1024 loop cannot align with block_k. Uses BN=4 for very short K (<= 256), V=32
     for 32-aligned K in (256, 512], 2-warp single-tile for K in (512, 1024] to keep
     register usage below 40, and BN=1 128-bit W-pipelined tiles on narrow-N wide-K
-    projections to avoid tail-wave quantization on high-SM GPUs.
+    projections to avoid tail-wave quantization on high-SM GPUs. When fuse_swiglu is
+    True, N is the post-SwiGLU width and each output row consumes two weight rows
+    (gate and up), so BN=1 already matches unfused BN=2 activation reuse and BN=2
+    is reserved for short K <= 256 when both block_n and N are even.
     """
     if K % 16 != 0 or block_k < 16 or block_k % 16 != 0:
         return None
-    can_bn2 = block_n % 2 == 0 and N >= 2 * sm_count
-    can_bn4 = block_n % 4 == 0 and N >= 4 * sm_count
-    bn2 = 2 if (can_bn2 and N >= 10 * sm_count) else 1
+    n_rows = 2 * N if fuse_swiglu else N
+    if fuse_swiglu:
+        bn2 = 1
+        bn4 = 2 if (block_n % 2 == 0 and N % 2 == 0 and N >= 8 * sm_count) else 0
+    else:
+        bn2 = 2 if (block_n % 2 == 0 and N >= 10 * sm_count) else 1
+        bn4 = 4 if (block_n % 4 == 0 and N >= 16 * sm_count) else 0
 
     if K <= 256:
-        if can_bn4 and N >= 16 * sm_count:
-            return 4, 32, 8, 1, True
+        if bn4:
+            return bn4, 32, 8, 1, True
         return bn2, next_pow2(K // 16, minimum=16), 16, 1, True
     if K <= 512:
         if K % 32 == 0 and block_k % 32 == 0:
@@ -102,7 +116,7 @@ def select_u32_tiles(
     if K <= 1280:
         return bn2, 128, 16, 4, True
     if K < 2048:
-        if N < 16 * sm_count and 1024 % block_k == 0:
+        if n_rows < 16 * sm_count and 1024 % block_k == 0:
             return 1, 64, 16, 2, False
         return bn2, 128, 16, 4, True
     if 1024 % block_k != 0:
@@ -111,7 +125,7 @@ def select_u32_tiles(
 
 
 def select_vec16_tiles(
-    N: int, K: int, block_n: int, block_k: int, sm_count: int
+    N: int, K: int, block_n: int, block_k: int, sm_count: int, *, fuse_swiglu: bool = False
 ) -> tuple[int, int, int, int, bool] | None:
     """Selects (BN, T, V, num_warps, single_tile) for vectorized M=1 FP8 matvec.
 
@@ -119,10 +133,12 @@ def select_vec16_tiles(
     cannot align cleanly with block_k. Adapts BN, vector width V, and warp count to
     sm_count so narrow-N wide-K projections keep BN=2 activation/scale reuse and exact
     BK=1024 divisibility at 4 warps/CTA on high-SM GPUs without a second Split-K launch.
+    When fuse_swiglu is True, BN is always 1 (one gate row and one up row per CTA).
     """
     if K % 16 != 0 or block_k < 16 or block_k % 16 != 0:
         return None
-    can_bn2 = block_n % 2 == 0 and N >= 2 * sm_count
+    n_rows = 2 * N if fuse_swiglu else N
+    can_bn2 = not fuse_swiglu and block_n % 2 == 0 and N >= 2 * sm_count
     bn = 2 if (can_bn2 and N >= 10 * sm_count) else 1
     if K <= 512:
         t_size = next_pow2(K // 16, minimum=16)
@@ -130,19 +146,18 @@ def select_vec16_tiles(
     if K <= 1024:
         # A single warp covers BK=1024 with zero bar.sync and zero shared memory
         # once CTA count fills the GPU's SMs.
-        num_warps = 1 if (bn == 2 and (N // bn) >= 12 * sm_count) else 2
+        num_warps = 1 if ((fuse_swiglu or bn == 2) and (N // bn) >= 12 * sm_count) else 2
         return bn, 64, 16, num_warps, True
     if K <= 2048 and K % 1024 != 0:
         return bn, 128, 16, 4, True
     if 1024 % block_k != 0:
         return None
-    if K >= 2048 and N < 10 * sm_count:
+    if K >= 2048 and n_rows < 10 * sm_count:
         # Narrow-N wide-K projections on wide-SM GPUs (such as 1664x5120 and
         # 1152x5120 on 188-SM Blackwell) pair V=8 with T=128 and 4 warps/CTA to
-        # keep BN=2 (halving activation/scale L1/L2 traffic and CTA count vs BN=1)
-        # and exact BK=1024 divisibility at 33 registers (100% occupancy).
-        if can_bn2:
-            return 2, 128, 8, 4, False
+        # keep 2-row activation/scale reuse and exact BK=1024 divisibility at 100% occupancy.
+        if fuse_swiglu or can_bn2:
+            return (1 if fuse_swiglu else 2), 128, 8, 4, False
         if N < 8 * sm_count and 2048 % block_k == 0:
             return 1, 128, 16, 4, (K == 2048)
         return 1, 64, 16, 2, False
@@ -235,6 +250,83 @@ def _select_gemm_blocks(
     return bm, bn, bk, uniform_scale, num_stages
 
 
+def _try_launch_m1_matvec(
+    x2: torch.Tensor,
+    w_c: torch.Tensor,
+    sc_c: torch.Tensor,
+    bias_arg: torch.Tensor,
+    y: torch.Tensor,
+    N: int,
+    K: int,
+    sk: int,
+    block_n: int,
+    block_k: int,
+    has_bias: bool,
+    fuse_swiglu: bool,
+    swiglu_limit: float,
+    *,
+    traced: bool,
+) -> bool:
+    """Attempts to launch the packed u32 or vec16 M=1 matvec kernel; returns True on launch."""
+    sm_count, use_sm100 = _cuda_device_info(x2.device)
+    has_limit = fuse_swiglu and swiglu_limit > 0.0
+    if (
+        x2.dtype == torch.bfloat16
+        and _matvec_u32_kernel is not None
+        and w_c.storage_offset() % 4 == 0
+        and x2.storage_offset() % 4 == 0
+    ):
+        u32_cfg = select_u32_tiles(N, K, block_n, block_k, sm_count, fuse_swiglu=fuse_swiglu)
+        if u32_cfg is not None:
+            bn, t_size, vec_size, num_warps, single_tile = u32_cfg
+            bk = t_size * vec_size
+            matvec_u32_kernel: Any = wrap_triton(_matvec_u32_kernel, traced=traced)
+            matvec_u32_kernel[((N + bn - 1) // bn,)](
+                x2.view(torch.int64),
+                w_c.view(torch.int32),
+                sc_c,
+                bias_arg,
+                y,
+                N,
+                K,
+                sk,
+                BLOCK_N_SCALE=block_n,
+                BLOCK_K_SCALE=block_k,
+                BN=bn,
+                T=t_size,
+                V=vec_size,
+                USE_SM100=use_sm100,
+                EVEN_K=(K % bk == 0),
+                EVEN_N=(N % bn == 0),
+                SINGLE_TILE=single_tile,
+                HAS_BIAS=has_bias,
+                swiglu_limit=float(swiglu_limit),
+                FUSE_SWIGLU=fuse_swiglu,
+                HAS_LIMIT=has_limit,
+                num_warps=num_warps,
+                num_stages=1,
+            )
+            return True
+    vec16_cfg = select_vec16_tiles(N, K, block_n, block_k, sm_count, fuse_swiglu=fuse_swiglu)
+    if vec16_cfg is not None:
+        bn, t_size, vec_size, num_warps, single_tile = vec16_cfg
+        bk = t_size * vec_size
+        matvec_vec16_kernel: Any = wrap_triton(_matvec_vec16_kernel, traced=traced)
+        matvec_vec16_kernel[((N + bn - 1) // bn,)](
+            x2, w_c, sc_c, bias_arg, y, N, K, sk,
+            BLOCK_N_SCALE=block_n, BLOCK_K_SCALE=block_k,
+            BN=bn, T=t_size, V=vec_size,
+            EVEN_K=(K % bk == 0), EVEN_N=(N % bn == 0),
+            SINGLE_TILE=single_tile, HAS_BIAS=has_bias,
+            swiglu_limit=float(swiglu_limit),
+            FUSE_SWIGLU=fuse_swiglu,
+            HAS_LIMIT=has_limit,
+            num_warps=num_warps, num_stages=1 if single_tile else 2,
+        )
+        return True
+    return False
+
+
 def _launch_fp8_block_linear(
     x2: torch.Tensor,
     w_c: torch.Tensor,
@@ -257,56 +349,11 @@ def _launch_fp8_block_linear(
     bias_arg = bias_c if bias_c is not None else sc_c
 
     if type(M) is int and M <= _MATVEC_MAX_ROWS:
-        if M == 1:
-            sm_count, use_sm100 = _cuda_device_info(x2.device)
-            if (
-                x2.dtype == torch.bfloat16
-                and _matvec_u32_kernel is not None
-                and w_c.storage_offset() % 4 == 0
-                and x2.storage_offset() % 4 == 0
-            ):
-                u32_cfg = select_u32_tiles(N, K, block_n, block_k, sm_count)
-                if u32_cfg is not None:
-                    bn, t_size, vec_size, num_warps, single_tile = u32_cfg
-                    bk = t_size * vec_size
-                    matvec_u32_kernel: Any = wrap_triton(_matvec_u32_kernel, traced=traced)
-                    matvec_u32_kernel[((N + bn - 1) // bn,)](
-                        x2.view(torch.int64),
-                        w_c.view(torch.int32),
-                        sc_c,
-                        bias_arg,
-                        y,
-                        N,
-                        K,
-                        sk,
-                        BLOCK_N_SCALE=block_n,
-                        BLOCK_K_SCALE=block_k,
-                        BN=bn,
-                        T=t_size,
-                        V=vec_size,
-                        USE_SM100=use_sm100,
-                        EVEN_K=(K % bk == 0),
-                        EVEN_N=(N % bn == 0),
-                        SINGLE_TILE=single_tile,
-                        HAS_BIAS=has_bias,
-                        num_warps=num_warps,
-                        num_stages=1,
-                    )
-                    return
-            vec16_cfg = select_vec16_tiles(N, K, block_n, block_k, sm_count)
-            if vec16_cfg is not None:
-                bn, t_size, vec_size, num_warps, single_tile = vec16_cfg
-                bk = t_size * vec_size
-                matvec_vec16_kernel: Any = wrap_triton(_matvec_vec16_kernel, traced=traced)
-                matvec_vec16_kernel[((N + bn - 1) // bn,)](
-                    x2, w_c, sc_c, bias_arg, y, N, K, sk,
-                    BLOCK_N_SCALE=block_n, BLOCK_K_SCALE=block_k,
-                    BN=bn, T=t_size, V=vec_size,
-                    EVEN_K=(K % bk == 0), EVEN_N=(N % bn == 0),
-                    SINGLE_TILE=single_tile, HAS_BIAS=has_bias,
-                    num_warps=num_warps, num_stages=1 if single_tile else 2,
-                )
-                return
+        if M == 1 and _try_launch_m1_matvec(
+            x2, w_c, sc_c, bias_arg, y, N, K, sk, block_n, block_k,
+            has_bias, False, 0.0, traced=traced,
+        ):
+            return
         bn, bk, bk_tail, num_warps, scale_mode, use_1d = select_matvec_tiles(
             M, N, K, block_n, block_k
         )
@@ -366,22 +413,30 @@ def _run_fp8_block_linear(
     bias: torch.Tensor | None,
     block_n: int,
     block_k: int,
+    fuse_swiglu: bool = False,
+    swiglu_limit: float = 0.0,
     *,
     traced: bool = False,
 ) -> torch.Tensor:
-    """Validates inputs and executes block-scaled FP8 linear eagerly or through wrap_triton."""
+    """Validates inputs and executes block-scaled FP8 linear (with optional SwiGLU) on CUDA."""
     require_cuda_triton(
         x, _matvec_u32_kernel, _matvec_vec16_kernel, _matvec_1d_kernel, _matvec_kernel, _gemm_kernel
     )
 
-    K, N = validate_fp8_block_linear_args(x, weight, weight_scale_inv, bias, block_n, block_k)
+    K, N = (
+        validate_fp8_block_linear_swiglu_args(
+            x, weight, weight_scale_inv, bias, block_n, block_k, swiglu_limit
+        )
+        if fuse_swiglu
+        else validate_fp8_block_linear_args(x, weight, weight_scale_inv, bias, block_n, block_k)
+    )
     is_2d = x.ndim == 2
     x2 = x if is_2d else x.reshape(-1, K)
     if not x2.is_contiguous():
         x2 = x2.contiguous()
     M: int | torch.SymInt = x2.shape[0]
-    y = torch.empty((M, N), dtype=x.dtype, device=x.device)
     if type(M) is int and M == 0:
+        y = torch.empty((0, N), dtype=x.dtype, device=x.device)
         return y if is_2d else y.reshape(tuple(x.shape[:-1]) + (N,))
 
     w_c = weight if weight.is_contiguous() else weight.contiguous()
@@ -389,6 +444,25 @@ def _run_fp8_block_linear(
     bias_c = None if bias is None else (bias if bias.is_contiguous() else bias.contiguous())
     sk = int(sc_c.shape[1])
 
+    if fuse_swiglu:
+        if type(M) is int and M == 1:
+            y = torch.empty((1, N), dtype=x.dtype, device=x.device)
+            bias_arg = bias_c if bias_c is not None else sc_c
+            with launch_device_context(x.device, traced=traced):
+                if _try_launch_m1_matvec(
+                    x2, w_c, sc_c, bias_arg, y, N, K, sk, block_n, block_k,
+                    bias_c is not None, True, swiglu_limit, traced=traced,
+                ):
+                    return y if is_2d else y.reshape(tuple(x.shape[:-1]) + (N,))
+        y_gu = torch.empty((M, 2 * N), dtype=torch.float32, device=x.device)
+        with launch_device_context(x.device, traced=traced):
+            _launch_fp8_block_linear(
+                x2, w_c, sc_c, bias_c, y_gu, M, 2 * N, K, sk, block_n, block_k, traced=traced
+            )
+        y = apply_swiglu_f32(y_gu, swiglu_limit).to(x.dtype)
+        return y if is_2d else y.reshape(tuple(x.shape[:-1]) + (N,))
+
+    y = torch.empty((M, N), dtype=x.dtype, device=x.device)
     with launch_device_context(x.device, traced=traced):
         _launch_fp8_block_linear(
             x2, w_c, sc_c, bias_c, y, M, N, K, sk, block_n, block_k, traced=traced
@@ -431,4 +505,58 @@ def gpu_triton(
         )
     return _run_fp8_block_linear(
         x, weight, weight_scale_inv, bias, int(block_n), int(block_k), traced=False
+    )
+
+
+@register_triton_op("vxpu_triton::fp8_block_linear_swiglu")
+def _fp8_block_linear_swiglu_triton_op(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    block_n: int,
+    block_k: int,
+    swiglu_limit: float = 0.0,
+) -> torch.Tensor:
+    return _run_fp8_block_linear(
+        x, weight, weight_scale_inv, bias, block_n, block_k, True, swiglu_limit, traced=True
+    )
+
+
+@plan.implementation(
+    "vxpu::fp8_block_linear_swiglu",
+    "gpu_triton",
+    when="fused Triton CUDA block-scaled FP8 linear with SwiGLU epilogue (SM >= 8.9)",
+    applies=_applies,
+)
+def gpu_triton_swiglu(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    block_n: int = DEFAULT_BLOCK_N,
+    block_k: int = DEFAULT_BLOCK_K,
+    swiglu_limit: float = 0.0,
+    *,
+    tk: Any = None,
+) -> torch.Tensor:
+    """Computes block-scaled FP8 linear with fused SwiGLU on CUDA in one Triton launch for b=1."""
+    if tk is not None:
+        op_ns: Any = getattr(torch.ops, "vxpu_triton")
+        return cast(
+            torch.Tensor,
+            op_ns.fp8_block_linear_swiglu(
+                x, weight, weight_scale_inv, bias, int(block_n), int(block_k), float(swiglu_limit)
+            ),
+        )
+    return _run_fp8_block_linear(
+        x,
+        weight,
+        weight_scale_inv,
+        bias,
+        int(block_n),
+        int(block_k),
+        True,
+        float(swiglu_limit),
+        traced=False,
     )

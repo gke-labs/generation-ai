@@ -13,11 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Input builder and argument validation for vxpu::fp8_block_linear."""
+"""Input builder and argument validation for vxpu::fp8_block_linear(_swiglu)."""
 
 import math
 
 import torch
+import torch.nn.functional as F
 
 DEFAULT_BLOCK_N: int = 128
 DEFAULT_BLOCK_K: int = 128
@@ -95,6 +96,40 @@ def validate_fp8_block_linear_args(
                 f"fp8_block_linear: bias dtype must be bfloat16, float16, or float32, got {bias.dtype}"
             )
     return K, N
+
+
+def validate_fp8_block_linear_swiglu_args(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    bias: torch.Tensor | None,
+    block_n: int,
+    block_k: int,
+    swiglu_limit: float = 0.0,
+) -> tuple[int, int]:
+    """Validates arguments for vxpu::fp8_block_linear_swiglu over [2*N, K] [gate; up] weights.
+
+    Returns (K, N) where N is the post-SwiGLU output width without specializing symbolic leading dims.
+    """
+    K, n2 = validate_fp8_block_linear_args(x, weight, weight_scale_inv, bias, block_n, block_k)
+    if n2 % 2 != 0:
+        raise ValueError(
+            f"fp8_block_linear_swiglu: weight N ({n2}) must be even for [gate; up] split"
+        )
+    if not math.isfinite(swiglu_limit) or swiglu_limit < 0.0:
+        raise ValueError(
+            f"fp8_block_linear_swiglu: swiglu_limit must be finite and non-negative, got {swiglu_limit}"
+        )
+    return K, n2 // 2
+
+
+def apply_swiglu_f32(gu_f32: torch.Tensor, swiglu_limit: float) -> torch.Tensor:
+    """Applies contiguous [gate; up] SwiGLU with optional DeepSeek-V4.1 clamping in float32."""
+    gate, up = gu_f32.chunk(2, dim=-1)
+    if swiglu_limit > 0.0:
+        gate = gate.clamp(max=swiglu_limit)
+        up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
+    return F.silu(gate) * up
 
 
 def inputs(

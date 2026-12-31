@@ -24,8 +24,9 @@ from unittest import mock
 import torch
 
 from . import lower, ops, plan, plan_pb2, testutil, worker_server
-from .kernel_tools.check import run_check
+from .kernel_tools.check import find_inputs, run_check
 from .kernels import fp8_block_linear as fp8_block_mod
+from .kernels import fp8_block_linear_swiglu as fp8_block_swiglu_mod
 from .kernels.fp8_block_linear import gpu_triton as gpu_triton_mod
 
 
@@ -76,6 +77,41 @@ class _FP8BlockLinearModule(torch.nn.Module):
             torch.Tensor,
             torch.ops.vxpu.fp8_block_linear.default(
                 x, self.weight, self.weight_scale_inv, self.bias, self.block_n, self.block_k
+            ),
+        )
+
+
+class _FP8BlockLinearSwiGLUModule(torch.nn.Module):
+    """Minimal module exercising vxpu::fp8_block_linear_swiglu for export, compile, and lowering."""
+
+    def __init__(
+        self,
+        weight: torch.Tensor,
+        weight_scale_inv: torch.Tensor,
+        bias: torch.Tensor | None,
+        block_n: int,
+        block_k: int,
+        swiglu_limit: float,
+    ) -> None:
+        super().__init__()
+        self.register_buffer("weight", weight)
+        self.register_buffer("weight_scale_inv", weight_scale_inv)
+        self.register_buffer("bias", bias)
+        self.block_n = block_n
+        self.block_k = block_k
+        self.swiglu_limit = swiglu_limit
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return cast(
+            torch.Tensor,
+            torch.ops.vxpu.fp8_block_linear_swiglu.default(
+                x,
+                self.weight,
+                self.weight_scale_inv,
+                self.bias,
+                self.block_n,
+                self.block_k,
+                self.swiglu_limit,
             ),
         )
 
@@ -600,6 +636,252 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
                 got_compiled = cast(torch.Tensor, compiled_gm(nx))
                 self.assertEqual(got_compiled.shape, want.shape)
                 torch.testing.assert_close(got_compiled, want, rtol=2e-2, atol=2e-2)
+
+    def test_swiglu_registration_discovery_validation_and_cpu_parity(self) -> None:
+        """Verifies vxpu::fp8_block_linear_swiglu registration, kernel_tools discovery, clamping, and NaN."""
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        op = "vxpu::fp8_block_linear_swiglu"
+        impls = {im.name: im for im in plan.REGISTRY[op]}
+        self.assertIn("reference", impls)
+        self.assertIn("gpu_triton", impls)
+        self.assertTrue(impls["reference"].lowerable)
+        self.assertTrue(impls["gpu_triton"].lowerable)
+        self.assertIn("fp8_block_linear_swiglu", dir(ops))
+        self.assertIs(
+            worker_server.resolve_op("vxpu.fp8_block_linear_swiglu.default"),
+            torch.ops.vxpu.fp8_block_linear_swiglu.default,
+        )
+
+        # Verify kernel_tools discovery, SCORE_SHAPES, and CPU kernel-check.
+        self.assertIs(find_inputs(op), fp8_block_swiglu_mod.inputs)
+        self.assertTrue(fp8_block_swiglu_mod.SCORE_SHAPES)
+        res = run_check(op, "reference", "1x256->128 bn=32 bk=32 limit=10", device="cpu", repeat=2)
+        self.assertTrue(res.passed, f"CPU reference check failed: {res}")
+
+        # Verify meta tensor shape, context key, and symbolic-safe context extraction.
+        x, w, sc, bias, bn, bk, limit = fp8_block_swiglu_mod.inputs(
+            "1x256->128 bn=32 bk=32 bias limit=10", "cpu", seed=11
+        )
+        out_meta = cast(
+            torch.Tensor,
+            ops.fp8_block_linear_swiglu(
+                x.to("meta"), w.to("meta"), sc.to("meta"), bias.to("meta") if bias is not None else None, bn, bk, limit
+            ),
+        )
+        self.assertTrue(out_meta.is_meta)
+        self.assertEqual(out_meta.shape, (1, 64))
+        self.assertEqual(out_meta.dtype, x.dtype)
+
+        dev, key, ctx = ops.context(op, x, w, sc, bias, bn, bk, limit)
+        self.assertEqual((dev, key, ctx), ("cpu", "1x256->128 limit=10", {"swiglu_limit": 10.0, "rows": 1}))
+
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            s0 = shape_env.create_unbacked_symint()
+            fx = torch.empty((s0, 256), dtype=torch.bfloat16)
+            fw = torch.empty((128, 256), dtype=torch.float8_e4m3fn)
+            fsc = torch.empty((4, 8), dtype=torch.float32)
+            s_dev, _, s_ctx = ops.context(op, fx, fw, fsc, None, 32, 32, 10.0)
+            self.assertEqual(s_dev, "cpu")
+            self.assertNotIn("rows", s_ctx)
+            self.assertEqual(s_ctx["swiglu_limit"], 10.0)
+
+        # Validation rejects odd weight N and negative/non-finite swiglu_limit.
+        with self.assertRaises(ValueError):
+            fp8_block_swiglu_mod.inputs("1x128->65 limit=10", "cpu")
+        with self.assertRaises(ValueError):
+            ops.fp8_block_linear_swiglu(x, w, sc, bias, bn, bk, -1.0)
+        with self.assertRaises(ValueError):
+            ops.fp8_block_linear_swiglu(x, w, sc, bias, bn, bk, float("nan"))
+        with self.assertRaises(ValueError):
+            ops.fp8_block_linear_swiglu(x, w, sc, bias, bn, bk, float("inf"))
+
+        # Verify clamped, unclamped, asymmetric clamp, bias, non-divisible block_n, and 3D parity.
+        for spec in (
+            "1x256->128 bn=32 bk=32 limit=10",
+            "1x256->128 bn=32 bk=32",
+            "1x256->192 bn=128 bk=128 bias limit=7",
+            "2x3x195->130 float16 limit=10",
+        ):
+            sx, sw, ssc, sbias, sbn, sbk, slimit = fp8_block_swiglu_mod.inputs(spec, "cpu", seed=17)
+            got = cast(
+                torch.Tensor,
+                torch.ops.vxpu.fp8_block_linear_swiglu.default(sx, sw, ssc, sbias, sbn, sbk, slimit),
+            )
+            linear_f32 = _explicit_reference(sx.float(), sw, ssc, sbias, sbn, sbk)
+            want = fp8_block_mod.apply_swiglu_f32(linear_f32, slimit).to(sx.dtype)
+            self.assertEqual(got.shape, want.shape)
+            self.assertEqual(got.dtype, want.dtype)
+            torch.testing.assert_close(got, want, rtol=1e-2, atol=1e-2)
+
+        empty_out = cast(
+            torch.Tensor,
+            torch.ops.vxpu.fp8_block_linear_swiglu.default(x[:0], w, sc, bias, bn, bk, limit),
+        )
+        self.assertEqual(empty_out.shape, (0, 64))
+        self.assertEqual(empty_out.dtype, x.dtype)
+
+        # Verify asymmetric clamping (negative gate unclamped, positive gate <= limit, |up| <= limit)
+        # and NaN propagation under clamped SwiGLU.
+        x_a = torch.ones((1, 32), dtype=torch.float32)
+        w_a = torch.ones((4, 32), dtype=torch.float8_e4m3fn)
+        sc_a = torch.ones((1, 1), dtype=torch.float32)
+        bias_a = torch.tensor([-50.0, 50.0, -50.0, 50.0], dtype=torch.float32)
+        # Linear outputs: gate=[-18, 82], up=[-18, 82]; limit=10 -> gate=[-18, 10], up=[-10, 10].
+        got_a = cast(
+            torch.Tensor, ops.fp8_block_linear_swiglu(x_a, w_a, sc_a, bias_a, 32, 32, 10.0)
+        )
+        want_a = fp8_block_mod.apply_swiglu_f32(
+            torch.tensor([[-18.0, 82.0, -18.0, 82.0]], dtype=torch.float32), 10.0
+        )
+        torch.testing.assert_close(got_a, want_a, rtol=1e-5, atol=1e-5)
+
+        sc_nan = torch.tensor([[float("nan")], [1.0]], dtype=torch.float32)
+        got_nan = cast(
+            torch.Tensor, ops.fp8_block_linear_swiglu(x_a, w_a, sc_nan, None, 2, 32, 10.0)
+        )
+        self.assertTrue(torch.isnan(got_nan).all())
+
+    @testutil.requires_cuda
+    def test_cuda_swiglu_parity_nan_compile_and_cudagraph(self) -> None:
+        """Verifies CUDA gpu_triton SwiGLU parity, NaN propagation, reduce-overhead compile, and CUDA Graph."""
+        op = "vxpu::fp8_block_linear_swiglu"
+        triton_impl = next(im for im in plan.REGISTRY[op] if im.name == "gpu_triton")
+        plan_mod: Any = plan
+        if triton_impl.applies is None or not triton_impl.applies(plan_mod.default_plan("cuda"), rows=1):
+            self.skipTest("gpu_triton requires Triton and CUDA SM >= 8.9")
+
+        ref_impl = plan.reference_of(op)
+        assert ref_impl is not None
+        ops_mod: Any = ops
+
+        # Cover u32 multi-tile (TP=4 shared expert 1x5120->576), block_n boundary crossing
+        # (N=576 not divisible by bn=128), u32 single-tile BN=1 & BN=2, unclamped, bias,
+        # vec16 (fp16/fp32), odd-K/M>1 fallbacks, 3D input, and zero rows.
+        for spec in (
+            "1x5120->1152 bn=32 bk=32 limit=10",
+            "1x5120->1152 bn=128 bk=128 limit=10",
+            "1x5120->1152 bn=32 bk=32 bias limit=10",
+            "1x5120->1152 bn=32 bk=32",
+            "1x256->2048 bn=32 bk=32 limit=10",
+            "1x512->1152 bn=32 bk=32 bias limit=10",
+            "1x1024->512 bn=32 bk=32",
+            "1x256->128 float16 limit=10",
+            "1x5120->1152 bn=32 bk=32 float32 limit=10",
+            "1x1x256->128 bn=32 bk=32 limit=10",
+            "1x195->130 bias limit=10",
+            "2x512->256 bn=32 bk=32 limit=10",
+            "16x256->128 bias limit=10",
+        ):
+            x, w, sc, bias, bn, bk, limit = fp8_block_swiglu_mod.inputs(spec, device="cuda", seed=37)
+            got = cast(
+                torch.Tensor,
+                ops_mod.call(op, triton_impl.fn, x, w, sc, bias, bn, bk, limit),
+            )
+            want = cast(
+                torch.Tensor,
+                ops_mod.call(op, ref_impl.fn, x, w, sc, bias, bn, bk, limit),
+            )
+            self.assertEqual(got.shape, want.shape, f"shape mismatch on {spec}")
+            self.assertEqual(got.dtype, want.dtype, f"dtype mismatch on {spec}")
+            tol = 1e-3 if x.dtype == torch.float32 else 2e-2
+            torch.testing.assert_close(got, want, rtol=tol, atol=tol, msg=f"mismatch on {spec}")
+
+        x0, w0, sc0, b0, bn0, bk0, lim0 = fp8_block_swiglu_mod.inputs(
+            "1x256->128 bn=32 bk=32 limit=10", device="cuda", seed=38
+        )
+        got0 = cast(
+            torch.Tensor, ops_mod.call(op, triton_impl.fn, x0[:0], w0, sc0, b0, bn0, bk0, lim0)
+        )
+        self.assertEqual(got0.shape, (0, 64))
+        self.assertEqual(got0.dtype, x0.dtype)
+
+        # Verify asymmetric clamping (large negative/positive inputs) and NaN propagation on CUDA
+        # through both u32 (bfloat16) and vec16 (float32) fused kernels.
+        for dt in (torch.bfloat16, torch.float32):
+            x_c = torch.ones((1, 64), dtype=dt, device="cuda")
+            w_c = torch.ones((4, 64), dtype=torch.float8_e4m3fn, device="cuda")
+            sc_c = torch.ones((2, 2), dtype=torch.float32, device="cuda")
+            bias_c = torch.tensor([-100.0, 100.0, -100.0, 100.0], dtype=dt, device="cuda")
+            got_c = cast(
+                torch.Tensor, ops_mod.call(op, triton_impl.fn, x_c, w_c, sc_c, bias_c, 2, 32, 10.0)
+            )
+            want_c = cast(
+                torch.Tensor, ops_mod.call(op, ref_impl.fn, x_c, w_c, sc_c, bias_c, 2, 32, 10.0)
+            )
+            tol = 1e-3 if dt == torch.float32 else 2e-2
+            torch.testing.assert_close(got_c, want_c, rtol=tol, atol=tol)
+
+            # NaN in gate scale propagates; NaN in up scale propagates.
+            sc_g_nan = torch.tensor([[float("nan"), 1.0], [1.0, 1.0]], dtype=torch.float32, device="cuda")
+            got_g_nan = cast(
+                torch.Tensor, ops_mod.call(op, triton_impl.fn, x_c, w_c, sc_g_nan, None, 2, 32, 10.0)
+            )
+            self.assertTrue(torch.isnan(got_g_nan).all(), f"gate NaN dropped for {dt}")
+
+            sc_u_nan = torch.tensor([[1.0, 1.0], [float("nan"), 1.0]], dtype=torch.float32, device="cuda")
+            got_u_nan = cast(
+                torch.Tensor, ops_mod.call(op, triton_impl.fn, x_c, w_c, sc_u_nan, None, 2, 32, 10.0)
+            )
+            self.assertTrue(torch.isnan(got_u_nan).all(), f"up NaN dropped for {dt}")
+
+        # Verify kernel-check on the DeepSeek-V4.1-Flash TP=4 shared-expert SCORE_SHAPES.
+        for shape in fp8_block_swiglu_mod.SCORE_SHAPES:
+            res = run_check(
+                op,
+                "gpu_triton",
+                shape,
+                device="cuda",
+                card=torch.cuda.get_device_name(0),
+                bandwidth_gbs=300.0,
+                floor="nominal",
+                repeat=5,
+            )
+            self.assertTrue(res.passed, f"gpu_triton kernel-check failed on {shape}: {res}")
+
+        # Verify torch.compile(mode='reduce-overhead'), vxpu.lower, and manual CUDA Graph capture/replay.
+        for spec in (
+            "1x5120->1152 bn=32 bk=32 limit=10",
+            "1x5120->1152 bn=32 bk=32",
+            "1x256->128 bn=32 bk=32 bias limit=10",
+            "4x256->128 bn=32 bk=32 limit=10",
+        ):
+            torch.compiler.reset()
+            x, w, sc, bias, bn, bk, limit = fp8_block_swiglu_mod.inputs(spec, device="cuda", seed=43)
+            mod = _FP8BlockLinearSwiGLUModule(w, sc, bias, bn, bk, limit).eval()
+            compiled = torch.compile(mod, mode="reduce-overhead")
+            for seed in (43, 59):
+                nx, _, _, _, _, _, _ = fp8_block_swiglu_mod.inputs(spec, device="cuda", seed=seed)
+                got = cast(torch.Tensor, compiled(nx))
+                want = cast(
+                    torch.Tensor,
+                    ops_mod.call(op, ref_impl.fn, nx, w, sc, bias, bn, bk, limit),
+                )
+                torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2)
+
+            gm = torch.export.export(mod, (x,)).module()
+            rep = lower.lower(gm, plan.Plan("cuda"))
+            self.assertEqual(rep[op]["lowered"]["gpu_triton"], 1)
+            self.assertIn("vxpu_triton.fp8_block_linear_swiglu", gm.code)
+
+            s_x = x.clone()
+            _ = gm(s_x)
+            torch.cuda.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                out_g = cast(torch.Tensor, gm(s_x))
+            for seed in (43, 67):
+                nx, _, _, _, _, _, _ = fp8_block_swiglu_mod.inputs(spec, device="cuda", seed=seed)
+                s_x.copy_(nx)
+                g.replay()
+                torch.cuda.synchronize()
+                want = cast(
+                    torch.Tensor,
+                    ops_mod.call(op, ref_impl.fn, nx, w, sc, bias, bn, bk, limit),
+                )
+                torch.testing.assert_close(out_g, want, rtol=2e-2, atol=2e-2)
 
 
 if __name__ == "__main__":

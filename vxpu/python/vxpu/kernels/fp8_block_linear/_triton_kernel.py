@@ -156,6 +156,20 @@ def _u32_dot4_bf16(w_i32, x_i64, USE_SM100: tl.constexpr):
 
 
 @triton.jit
+def _swiglu_epilogue(gate, up, swiglu_limit, HAS_LIMIT: tl.constexpr):
+    """Applies optional DeepSeek-V4.1 clamping and SiLU-multiply in float32."""
+    if HAS_LIMIT:
+        limit_f32 = tl.cast(swiglu_limit, tl.float32)
+        gate = tl.minimum(gate, limit_f32, propagate_nan=tl.PropagateNan.ALL)
+        up = tl.minimum(
+            tl.maximum(up, -limit_f32, propagate_nan=tl.PropagateNan.ALL),
+            limit_f32,
+            propagate_nan=tl.PropagateNan.ALL,
+        )
+    return (gate * tl.sigmoid(gate)) * up
+
+
+@triton.jit
 def fp8_block_matvec_u32_kernel(
     x_i64_ptr, w_i32_ptr, s_ptr, bias_ptr, y_ptr, N, K, SK,
     BLOCK_N_SCALE: tl.constexpr, BLOCK_K_SCALE: tl.constexpr,
@@ -163,6 +177,9 @@ def fp8_block_matvec_u32_kernel(
     USE_SM100: tl.constexpr,
     EVEN_K: tl.constexpr, EVEN_N: tl.constexpr, SINGLE_TILE: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    swiglu_limit=0.0,
+    FUSE_SWIGLU: tl.constexpr = False,
+    HAS_LIMIT: tl.constexpr = False,
 ):
     """Packed int32(FP8) + int64(BF16) M=1 matvec with W-only 2-stage pipelining.
 
@@ -170,19 +187,40 @@ def fp8_block_matvec_u32_kernel(
     operands to the same (T, V // 4) layout with zero shared-memory layout conversion.
     Multi-tile loops prefetch the next weight tile before loading L1/L2 activations and
     computing the current PTX dot product so cold DRAM loads overlap with arithmetic.
+    When FUSE_SWIGLU is True, weights have shape [2 * N, K] in contiguous [gate; up]
+    layout and the epilogue computes silu(clamp(gate)) * clamp(up) before storing N rows.
     """
     BK: tl.constexpr = T * V
     V_U32: tl.constexpr = V // 4
     V_PER_SCALE: tl.constexpr = BLOCK_K_SCALE // V
+    ROW_COUNT: tl.constexpr = (2 * BN) if FUSE_SWIGLU else BN
 
     pid_n = tl.program_id(0).to(tl.int64)
     n0 = pid_n * BN
+    n64 = tl.cast(N, tl.int64)
     # Express V-aligned int32 row strides as literal multiples of V_U32 so Triton emits
     # coalesced vector loads on non-power-of-two K strides such as 384, 576, and 1536.
     ku64 = (tl.cast(K // 4, tl.int64) // V_U32) * V_U32
     sk64 = tl.cast(SK, tl.int64)
     s_row = s_ptr + (n0 // BLOCK_N_SCALE) * sk64
+    su_row = s_ptr + ((n0 + n64) // BLOCK_N_SCALE) * sk64
     w0_base = w_i32_ptr + n0 * ku64
+    if FUSE_SWIGLU and BN == 1:
+        w1_base = w_i32_ptr + (n0 + n64) * ku64
+        v1 = n0 < N
+    else:
+        w1_base = w0_base + ku64
+        v1 = (n0 + 1) < N
+    if FUSE_SWIGLU:
+        w2_base = w_i32_ptr + (n0 + n64) * ku64
+        w3_base = w2_base + ku64
+        v2 = n0 < N
+        v3 = (n0 + 1) < N
+    else:
+        w2_base = w0_base + 2 * ku64
+        w3_base = w0_base + 3 * ku64
+        v2 = (n0 + 2) < N
+        v3 = (n0 + 3) < N
 
     t_offs = tl.arange(0, T)
     s0_offs = t_offs // V_PER_SCALE
@@ -197,31 +235,31 @@ def fp8_block_matvec_u32_kernel(
     if SINGLE_TILE:
         tm = (t_offs < k_chunks)[:, None]
         w0 = _load_u32_w(w0_base, n0 < N, wu_offs, tm, EVEN_K, EVEN_N)
-        w1 = _load_u32_w(w0_base + ku64, n0 + 1 < N, wu_offs, tm, EVEN_K, EVEN_N) if BN >= 2 else w0
-        w2 = _load_u32_w(w0_base + 2 * ku64, n0 + 2 < N, wu_offs, tm, EVEN_K, EVEN_N) if BN >= 4 else w0
-        w3 = _load_u32_w(w0_base + 3 * ku64, n0 + 3 < N, wu_offs, tm, EVEN_K, EVEN_N) if BN >= 4 else w0
+        w1 = _load_u32_w(w1_base, v1, wu_offs, tm, EVEN_K, EVEN_N) if ROW_COUNT >= 2 else w0
+        w2 = _load_u32_w(w2_base, v2, wu_offs, tm, EVEN_K, EVEN_N) if ROW_COUNT >= 4 else w0
+        w3 = _load_u32_w(w3_base, v3, wu_offs, tm, EVEN_K, EVEN_N) if ROW_COUNT >= 4 else w0
         if EVEN_K:
             x_v = tl.load(x_i64_ptr + wu_offs, eviction_policy="evict_last")
-            s_vec = tl.load(s_row + s0_offs, eviction_policy="evict_last").to(tl.float32)
         else:
             x_v = tl.load(x_i64_ptr + wu_offs, mask=tm, other=0, eviction_policy="evict_last")
-            s_vec = tl.load(
-                s_row + s0_offs, mask=s0_offs < SK, other=0.0, eviction_policy="evict_last"
-            ).to(tl.float32)
+        s_vec = _load_vec_f32(s_row, s0_offs, SK, EVEN_K, "evict_last")
+        su_vec = _load_vec_f32(su_row, s0_offs, SK, EVEN_K, "evict_last") if FUSE_SWIGLU else s_vec
         a0 = s_vec * tl.sum(_u32_dot4_bf16(w0, x_v, USE_SM100), axis=1)
-        if BN >= 2:
-            a1 = s_vec * tl.sum(_u32_dot4_bf16(w1, x_v, USE_SM100), axis=1)
-        if BN >= 4:
-            a2 = s_vec * tl.sum(_u32_dot4_bf16(w2, x_v, USE_SM100), axis=1)
-            a3 = s_vec * tl.sum(_u32_dot4_bf16(w3, x_v, USE_SM100), axis=1)
+        if ROW_COUNT >= 2:
+            s1_vec = su_vec if (FUSE_SWIGLU and BN == 1) else s_vec
+            a1 = s1_vec * tl.sum(_u32_dot4_bf16(w1, x_v, USE_SM100), axis=1)
+        if ROW_COUNT >= 4:
+            s23_vec = su_vec if FUSE_SWIGLU else s_vec
+            a2 = s23_vec * tl.sum(_u32_dot4_bf16(w2, x_v, USE_SM100), axis=1)
+            a3 = s23_vec * tl.sum(_u32_dot4_bf16(w3, x_v, USE_SM100), axis=1)
     else:
         # Caller guarantees K > BK whenever SINGLE_TILE is False, so k_full_end >= BK.
         k_full_end = (K // BK) * BK
         dummy = t_offs[:, None] >= 0
         w0_cur = _load_u32_w(w0_base, n0 < N, wu_offs, dummy, True, EVEN_N)
-        w1_cur = _load_u32_w(w0_base + ku64, n0 + 1 < N, wu_offs, dummy, True, EVEN_N) if BN >= 2 else w0_cur
-        w2_cur = _load_u32_w(w0_base + 2 * ku64, n0 + 2 < N, wu_offs, dummy, True, EVEN_N) if BN >= 4 else w0_cur
-        w3_cur = _load_u32_w(w0_base + 3 * ku64, n0 + 3 < N, wu_offs, dummy, True, EVEN_N) if BN >= 4 else w0_cur
+        w1_cur = _load_u32_w(w1_base, v1, wu_offs, dummy, True, EVEN_N) if ROW_COUNT >= 2 else w0_cur
+        w2_cur = _load_u32_w(w2_base, v2, wu_offs, dummy, True, EVEN_N) if ROW_COUNT >= 4 else w0_cur
+        w3_cur = _load_u32_w(w3_base, v3, wu_offs, dummy, True, EVEN_N) if ROW_COUNT >= 4 else w0_cur
 
         for k_next in tl.range(BK, K if EVEN_K else k_full_end, BK, loop_unroll_factor=2):
             k_cur = k_next - BK
@@ -229,17 +267,24 @@ def fp8_block_matvec_u32_kernel(
             w_cur_offs = (k_cur // 4) + wu_offs
             s_cur_offs = (k_cur // BLOCK_K_SCALE) + s0_offs
             w0_nxt = _load_u32_w(w0_base, n0 < N, w_nxt_offs, dummy, True, EVEN_N)
-            w1_nxt = _load_u32_w(w0_base + ku64, n0 + 1 < N, w_nxt_offs, dummy, True, EVEN_N) if BN >= 2 else w0_nxt
-            w2_nxt = _load_u32_w(w0_base + 2 * ku64, n0 + 2 < N, w_nxt_offs, dummy, True, EVEN_N) if BN >= 4 else w0_nxt
-            w3_nxt = _load_u32_w(w0_base + 3 * ku64, n0 + 3 < N, w_nxt_offs, dummy, True, EVEN_N) if BN >= 4 else w0_nxt
+            w1_nxt = _load_u32_w(w1_base, v1, w_nxt_offs, dummy, True, EVEN_N) if ROW_COUNT >= 2 else w0_nxt
+            w2_nxt = _load_u32_w(w2_base, v2, w_nxt_offs, dummy, True, EVEN_N) if ROW_COUNT >= 4 else w0_nxt
+            w3_nxt = _load_u32_w(w3_base, v3, w_nxt_offs, dummy, True, EVEN_N) if ROW_COUNT >= 4 else w0_nxt
             x_cur = tl.load(x_i64_ptr + w_cur_offs, eviction_policy="evict_last")
             s_cur = tl.load(s_row + s_cur_offs, eviction_policy="evict_last").to(tl.float32)
+            su_cur = (
+                tl.load(su_row + s_cur_offs, eviction_policy="evict_last").to(tl.float32)
+                if FUSE_SWIGLU
+                else s_cur
+            )
             a0 += s_cur * tl.sum(_u32_dot4_bf16(w0_cur, x_cur, USE_SM100), axis=1)
-            if BN >= 2:
-                a1 += s_cur * tl.sum(_u32_dot4_bf16(w1_cur, x_cur, USE_SM100), axis=1)
-            if BN >= 4:
-                a2 += s_cur * tl.sum(_u32_dot4_bf16(w2_cur, x_cur, USE_SM100), axis=1)
-                a3 += s_cur * tl.sum(_u32_dot4_bf16(w3_cur, x_cur, USE_SM100), axis=1)
+            if ROW_COUNT >= 2:
+                s1_cur = su_cur if (FUSE_SWIGLU and BN == 1) else s_cur
+                a1 += s1_cur * tl.sum(_u32_dot4_bf16(w1_cur, x_cur, USE_SM100), axis=1)
+            if ROW_COUNT >= 4:
+                s23_cur = su_cur if FUSE_SWIGLU else s_cur
+                a2 += s23_cur * tl.sum(_u32_dot4_bf16(w2_cur, x_cur, USE_SM100), axis=1)
+                a3 += s23_cur * tl.sum(_u32_dot4_bf16(w3_cur, x_cur, USE_SM100), axis=1)
             w0_cur, w1_cur, w2_cur, w3_cur = w0_nxt, w1_nxt, w2_nxt, w3_nxt
 
         k_last = (K if EVEN_K else k_full_end) - BK
@@ -249,31 +294,60 @@ def fp8_block_matvec_u32_kernel(
             w_t_offs = (k_full_end // 4) + wu_offs
             tm = ((k_full_end // V) + t_offs < k_chunks)[:, None]
             w0_t = _load_u32_w(w0_base, n0 < N, w_t_offs, tm, False, EVEN_N)
-            w1_t = _load_u32_w(w0_base + ku64, n0 + 1 < N, w_t_offs, tm, False, EVEN_N) if BN >= 2 else w0_t
-            w2_t = _load_u32_w(w0_base + 2 * ku64, n0 + 2 < N, w_t_offs, tm, False, EVEN_N) if BN >= 4 else w0_t
-            w3_t = _load_u32_w(w0_base + 3 * ku64, n0 + 3 < N, w_t_offs, tm, False, EVEN_N) if BN >= 4 else w0_t
+            w1_t = _load_u32_w(w1_base, v1, w_t_offs, tm, False, EVEN_N) if ROW_COUNT >= 2 else w0_t
+            w2_t = _load_u32_w(w2_base, v2, w_t_offs, tm, False, EVEN_N) if ROW_COUNT >= 4 else w0_t
+            w3_t = _load_u32_w(w3_base, v3, w_t_offs, tm, False, EVEN_N) if ROW_COUNT >= 4 else w0_t
         x_last = tl.load(x_i64_ptr + w_last_offs, eviction_policy="evict_last")
         s_last = tl.load(s_row + s_last_offs, eviction_policy="evict_last").to(tl.float32)
+        su_last = (
+            tl.load(su_row + s_last_offs, eviction_policy="evict_last").to(tl.float32)
+            if FUSE_SWIGLU
+            else s_last
+        )
         a0 += s_last * tl.sum(_u32_dot4_bf16(w0_cur, x_last, USE_SM100), axis=1)
-        if BN >= 2:
-            a1 += s_last * tl.sum(_u32_dot4_bf16(w1_cur, x_last, USE_SM100), axis=1)
-        if BN >= 4:
-            a2 += s_last * tl.sum(_u32_dot4_bf16(w2_cur, x_last, USE_SM100), axis=1)
-            a3 += s_last * tl.sum(_u32_dot4_bf16(w3_cur, x_last, USE_SM100), axis=1)
+        if ROW_COUNT >= 2:
+            s1_last = su_last if (FUSE_SWIGLU and BN == 1) else s_last
+            a1 += s1_last * tl.sum(_u32_dot4_bf16(w1_cur, x_last, USE_SM100), axis=1)
+        if ROW_COUNT >= 4:
+            s23_last = su_last if FUSE_SWIGLU else s_last
+            a2 += s23_last * tl.sum(_u32_dot4_bf16(w2_cur, x_last, USE_SM100), axis=1)
+            a3 += s23_last * tl.sum(_u32_dot4_bf16(w3_cur, x_last, USE_SM100), axis=1)
         if not EVEN_K:
             s_t_offs = (k_full_end // BLOCK_K_SCALE) + s0_offs
             x_t = tl.load(x_i64_ptr + w_t_offs, mask=tm, other=0, eviction_policy="evict_last")
-            s_t = tl.load(
-                s_row + s_t_offs, mask=s_t_offs < SK, other=0.0, eviction_policy="evict_last"
-            ).to(tl.float32)
+            s_t = _load_vec_f32(s_row, s_t_offs, SK, False, "evict_last")
+            su_t = _load_vec_f32(su_row, s_t_offs, SK, False, "evict_last") if FUSE_SWIGLU else s_t
             a0 += s_t * tl.sum(_u32_dot4_bf16(w0_t, x_t, USE_SM100), axis=1)
-            if BN >= 2:
-                a1 += s_t * tl.sum(_u32_dot4_bf16(w1_t, x_t, USE_SM100), axis=1)
-            if BN >= 4:
-                a2 += s_t * tl.sum(_u32_dot4_bf16(w2_t, x_t, USE_SM100), axis=1)
-                a3 += s_t * tl.sum(_u32_dot4_bf16(w3_t, x_t, USE_SM100), axis=1)
+            if ROW_COUNT >= 2:
+                s1_t = su_t if (FUSE_SWIGLU and BN == 1) else s_t
+                a1 += s1_t * tl.sum(_u32_dot4_bf16(w1_t, x_t, USE_SM100), axis=1)
+            if ROW_COUNT >= 4:
+                s23_t = su_t if FUSE_SWIGLU else s_t
+                a2 += s23_t * tl.sum(_u32_dot4_bf16(w2_t, x_t, USE_SM100), axis=1)
+                a3 += s23_t * tl.sum(_u32_dot4_bf16(w3_t, x_t, USE_SM100), axis=1)
 
-    if BN == 1:
+    if FUSE_SWIGLU:
+        if BN == 1:
+            gate, up = tl.split(tl.sum(tl.join(a0, a1), axis=0))
+            if EVEN_N or (n0 < N):
+                if HAS_BIAS:
+                    gate += tl.load(bias_ptr + n0).to(tl.float32)
+                    up += tl.load(bias_ptr + n0 + n64).to(tl.float32)
+                out = _swiglu_epilogue(gate, up, swiglu_limit, HAS_LIMIT)
+                tl.store(y_ptr + n0, out.to(y_ptr.dtype.element_ty))
+        else:
+            gu = tl.sum(tl.reshape(tl.join(tl.join(a0, a1), tl.join(a2, a3)), (T, 4)), axis=0)
+            gate, up = tl.split(tl.reshape(gu, (2, 2)))
+            n_offs = n0 + tl.arange(0, 2)
+            if HAS_BIAS:
+                gate += _load_vec_f32(bias_ptr, n_offs, N, EVEN_N, "")
+                up += _load_vec_f32(bias_ptr + n64, n_offs, N, EVEN_N, "")
+            out = _swiglu_epilogue(gate, up, swiglu_limit, HAS_LIMIT)
+            if EVEN_N:
+                tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty))
+            else:
+                tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty), mask=n_offs < N)
+    elif BN == 1:
         out = tl.sum(a0, axis=0)
         if EVEN_N or (n0 < N):
             if HAS_BIAS:
@@ -306,6 +380,9 @@ def fp8_block_matvec_vec16_kernel(
     BN: tl.constexpr, T: tl.constexpr, V: tl.constexpr,
     EVEN_K: tl.constexpr, EVEN_N: tl.constexpr, SINGLE_TILE: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    swiglu_limit=0.0,
+    FUSE_SWIGLU: tl.constexpr = False,
+    HAS_LIMIT: tl.constexpr = False,
 ):
     """Vectorized M=1 FP8 matvec with thread-local V-element dot and post-scaling.
 
@@ -313,20 +390,29 @@ def fp8_block_matvec_vec16_kernel(
     64-bit loads with higher warp occupancy) inside one BLOCK_K_SCALE block, reduces the
     V products in registers, and scales once per chunk. Holding one scalar accumulator
     per row cuts register usage and supports single-tile execution without a K-loop on
-    short projections.
+    short projections. When FUSE_SWIGLU is True (BN=1), rows n0 and n0 + N are computed
+    together and combined with silu(clamp(gate)) * clamp(up) before storing.
     """
     BK: tl.constexpr = T * V
     V_PER_SCALE: tl.constexpr = BLOCK_K_SCALE // V
+    ROW_COUNT: tl.constexpr = 2 if FUSE_SWIGLU else BN
 
     pid_n = tl.program_id(0).to(tl.int64)
     n0 = pid_n * BN
+    n64 = tl.cast(N, tl.int64)
     # Express V-aligned row strides as literal multiples of V so Triton emits
     # coalesced vector loads even on non-power-of-two K strides such as 576.
     k64 = (tl.cast(K, tl.int64) // V) * V
     sk64 = tl.cast(SK, tl.int64)
     s_row = s_ptr + (n0 // BLOCK_N_SCALE) * sk64
+    su_row = s_ptr + ((n0 + n64) // BLOCK_N_SCALE) * sk64
     w0_base = w_ptr + n0 * k64
-    w1_base = w0_base + k64
+    if FUSE_SWIGLU:
+        w1_base = w_ptr + (n0 + n64) * k64
+        v1 = n0 < N
+    else:
+        w1_base = w0_base + k64
+        v1 = (n0 + 1) < N
 
     t_offs = tl.arange(0, T)
     s0_offs = t_offs // V_PER_SCALE
@@ -338,21 +424,19 @@ def fp8_block_matvec_vec16_kernel(
 
     if SINGLE_TILE:
         tm = (t_offs < k_chunks)[:, None]
+        s_vec = _load_vec_f32(s_row, s0_offs, SK, EVEN_K, "evict_last")
+        su_vec = _load_vec_f32(su_row, s0_offs, SK, EVEN_K, "evict_last") if FUSE_SWIGLU else s_vec
         if EVEN_K:
-            s_vec = tl.load(s_row + s0_offs, eviction_policy="evict_last").to(tl.float32)
             x_vec = tl.load(x_ptr + kv_offs, eviction_policy="evict_last").to(tl.float32)
         else:
-            s_vec = tl.load(
-                s_row + s0_offs, mask=s0_offs < SK, other=0.0, eviction_policy="evict_last"
-            ).to(tl.float32)
             x_vec = tl.load(
                 x_ptr + kv_offs, mask=tm, other=0.0, eviction_policy="evict_last"
             ).to(tl.float32)
         w0 = _load_vec16_w(w0_base, n0 < N, kv_offs, tm, EVEN_K, EVEN_N)
         a0 = s_vec * tl.sum(w0 * x_vec, axis=1)
-        if BN == 2:
-            w1 = _load_vec16_w(w1_base, n0 + 1 < N, kv_offs, tm, EVEN_K, EVEN_N)
-            a1 = s_vec * tl.sum(w1 * x_vec, axis=1)
+        if ROW_COUNT == 2:
+            w1 = _load_vec16_w(w1_base, v1, kv_offs, tm, EVEN_K, EVEN_N)
+            a1 = su_vec * tl.sum(w1 * x_vec, axis=1)
     else:
         k_full_end = (K // BK) * BK
         dummy_mask = t_offs[:, None] >= 0
@@ -360,29 +444,41 @@ def fp8_block_matvec_vec16_kernel(
             k_offs = k_start + kv_offs
             s_offs = (k_start // BLOCK_K_SCALE) + s0_offs
             s_vec = tl.load(s_row + s_offs, eviction_policy="evict_last").to(tl.float32)
+            su_vec = (
+                tl.load(su_row + s_offs, eviction_policy="evict_last").to(tl.float32)
+                if FUSE_SWIGLU
+                else s_vec
+            )
             x_vec = tl.load(x_ptr + k_offs, eviction_policy="evict_last").to(tl.float32)
             w0 = _load_vec16_w(w0_base, n0 < N, k_offs, dummy_mask, True, EVEN_N)
             a0 += s_vec * tl.sum(w0 * x_vec, axis=1)
-            if BN == 2:
-                w1 = _load_vec16_w(w1_base, n0 + 1 < N, k_offs, dummy_mask, True, EVEN_N)
-                a1 += s_vec * tl.sum(w1 * x_vec, axis=1)
+            if ROW_COUNT == 2:
+                w1 = _load_vec16_w(w1_base, v1, k_offs, dummy_mask, True, EVEN_N)
+                a1 += su_vec * tl.sum(w1 * x_vec, axis=1)
         if not EVEN_K:
             k_offs = k_full_end + kv_offs
             s_offs = (k_full_end // BLOCK_K_SCALE) + s0_offs
             tm = ((k_full_end // V) + t_offs < k_chunks)[:, None]
-            s_vec = tl.load(
-                s_row + s_offs, mask=s_offs < SK, other=0.0, eviction_policy="evict_last"
-            ).to(tl.float32)
+            s_vec = _load_vec_f32(s_row, s_offs, SK, False, "evict_last")
+            su_vec = _load_vec_f32(su_row, s_offs, SK, False, "evict_last") if FUSE_SWIGLU else s_vec
             x_vec = tl.load(
                 x_ptr + k_offs, mask=tm, other=0.0, eviction_policy="evict_last"
             ).to(tl.float32)
             w0 = _load_vec16_w(w0_base, n0 < N, k_offs, tm, False, EVEN_N)
             a0 += s_vec * tl.sum(w0 * x_vec, axis=1)
-            if BN == 2:
-                w1 = _load_vec16_w(w1_base, n0 + 1 < N, k_offs, tm, False, EVEN_N)
-                a1 += s_vec * tl.sum(w1 * x_vec, axis=1)
+            if ROW_COUNT == 2:
+                w1 = _load_vec16_w(w1_base, v1, k_offs, tm, False, EVEN_N)
+                a1 += su_vec * tl.sum(w1 * x_vec, axis=1)
 
-    if BN == 1:
+    if FUSE_SWIGLU:
+        gate, up = tl.split(tl.sum(tl.join(a0, a1), axis=0))
+        if EVEN_N or (n0 < N):
+            if HAS_BIAS:
+                gate += tl.load(bias_ptr + n0).to(tl.float32)
+                up += tl.load(bias_ptr + n0 + n64).to(tl.float32)
+            out = _swiglu_epilogue(gate, up, swiglu_limit, HAS_LIMIT)
+            tl.store(y_ptr + n0, out.to(y_ptr.dtype.element_ty))
+    elif BN == 1:
         out = tl.sum(a0, axis=0)
         if EVEN_N or (n0 < N):
             if HAS_BIAS:
