@@ -1026,6 +1026,7 @@ func TestRegisterRewriteRule(t *testing.T) {
 			csa2DecodeAttentionRuleName,
 			horizontalFP8RuleName,
 			horizontalMMRuleName,
+			fp8BlockLinearSwiGLURuleName,
 			bf16MatvecRuleName,
 		}
 		gotNames := make([]string, len(defaultRewriteRules))
@@ -1047,6 +1048,7 @@ func TestRegisterRewriteRule(t *testing.T) {
 			fp4IndexedMatvecSwiGLUWorkerOp,
 			fp8BlockGroupedMMWorkerOp,
 			fp8BlockIndexedMatvecWorkerOp,
+			fp8BlockLinearSwiGLUWorkerOp,
 			fp8BlockLinearWorkerOp,
 			fusedAddRMSNormWorkerOp,
 			fusedQKNormRopeWorkerOp,

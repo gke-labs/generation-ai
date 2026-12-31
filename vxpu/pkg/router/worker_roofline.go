@@ -362,7 +362,7 @@ func opRooflineCost(op *pb.FunctionOp, outSlot uint32, slotMeta []*pb.SlotMeta, 
 		if name == "aten.addmm.default" {
 			aArg, bArg = a[1], a[2]
 		}
-	} else if (name == fp8BlockLinearWorkerOp || name == fp8BlockIndexedMatvecWorkerOp || name == fp8BlockGroupedMMWorkerOp) && len(op.GetArgs()) >= 2 {
+	} else if (name == fp8BlockLinearWorkerOp || name == fp8BlockLinearSwiGLUWorkerOp || name == fp8BlockIndexedMatvecWorkerOp || name == fp8BlockGroupedMMWorkerOp) && len(op.GetArgs()) >= 2 {
 		aArg, bArg, forceFP8 = op.GetArgs()[0], op.GetArgs()[1], true
 	} else if name == fp4GroupedMMWorkerOp && len(op.GetArgs()) >= 2 {
 		aArg, bArg = op.GetArgs()[0], op.GetArgs()[1]
@@ -401,7 +401,7 @@ func gemmFLOPs(opName string, a, b, out []int64) float64 {
 	switch {
 	case (opName == "aten.mm.default" || opName == "aten.addmm.default") && len(a) == 2 && len(b) == 2:
 		return mulFLOPs(a[0], b[1], a[1])
-	case (opName == "aten.linear.default" || opName == fp8BlockLinearWorkerOp) && len(a) >= 1 && (len(b) == 1 || len(b) == 2):
+	case (opName == "aten.linear.default" || opName == fp8BlockLinearWorkerOp || opName == fp8BlockLinearSwiGLUWorkerOp) && len(a) >= 1 && (len(b) == 1 || len(b) == 2):
 		if m, ok := shapeProduct(a[:len(a)-1]); ok {
 			n := int64(1)
 			if len(b) == 2 {

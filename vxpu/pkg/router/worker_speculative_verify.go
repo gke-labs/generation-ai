@@ -446,7 +446,7 @@ func widenOpForVerify(
 		return widenLinearOrEmbedOp(op, remapped, symShapes, origOutMetas[0])
 	case TPAllGatherOp:
 		return widenTPAllGatherOp(op, remapped, symShapes, origOutMetas[0])
-	case fp8BlockLinearWorkerOp:
+	case fp8BlockLinearWorkerOp, fp8BlockLinearSwiGLUWorkerOp:
 		return widenFP8BlockLinearOp(op, remapped, symShapes, origOutMetas[0])
 	case bf16MatvecWorkerOp:
 		return widenBF16MatvecOp(op, remapped, symShapes, origOutMetas[0])
@@ -626,7 +626,12 @@ func widenTPAllGatherOp(op, remapped *pb.FunctionOp, symShapes map[uint32]symSha
 }
 
 func widenFP8BlockLinearOp(op, remapped *pb.FunctionOp, symShapes map[uint32]symShape, outMeta *pb.SlotMeta) (*pb.FunctionOp, []symShape, bool) {
-	b, ok := bindOp(op, fp8BlockLinearWorkerOp, 0, "x", "weight", "weight_scale_inv", "bias", "block_n", "block_k")
+	isSwiGLU := op.GetOp() == fp8BlockLinearSwiGLUWorkerOp
+	params := []string{"x", "weight", "weight_scale_inv", "bias", "block_n", "block_k"}
+	if isSwiGLU {
+		params = append(params, "swiglu_limit")
+	}
+	b, ok := bindOp(op, op.GetOp(), 0, params...)
 	if !ok {
 		return nil, nil, false
 	}
@@ -645,9 +650,16 @@ func widenFP8BlockLinearOp(op, remapped *pb.FunctionOp, symShapes map[uint32]sym
 			return nil, nil, false
 		}
 	}
+	outN := wSym[0].val
+	if isSwiGLU {
+		if outN <= 0 || outN%2 != 0 {
+			return nil, nil, false
+		}
+		outN /= 2
+	}
 	out := slices.Clone(xSym)
-	out[len(out)-1] = wSym[0]
-	if len(outMeta.GetShape()) != len(out) || outMeta.GetShape()[len(out)-1] != wSym[0].val {
+	out[len(out)-1] = symDim{kind: symConst, val: outN}
+	if len(outMeta.GetShape()) != len(out) || outMeta.GetShape()[len(out)-1] != outN {
 		return nil, nil, false
 	}
 	return remapped, []symShape{out}, true
