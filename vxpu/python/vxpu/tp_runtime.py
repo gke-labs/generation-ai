@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import logging
 import math
@@ -259,16 +260,12 @@ def _get_symm_mem_buffer(
         return buf, stream
 
 
-def _run_symm_mem_two_shot(buf: torch.Tensor, x: torch.Tensor, group_name: str) -> torch.Tensor:
-    with torch.no_grad():
-        slot = buf[: x.nbytes].view(x.dtype).view(x.shape)
-        slot.copy_(x)
-        _symm_mem_two_shot_all_reduce_(slot, group_name)
-        return slot.clone()
-
-
-def _try_symm_mem_all_reduce_sum(x: torch.Tensor, group_name: str) -> torch.Tensor | None:
-    """Runs two_shot_all_reduce_ on the cached symmetric buffer, using symm_stream outside CUDA graph capture."""
+def _try_symm_mem_all_reduce_sum_into(
+    x: torch.Tensor,
+    group_name: str,
+    consume: Callable[[torch.Tensor], tuple[torch.Tensor, ...]],
+) -> tuple[torch.Tensor, ...] | None:
+    """Runs two_shot_all_reduce_ on the cached symmetric slot and passes the slot directly to consume."""
     if (
         not _is_cuda_tensor(x)
         or x.dtype not in _SYMM_MEM_DTYPES
@@ -282,28 +279,46 @@ def _try_symm_mem_all_reduce_sum(x: torch.Tensor, group_name: str) -> torch.Tens
         return None
     buf, symm_stream = cached
     capturing = _is_capturing_cuda()
+    reduced = False
+
+    def _run() -> tuple[torch.Tensor, ...]:
+        nonlocal reduced
+        with torch.no_grad():
+            slot = buf[: x.nbytes].view(x.dtype).view(x.shape)
+            slot.copy_(x)
+            _symm_mem_two_shot_all_reduce_(slot, group_name)
+            reduced = True
+            return consume(slot)
+
     try:
         # CUDA graph capture already serializes work on the capture stream.
         # Running directly on that stream avoids extra cross-stream event nodes.
         if capturing:
-            return _run_symm_mem_two_shot(buf, x, group_name)
+            return _run()
         cur_stream = torch.cuda.current_stream(x.device)
         if cur_stream == symm_stream:
-            return _run_symm_mem_two_shot(buf, x, group_name)
+            return _run()
         symm_stream.wait_stream(cur_stream)
         try:
             with torch.cuda.stream(symm_stream):
-                out = _run_symm_mem_two_shot(buf, x, group_name)
+                outs = _run()
         finally:
             cur_stream.wait_stream(symm_stream)
-        _record_stream(out, cur_stream)
-        return out
+        for out in outs:
+            _record_stream(out, cur_stream)
+        return outs
     except Exception as exc:
-        if capturing:
+        if capturing or reduced:
             raise
         if _mark_symm_mem_unavailable(group_name):
             _log_symm_mem_fallback(group_name, exc)
         return None
+
+
+def _try_symm_mem_all_reduce_sum(x: torch.Tensor, group_name: str) -> torch.Tensor | None:
+    """Runs two_shot_all_reduce_ on the cached symmetric buffer and clones the slot before returning."""
+    outs = _try_symm_mem_all_reduce_sum_into(x, group_name, lambda slot: (slot.clone(),))
+    return outs[0] if outs is not None else None
 
 
 def ensure_initialized(device: torch.device) -> str | None:
@@ -381,6 +396,28 @@ def all_reduce_sum(x: torch.Tensor) -> torch.Tensor:
     if out is not None:
         return out
     return _c10d_all_reduce_sum(x, group_name)
+
+
+def all_reduce_sum_into(
+    x: torch.Tensor,
+    consume: Callable[[torch.Tensor], tuple[torch.Tensor, ...]],
+) -> tuple[torch.Tensor, ...]:
+    """Sums x across active TP ranks and passes the reduced tensor directly to consume.
+
+    When symmetric-memory all-reduce is active on CUDA, consumes the cached
+    symmetric buffer slot in place without cloning it. Falls back to c10d
+    all-reduce (or x directly when single-rank) when symmetric memory is
+    unavailable.
+    """
+    if x.is_meta:
+        return consume(x)
+    group_name = _group_name if (_group_name is not None and dist.is_initialized()) else ensure_initialized(x.device)
+    if group_name is None or x.numel() == 0:
+        return consume(x)
+    outs = _try_symm_mem_all_reduce_sum_into(x, group_name, consume)
+    if outs is not None:
+        return outs
+    return consume(_c10d_all_reduce_sum(x, group_name))
 
 
 def all_gather(x: torch.Tensor, dim: int = -1) -> torch.Tensor:

@@ -1,0 +1,24 @@
+{
+  "bodies": [
+    {
+      "op": "vxpu::tp_all_reduce_hc_post_pre_rmsnorm",
+      "name": "gpu_symm_mem",
+      "devices": [
+        "cuda"
+      ],
+      "numerics": "rounding",
+      "kind": "SITE_KIND_ATTENTION"
+    },
+    {
+      "op": "vxpu::tp_all_reduce_hc_post_pre_rmsnorm",
+      "name": "reference",
+      "devices": [
+        "cpu",
+        "cuda",
+        "tpu"
+      ],
+      "numerics": "bit-identical",
+      "kind": "SITE_KIND_ATTENTION"
+    }
+  ]
+}
