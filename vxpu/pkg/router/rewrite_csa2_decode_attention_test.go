@@ -924,6 +924,64 @@ func TestRewriteCSA2DecodeAttention_RopeTableFolding(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("live_deepseek_v41_while_loop_pre_mix_and_tp", func(t *testing.T) {
+		for _, functionalized := range []bool{true, false} {
+			name := "inplace_pre_mix"
+			if functionalized {
+				name = "functionalized_pre_mix"
+			}
+			t.Run(name, func(t *testing.T) {
+				b := newGQAGraphBuilder("deepseek_v41_live_rope_table")
+				step := b.input("int64")
+				cosTbl := b.input("float32", tableLen, half)
+				sinTbl := b.input("float32", tableLen, half)
+				l0, l1 := newLayer(b), newLayer(b)
+				pos := b.op("aten.add.Scalar", testSlotMeta("int64"), []*pb.OpArg{slotArg(step), intArg(3)})
+				cachePos := b.op("aten.unsqueeze.default", testSlotMeta("int64", 1), []*pb.OpArg{slotArg(pos), intArg(0)})
+				c2d := b.op("aten.index_select.default", testSlotMeta("float32", 1, half), []*pb.OpArg{slotArg(cosTbl), intArg(0), slotArg(cachePos)})
+				s2d := b.op("aten.index_select.default", testSlotMeta("float32", 1, half), []*pb.OpArg{slotArg(sinTbl), intArg(0), slotArg(cachePos)})
+				l0.cos = b.op("aten.unsqueeze.default", testSlotMeta("float32", 1, 1, half), []*pb.OpArg{slotArg(c2d), intArg(0)})
+				l0.sin = b.op("aten.unsqueeze.default", testSlotMeta("float32", 1, 1, half), []*pb.OpArg{slotArg(s2d), intArg(0)})
+				l1.cos, l1.sin, l0.cachePos, l1.cachePos = l0.cos, l0.sin, cachePos, cachePos
+				// Live DeepSeekV41Model initializes pre_mix[:, :, 0] = 1.0 between RoPE lookup and layer 0.
+				preMix := b.op("aten.new_zeros.default", testSlotMeta("float32", 1, 1, 2), []*pb.OpArg{slotArg(l0.q), seqArg(intArg(1), intArg(1), intArg(2))})
+				pmSel := b.op("aten.select.int", testSlotMeta("float32", 1, 1), []*pb.OpArg{slotArg(preMix), intArg(2), intArg(0)})
+				if functionalized {
+					pmFilled := b.op("aten.fill.Scalar", testSlotMeta("float32", 1, 1), []*pb.OpArg{slotArg(pmSel), fltArg(1.0)})
+					preMix = b.op("aten.select_scatter.default", testSlotMeta("float32", 1, 1, 2), []*pb.OpArg{slotArg(preMix), slotArg(pmFilled), intArg(2), intArg(0)})
+				} else {
+					b.op("aten.fill_.Scalar", testSlotMeta("float32", 1, 1), []*pb.OpArg{slotArg(pmSel), fltArg(1.0)})
+				}
+				o0, _ := buildCSA2DecodeBlock(b, l0, opt)
+				l1.q = b.op(TPAllReduceSumOp, testSlotMeta(opt.qDtype, opt.b, 1, opt.h, opt.d), []*pb.OpArg{slotArg(o0)})
+				o1, _ := buildCSA2DecodeBlock(b, l1, opt)
+				req := b.build(o1, preMix)
+
+				got, _ := rewriteDefineFunctionForDevice(req, "cuda:0")
+				var csaOps []*pb.FunctionOp
+				for _, op := range got.GetOps() {
+					if op.GetOp() == csa2DecodeAttentionWorkerOp {
+						csaOps = append(csaOps, op)
+					}
+					if op.GetOp() == "aten.index_select.default" {
+						t.Fatalf("unexpected remaining aten.index_select.default in ops %v", opNamesOf(got))
+					}
+				}
+				if len(csaOps) != 2 {
+					t.Fatalf("csa2_decode_attention count = %d, want 2 (ops=%v)", len(csaOps), opNamesOf(got))
+				}
+				for i, op := range csaOps {
+					if a := op.GetArgs(); a[3].GetValueSlot() != cosTbl || a[4].GetValueSlot() != sinTbl {
+						t.Fatalf("layer %d cos/sin = (%d,%d), want (%d,%d)", i, a[3].GetValueSlot(), a[4].GetValueSlot(), cosTbl, sinTbl)
+					}
+				}
+				if _, ok := newSSAGraph(got); !ok {
+					t.Fatalf("rewritten graph failed SSA validation")
+				}
+			})
+		}
+	})
 }
 
 func TestRewriteCSA2DecodeAttention_WhileLoopPrefillFallbackAndMultiLayer(t *testing.T) {
@@ -1337,6 +1395,30 @@ print(f"OK tokens={fused_tokens.tolist()}")
 		}
 		if got := countWhileLoopBodyOp(req, fusedQKRopeWorkerOp); got != 0 {
 			t.Fatalf("%s: WhileLoop body still has %d unfused %s ops", label, got, fusedQKRopeWorkerOp)
+		}
+		for _, deadOp := range []string{"aten.cos.default", "aten.sin.default", "aten.index_select.default"} {
+			if got := countWhileLoopBodyOp(req, deadOp); got != 0 {
+				t.Fatalf("%s: WhileLoop body still has %d unfused %s ops", label, got, deadOp)
+			}
+		}
+		wantTableShape := []int64{16, 4}
+		for _, op := range req.GetOps() {
+			wl := op.GetWhileLoop()
+			if wl == nil {
+				continue
+			}
+			body := wl.GetBody()
+			for _, bop := range body.GetOps() {
+				if bop.GetOp() != csa2DecodeAttentionWorkerOp {
+					continue
+				}
+				cosMeta := body.GetSlotMeta()[bop.GetArgs()[3].GetValueSlot()]
+				sinMeta := body.GetSlotMeta()[bop.GetArgs()[4].GetValueSlot()]
+				if !slices.Equal(cosMeta.GetShape(), wantTableShape) || !slices.Equal(sinMeta.GetShape(), wantTableShape) {
+					t.Fatalf("%s: csa2_decode_attention cos/sin shapes = (%v, %v), want (%v, %v)",
+						label, cosMeta.GetShape(), sinMeta.GetShape(), wantTableShape, wantTableShape)
+				}
+			}
 		}
 	}
 
