@@ -259,8 +259,16 @@ def _get_symm_mem_buffer(
         return buf, stream
 
 
+def _run_symm_mem_two_shot(buf: torch.Tensor, x: torch.Tensor, group_name: str) -> torch.Tensor:
+    with torch.no_grad():
+        slot = buf[: x.nbytes].view(x.dtype).view(x.shape)
+        slot.copy_(x)
+        _symm_mem_two_shot_all_reduce_(slot, group_name)
+        return slot.clone()
+
+
 def _try_symm_mem_all_reduce_sum(x: torch.Tensor, group_name: str) -> torch.Tensor | None:
-    """Runs two_shot_all_reduce_ on the cached symmetric buffer and dedicated CUDA stream."""
+    """Runs two_shot_all_reduce_ on the cached symmetric buffer, using symm_stream outside CUDA graph capture."""
     if (
         not _is_cuda_tensor(x)
         or x.dtype not in _SYMM_MEM_DTYPES
@@ -273,24 +281,25 @@ def _try_symm_mem_all_reduce_sum(x: torch.Tensor, group_name: str) -> torch.Tens
     if cached is None:
         return None
     buf, symm_stream = cached
+    capturing = _is_capturing_cuda()
     try:
+        # CUDA graph capture already serializes work on the capture stream.
+        # Running directly on that stream avoids extra cross-stream event nodes.
+        if capturing:
+            return _run_symm_mem_two_shot(buf, x, group_name)
         cur_stream = torch.cuda.current_stream(x.device)
-        if cur_stream != symm_stream:
-            symm_stream.wait_stream(cur_stream)
+        if cur_stream == symm_stream:
+            return _run_symm_mem_two_shot(buf, x, group_name)
+        symm_stream.wait_stream(cur_stream)
         try:
-            with torch.no_grad(), torch.cuda.stream(symm_stream):
-                slot = buf[: x.nbytes].view(x.dtype).view(x.shape)
-                slot.copy_(x)
-                _symm_mem_two_shot_all_reduce_(slot, group_name)
-                out = slot.clone()
+            with torch.cuda.stream(symm_stream):
+                out = _run_symm_mem_two_shot(buf, x, group_name)
         finally:
-            if cur_stream != symm_stream:
-                cur_stream.wait_stream(symm_stream)
-        if cur_stream != symm_stream:
-            _record_stream(out, cur_stream)
+            cur_stream.wait_stream(symm_stream)
+        _record_stream(out, cur_stream)
         return out
     except Exception as exc:
-        if _is_capturing_cuda():
+        if capturing:
             raise
         if _mark_symm_mem_unavailable(group_name):
             _log_symm_mem_fallback(group_name, exc)

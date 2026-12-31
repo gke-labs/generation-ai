@@ -63,6 +63,7 @@ def _fake_cuda_streams(
 
     @contextlib.contextmanager
     def use_stream(s: _FakeCudaStream) -> Generator[None, None, None]:
+        log.append(("stream", s.name))
         prev, current[0] = current[0], s
         try:
             yield
@@ -457,9 +458,15 @@ class TPRuntimeTest(unittest.TestCase):
                 self.assertEqual((len(allocs), len(rendezvous_calls), len(streams), len(c10d_calls)), (0, 0, 0, 2))
 
                 def expected_seq(symm: str, caller: str, out: torch.Tensor) -> list[tuple[Any, ...]]:
-                    return [("wait", symm, caller), ("two_shot", symm), ("wait", caller, symm), ("record", out.data_ptr(), caller)]
+                    return [
+                        ("wait", symm, caller),
+                        ("stream", symm),
+                        ("two_shot", symm),
+                        ("wait", caller, symm),
+                        ("record", out.data_ptr(), caller),
+                    ]
 
-                # Eligible calls serialize onto one dedicated stream via fork/join and record_stream.
+                # Eligible eager calls serialize onto one dedicated stream via fork/join and record_stream.
                 x_bf16 = torch.randn(1, 5120, dtype=torch.bfloat16)
                 out1 = tp_runtime.all_reduce_sum(x_bf16)
                 torch.testing.assert_close(out1, x_bf16 * 2)
@@ -467,19 +474,41 @@ class TPRuntimeTest(unittest.TestCase):
                 self.assertEqual((len(streams), streams[0].device), (1, x_bf16.device))
                 self.assertEqual(stream_log, expected_seq("symm0", "default", out1))
 
-                # A different caller stream (e.g. CUDA-graph capture) reuses the same buffer and stream,
+                # A different eager caller stream reuses the same buffer and dedicated stream,
                 # and overwriting the scratch buffer leaves prior cloned output out1 untouched.
                 stream_log.clear()
-                cur_stream[0] = _FakeCudaStream("capture", x_bf16.device, stream_log)
+                cur_stream[0] = _FakeCudaStream("side", x_bf16.device, stream_log)
                 x_fp32 = torch.randn(8, 4, dtype=torch.float32).t()
                 out2 = tp_runtime.all_reduce_sum(x_fp32)
                 torch.testing.assert_close(out2, x_fp32 * 2)
                 torch.testing.assert_close(out1, x_bf16 * 2)
                 self.assertEqual((len(allocs), len(rendezvous_calls), len(streams)), (1, 1, 1))
                 self.assertEqual(two_shot_ptrs, [allocs[0].data_ptr(), allocs[0].data_ptr()])
-                self.assertEqual((cur_stream[0].name, stream_log), ("capture", expected_seq("symm0", "capture", out2)))
+                self.assertEqual((cur_stream[0].name, stream_log), ("side", expected_seq("symm0", "side", out2)))
 
-                # Already executing on the dedicated stream skips redundant wait_stream and record_stream.
+                # During CUDA graph capture, run directly on the capture stream without
+                # switching to symm_stream, wait_stream, or record_stream.
+                stream_log.clear()
+                cur_stream[0] = _FakeCudaStream("capture", x_bf16.device, stream_log)
+                with mock.patch.object(tp_runtime, "_is_capturing_cuda", return_value=True):
+                    out_cap = tp_runtime.all_reduce_sum(x_bf16)
+                torch.testing.assert_close(out_cap, x_bf16 * 2)
+                torch.testing.assert_close(out2, x_fp32 * 2)
+                self.assertNotIn(out_cap.data_ptr(), (x_bf16.data_ptr(), allocs[0].data_ptr()))
+                self.assertEqual((len(allocs), len(rendezvous_calls), len(streams)), (1, 1, 1))
+                self.assertEqual((cur_stream[0].name, stream_log), ("capture", [("two_shot", "capture")]))
+
+                # Exceptions during capture propagate without switching streams or disabling symm_mem.
+                stream_log.clear()
+                with (
+                    mock.patch.object(tp_runtime, "_is_capturing_cuda", return_value=True),
+                    mock.patch.object(tp_runtime, "_symm_mem_two_shot_all_reduce_", side_effect=RuntimeError("capture boom")),
+                    self.assertRaisesRegex(RuntimeError, "capture boom"),
+                ):
+                    tp_runtime.all_reduce_sum(x_bf16)
+                self.assertEqual(stream_log, [])
+
+                # Already executing on the dedicated stream skips redundant stream switch, wait_stream, and record_stream.
                 stream_log.clear()
                 cur_stream[0] = streams[0]
                 torch.testing.assert_close(tp_runtime.all_reduce_sum(x_bf16), x_bf16 * 2)
@@ -513,7 +542,7 @@ class TPRuntimeTest(unittest.TestCase):
                     torch.testing.assert_close(inductor_fn(x_bf16), x_bf16 * 2)
                     torch.testing.assert_close(inductor_fn(x_bf16), x_bf16 * 2)
                 self.assertEqual(captured_targets, [ops_ns.tp_all_reduce_sum.default])
-                self.assertEqual((len(allocs), len(rendezvous_calls), len(streams), len(two_shot_ptrs)), (1, 1, 1, 6))
+                self.assertEqual((len(allocs), len(rendezvous_calls), len(streams), len(two_shot_ptrs)), (1, 1, 1, 7))
 
                 # destroy() releases buffer and stream so the next active group creates fresh ones.
                 stream_log.clear()
@@ -592,7 +621,7 @@ class TPRuntimeTest(unittest.TestCase):
                 torch.testing.assert_close(tp_runtime.all_reduce_sum(x), x + 1)
                 torch.testing.assert_close(tp_runtime.all_reduce_sum(x), x + 1)
             self.assertEqual((two_shot_attempts, len(two_shot_logs.output), len(streams)), (1, 1, 1))
-            self.assertEqual(stream_log, [("wait", "symm0", "default"), ("wait", "default", "symm0")])
+            self.assertEqual(stream_log, [("wait", "symm0", "default"), ("stream", "symm0"), ("wait", "default", "symm0")])
             self.assertIn("two_shot unsupported", two_shot_logs.output[0])
             self.assertIn("CUDA_VISIBLE_DEVICES", two_shot_logs.output[0])
 
