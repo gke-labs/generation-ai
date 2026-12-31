@@ -259,15 +259,186 @@ func TestTPUWhileLoop_ExplicitLoweringAndNonTPUDevices(t *testing.T) {
 		}
 	})
 
-	t.Run("noop_on_cuda_and_cpu", func(t *testing.T) {
+	t.Run("noop_on_cpu_mps_and_empty_device", func(t *testing.T) {
 		req := whileLoopGeneratorReq(8, false)
-		for _, dev := range []string{"cuda", "cuda:0", "cpu", ""} {
+		for _, dev := range []string{"cpu", "mps", ""} {
 			got, summary := rewriteDefineFunctionForDevice(req, dev)
 			wl := got.GetOps()[1].GetWhileLoop()
 			if wl.GetLowering() != pb.WhileLoopLowering_WHILE_LOOP_LOWERING_UNSPECIFIED || wl.GetFixedIterations() != 0 ||
-				ruleCount(summary, whileLoopFixedScanRuleName) != 0 || ruleCount(summary, whileLoopSubgraphsRuleName) != 0 {
+				ruleCount(summary, whileLoopFixedScanRuleName) != 0 || ruleCount(summary, whileLoopFixedSubgraphsRuleName) != 0 || ruleCount(summary, whileLoopSubgraphsRuleName) != 0 {
 				t.Fatalf("dev=%q unexpectedly modified lowering=%v fixed=%d summary=%v", dev, wl.GetLowering(), wl.GetFixedIterations(), summary)
 			}
+		}
+	})
+}
+
+func TestCUDAWhileLoop_FixedSubgraphs(t *testing.T) {
+	z64 := func() *pb.FunctionOp { return scalarFactoryOp("aten.zeros.default", "int64", seqArg()) }
+	lt := func(n int64) *pb.FunctionOp {
+		return &pb.FunctionOp{Op: "aten.lt.Scalar", Args: []*pb.OpArg{slotArg(0), intArg(n)}}
+	}
+	add := func(n int64) *pb.FunctionOp {
+		return &pb.FunctionOp{Op: "aten.add.Scalar", Args: []*pb.OpArg{slotArg(0), intArg(n)}}
+	}
+
+	t.Run("while_loop_generator_no_eos", func(t *testing.T) {
+		req := whileLoopGeneratorReq(8, false)
+		orig := proto.CloneOf(req)
+		for _, dev := range []string{"cuda", "cuda:0"} {
+			got, summary := rewriteDefineFunctionForDevice(req, dev)
+			wl := got.GetOps()[1].GetWhileLoop()
+			if !proto.Equal(req, orig) || wl.GetLowering() != pb.WhileLoopLowering_WHILE_LOOP_LOWERING_SUBGRAPHS ||
+				wl.GetFixedIterations() != 7 || len(summary) != 1 || summary[0].GetRule() != whileLoopFixedSubgraphsRuleName || summary[0].GetAppliedCount() != 1 {
+				t.Fatalf("dev=%s got lowering=%v fixed=%d summary=%v, want SUBGRAPHS 7 [{%s 1}]", dev, wl.GetLowering(), wl.GetFixedIterations(), summary, whileLoopFixedSubgraphsRuleName)
+			}
+		}
+	})
+
+	t.Run("fixed_trip_variants", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			req       *pb.DefineFunctionRequest
+			wantIters uint32
+		}{
+			{"zeros_int64_lt_scalar", simpleCounterLoopReq(z64(), lt(5), add(1), 0), 5},
+			{"full_default_int64_le_scalar", simpleCounterLoopReq(scalarFactoryOp("aten.full.default", "", seqArg(), intArg(2)), &pb.FunctionOp{Op: "aten.le.Scalar", Args: []*pb.OpArg{slotArg(0), intArg(6)}}, add(1), 0), 5},
+			{"max_iterations_caps_and_overrides_stale_fixed_iterations", func() *pb.DefineFunctionRequest {
+				req := simpleCounterLoopReq(z64(), lt(10), add(1), 4)
+				req.Ops[1].WhileLoop.FixedIterations = 99
+				return req
+			}(), 4},
+			{"trivially_true_cond_with_max_iterations", simpleCounterLoopReq(z64(), scalarFactoryOp("aten.full.default", "bool", seqArg(), boolArg(true)), add(1), 6), 6},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, summary := rewriteDefineFunctionForDevice(tc.req, "cuda:0")
+				wl := got.GetOps()[len(got.GetOps())-1].GetWhileLoop()
+				if wl.GetLowering() != pb.WhileLoopLowering_WHILE_LOOP_LOWERING_SUBGRAPHS || wl.GetFixedIterations() != tc.wantIters ||
+					ruleCount(summary, whileLoopFixedSubgraphsRuleName) != 1 || ruleCount(summary, whileLoopFixedScanRuleName) != 0 || ruleCount(summary, whileLoopSubgraphsRuleName) != 0 {
+					t.Fatalf("got lowering=%v fixed=%d summary=%v, want SUBGRAPHS %d", wl.GetLowering(), wl.GetFixedIterations(), summary, tc.wantIters)
+				}
+			})
+		}
+	})
+
+	t.Run("dynamic_and_eos_loops_untouched", func(t *testing.T) {
+		cases := []struct {
+			name string
+			req  *pb.DefineFunctionRequest
+		}{
+			{"while_loop_generator_with_eos", whileLoopGeneratorReq(8, true)},
+			{"zero_trip_limit_eq_start", simpleCounterLoopReq(scalarFactoryOp("aten.full.default", "", seqArg(), intArg(4)), lt(4), add(1), 0)},
+			{"non_unit_increment", simpleCounterLoopReq(z64(), lt(5), add(2), 0)},
+			{"dynamic_input_counter", &pb.DefineFunctionRequest{
+				SessionId: "s1", Name: "dyn_counter", NumInputs: 1, Compile: true,
+				Ops: []*pb.FunctionOp{{WhileLoop: &pb.WhileLoopOp{
+					CarriedSlots: []uint32{0},
+					Cond:         &pb.FunctionSubgraph{NumInputs: 1, Ops: []*pb.FunctionOp{lt(5)}, OutputSlots: []uint32{1}},
+					Body:         &pb.FunctionSubgraph{NumInputs: 1, Ops: []*pb.FunctionOp{add(1)}, OutputSlots: []uint32{1}},
+				}}}, OutputSlots: []uint32{1},
+			}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				for _, dev := range []string{"cuda", "cuda:0"} {
+					got, summary := rewriteDefineFunctionForDevice(tc.req, dev)
+					wl := got.GetOps()[len(got.GetOps())-1].GetWhileLoop()
+					if got != tc.req || len(summary) != 0 || wl.GetLowering() != pb.WhileLoopLowering_WHILE_LOOP_LOWERING_UNSPECIFIED || wl.GetFixedIterations() != 0 {
+						t.Fatalf("dev=%s unexpectedly modified lowering=%v fixed=%d summary=%v", dev, wl.GetLowering(), wl.GetFixedIterations(), summary)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("explicit_lowerings_and_whole_graph_inner_loops_preserved", func(t *testing.T) {
+		for _, outerLowering := range []pb.WhileLoopLowering{
+			pb.WhileLoopLowering_WHILE_LOOP_LOWERING_NATIVE,
+			pb.WhileLoopLowering_WHILE_LOOP_LOWERING_SCAN,
+		} {
+			req := simpleCounterLoopReq(z64(), lt(5), add(1), 0)
+			outer := req.Ops[1].WhileLoop
+			outer.Lowering = outerLowering
+			if outerLowering == pb.WhileLoopLowering_WHILE_LOOP_LOWERING_SCAN {
+				outer.FixedIterations = 5
+			}
+			// Add a fixed-iteration inner loop that must not be lowered to SUBGRAPHS inside a whole-graph outer loop.
+			innerInit := z64()
+			innerLoop := &pb.FunctionOp{WhileLoop: &pb.WhileLoopOp{
+				CarriedSlots: []uint32{2},
+				Cond:         &pb.FunctionSubgraph{NumInputs: 1, Ops: []*pb.FunctionOp{lt(3)}, OutputSlots: []uint32{1}},
+				Body:         &pb.FunctionSubgraph{NumInputs: 1, Ops: []*pb.FunctionOp{add(1)}, OutputSlots: []uint32{1}},
+			}}
+			outer.Body.Ops = []*pb.FunctionOp{innerInit, innerLoop, outer.Body.Ops[0]}
+			outer.Body.OutputSlots = []uint32{4, 1}
+			if got, summary := rewriteDefineFunctionForDevice(req, "cuda:0"); got != req || len(summary) != 0 {
+				t.Fatalf("outer=%v unexpectedly modified same=%v summary=%v", outerLowering, got == req, summary)
+			}
+		}
+
+		// Explicit SUBGRAPHS with FixedIterations=0 is preserved untouched.
+		req := whileLoopGeneratorReq(8, false)
+		req.Ops[1].WhileLoop.Lowering = pb.WhileLoopLowering_WHILE_LOOP_LOWERING_SUBGRAPHS
+		if got, summary := rewriteDefineFunctionForDevice(req, "cuda:0"); got != req || len(summary) != 0 {
+			t.Fatalf("explicit SUBGRAPHS unexpectedly modified same=%v summary=%v", got == req, summary)
+		}
+	})
+
+	t.Run("nested_fixed_outer_with_dynamic_inner", func(t *testing.T) {
+		req := simpleCounterLoopReq(z64(), lt(5), add(1), 0)
+		inner := &pb.FunctionOp{WhileLoop: &pb.WhileLoopOp{
+			CarriedSlots: []uint32{1},
+			Cond:         &pb.FunctionSubgraph{NumInputs: 1, OutputSlots: []uint32{0}},
+			Body:         &pb.FunctionSubgraph{NumInputs: 1, OutputSlots: []uint32{0}},
+		}}
+		body := req.Ops[1].WhileLoop.Body
+		body.Ops, body.OutputSlots = []*pb.FunctionOp{inner, body.Ops[0]}, []uint32{3, 2}
+		got, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+		outerWL, innerWL := got.GetOps()[1].GetWhileLoop(), got.GetOps()[1].GetWhileLoop().GetBody().GetOps()[0].GetWhileLoop()
+		if outerWL.GetLowering() != pb.WhileLoopLowering_WHILE_LOOP_LOWERING_SUBGRAPHS || outerWL.GetFixedIterations() != 5 ||
+			innerWL.GetLowering() != pb.WhileLoopLowering_WHILE_LOOP_LOWERING_UNSPECIFIED || innerWL.GetFixedIterations() != 0 ||
+			ruleCount(summary, whileLoopFixedSubgraphsRuleName) != 1 {
+			t.Fatalf("got outer=(%v,%d) inner=(%v,%d) summary=%v, want outer=(SUBGRAPHS,5) inner=(UNSPECIFIED,0)",
+				outerWL.GetLowering(), outerWL.GetFixedIterations(), innerWL.GetLowering(), innerWL.GetFixedIterations(), summary)
+		}
+	})
+
+	t.Run("composes_with_buffer_donation_and_speculative_decoding", func(t *testing.T) {
+		makeAutoregressive := func(withEOS bool) *pb.DefineFunctionRequest {
+			req := autoregressiveWhileLoopReq(2, 8, 24, withEOS, false, true)
+			// Match real PyTorch ATen lowering (typed int64 counter init + aten.add.Scalar increment).
+			req.Ops[1] = scalarFactoryOp("aten.ones.default", "int64", seqArg())
+			wl := req.Ops[5].GetWhileLoop()
+			for _, op := range wl.GetBody().GetOps() {
+				if op.GetOp() == "aten.add.Tensor" && len(op.GetArgs()) == 2 && op.GetArgs()[0].GetValueSlot() == 0 && op.GetArgs()[1].GetIntVal() == 1 {
+					op.Op = "aten.add.Scalar"
+				}
+			}
+			return req
+		}
+
+		// Without EOS: buffer donation, fixed-iteration SUBGRAPHS, and speculative decoding all compose.
+		gotFixed, sumFixed := rewriteDefineFunctionForDevice(makeAutoregressive(false), "cuda:0")
+		wlFixed := gotFixed.GetOps()[5].GetWhileLoop()
+		if wlFixed.GetLowering() != pb.WhileLoopLowering_WHILE_LOOP_LOWERING_SUBGRAPHS || wlFixed.GetFixedIterations() != 7 ||
+			ruleCount(sumFixed, whileLoopBufferDonationRuleName) != 1 ||
+			ruleCount(sumFixed, whileLoopFixedSubgraphsRuleName) != 1 ||
+			ruleCount(sumFixed, whileLoopSpeculationRuleName) != 1 ||
+			wlFixed.GetSpeculation() == nil || wlFixed.GetSpeculation().GetHasEos() || !wlFixed.GetSpeculation().GetOutputTokensInplace() {
+			t.Fatalf("no-EOS CUDA composition failed: lowering=%v fixed=%d spec=%v summary=%v",
+				wlFixed.GetLowering(), wlFixed.GetFixedIterations(), wlFixed.GetSpeculation() != nil, sumFixed)
+		}
+
+		// With EOS: loop stays UNSPECIFIED with FixedIterations=0 while donation and speculation still attach.
+		gotEOS, sumEOS := rewriteDefineFunctionForDevice(makeAutoregressive(true), "cuda:0")
+		wlEOS := gotEOS.GetOps()[5].GetWhileLoop()
+		if wlEOS.GetLowering() != pb.WhileLoopLowering_WHILE_LOOP_LOWERING_UNSPECIFIED || wlEOS.GetFixedIterations() != 0 ||
+			ruleCount(sumEOS, whileLoopBufferDonationRuleName) != 1 ||
+			ruleCount(sumEOS, whileLoopFixedSubgraphsRuleName) != 0 ||
+			ruleCount(sumEOS, whileLoopSpeculationRuleName) != 1 ||
+			wlEOS.GetSpeculation() == nil || !wlEOS.GetSpeculation().GetHasEos() {
+			t.Fatalf("with-EOS CUDA composition failed: lowering=%v fixed=%d spec=%v summary=%v",
+				wlEOS.GetLowering(), wlEOS.GetFixedIterations(), wlEOS.GetSpeculation() != nil, sumEOS)
 		}
 	})
 }
