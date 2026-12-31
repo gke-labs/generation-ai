@@ -644,17 +644,48 @@ func TestSpeculativeWhileLoop_FailsClosed(t *testing.T) {
 		}
 	})
 
-	t.Run("csa2_decode_attention_fails_closed", func(t *testing.T) {
+	t.Run("csa2_decode_attention_invalid_fails_closed", func(t *testing.T) {
+		// Malformed op with missing args fails closed.
 		req := autoregressiveWhileLoopReq(1, 10, 32, false, false, false)
 		wl := req.Ops[5].WhileLoop
 		wl.Body.Ops = append(wl.Body.Ops, &pb.FunctionOp{
-			Op:   "vxpu.csa2_decode_attention.default",
+			Op:   csa2DecodeAttentionWorkerOp,
 			Args: []*pb.OpArg{opSlotArg(6)},
 		})
 		wl.Body.SlotMeta = append(wl.Body.SlotMeta, &pb.SlotMeta{Shape: []int64{1, 1, 2, 8}, Dtype: "bfloat16"})
 		out, _ := rewriteDefineFunctionForDevice(req, "cuda:0")
 		if firstSpeculativePlan(out.GetOps()) != nil {
-			t.Fatalf("expected M==1-only csa2_decode_attention to fail closed")
+			t.Fatalf("expected malformed csa2_decode_attention to fail closed")
+		}
+
+		// Two csa2_decode_attention layers sharing the same kv_cache fail closed.
+		shared := deepSeekV41CSA2TP4WhileLoopReq(deepSeekV41CSA2TestOpts{numLayers: 2, shareKVCache: true})
+		if out, _ := rewriteDefineFunctionForDevice(shared, "cuda:0"); firstSpeculativePlan(out.GetOps()) != nil {
+			t.Fatalf("expected shared csa2 kv_cache across layers to fail closed")
+		}
+
+		// Rank-1 cos/sin fails closed because multi-token verify requires cos_table_len >= S_q.
+		rank1Cos := deepSeekV41CSA2TP4WhileLoopReq(deepSeekV41CSA2TestOpts{numLayers: 1, rank1CosSin: true})
+		if out, _ := rewriteDefineFunctionForDevice(rank1Cos, "cuda:0"); firstSpeculativePlan(out.GetOps()) != nil {
+			t.Fatalf("expected rank-1 cos/sin on csa2_decode_attention to fail closed")
+		}
+
+		// Untraced invariant cache_pos fails closed.
+		badPos := deepSeekV41CSA2TP4WhileLoopReq(deepSeekV41CSA2TestOpts{numLayers: 1, untracedPos: true})
+		if out, _ := rewriteDefineFunctionForDevice(badPos, "cuda:0"); firstSpeculativePlan(out.GetOps()) != nil {
+			t.Fatalf("expected untraced cache_pos on csa2_decode_attention to fail closed")
+		}
+
+		// Static RoPE table of length 2 cannot stay strictly longer than verifyWidth >= 2.
+		shortTbl := deepSeekV41CSA2TP4WhileLoopReq(deepSeekV41CSA2TestOpts{numLayers: 1, ropeTableLen: 2})
+		if out, _ := rewriteDefineFunctionForDevice(shortTbl, "cuda:0"); firstSpeculativePlan(out.GetOps()) != nil {
+			t.Fatalf("expected length-2 static RoPE table on csa2_decode_attention to fail closed")
+		}
+
+		// Static length-1 cos/sin not derived from pos1d fails closed during verify widening.
+		staticLen1 := deepSeekV41CSA2TP4WhileLoopReq(deepSeekV41CSA2TestOpts{numLayers: 1, ropeTableLen: 1})
+		if out, _ := rewriteDefineFunctionForDevice(staticLen1, "cuda:0"); firstSpeculativePlan(out.GetOps()) != nil {
+			t.Fatalf("expected static length-1 cos/sin on csa2_decode_attention to fail closed")
 		}
 	})
 }
@@ -1010,6 +1041,456 @@ func TestSpeculativeWhileLoop_TPFP8MoEHC(t *testing.T) {
 			TPAllGatherOp:         {{1, 5, 64}},
 			"aten.argmax.default": {{1, 5}},
 		})
+	})
+}
+
+type deepSeekV41CSA2TestOpts struct {
+	numLayers    int
+	sMax         int64
+	ropeTableLen int64
+	preSliced    bool
+	pos2D        bool
+	shareKVCache bool
+	rank1CosSin  bool
+	untracedPos  bool
+}
+
+// deepSeekV41CSA2TP4WhileLoopReq builds a DeepSeek-V4.1-Flash-style TP=4 decode
+// WhileLoop containing csa2_decode_attention, fp8_block_linear,
+// fp4_indexed_matvec_swiglu, hc_post_pre_rmsnorm, moe_router_topk,
+// tp_all_reduce_sum, and sharded lm_head tp_all_gather.
+func deepSeekV41CSA2TP4WhileLoopReq(opts deepSeekV41CSA2TestOpts) *pb.DefineFunctionRequest {
+	const (
+		B        int64 = 1
+		maxStep  int64 = 10
+		H        int64 = 64
+		nHeads   int64 = 2
+		headDim  int64 = 32
+		halfRope int64 = 8
+		winSize  int64 = 16
+		hc       int64 = 4
+		mixHC    int64 = (2 + hc) * hc
+		E        int64 = 8
+		topK     int64 = 2
+		dFF      int64 = 32
+		vLocal   int64 = 16
+		tpSize   int64 = 4
+		vocab    int64 = vLocal * tpSize
+	)
+	numLayers := opts.numLayers
+	if numLayers <= 0 {
+		numLayers = 1
+	}
+	sMax := opts.sMax
+	if sMax <= 0 {
+		sMax = 32
+	}
+	ropeLen := opts.ropeTableLen
+	if ropeLen <= 0 {
+		ropeLen = sMax
+	}
+	none := &pb.OpArg{Kind: &pb.OpArg_NoneVal{NoneVal: true}}
+
+	// Outer inputs:
+	//   0: prompt [B, 3]
+	//   1: out_tokens [B, maxStep]
+	//   2: emb_w [vocab, H]
+	//   3..5: hc_fn, hc_scale, hc_base
+	//   6: norm_w [H]
+	//   7..8: fp8_w [H, H], fp8_sc [1, 1]
+	//   9..10: fp8_k_w [headDim, H], fp8_k_sc [1, 1]
+	//   11: kv_norm_w [headDim]
+	//   12: attn_sink [nHeads]
+	//   13..14: cos, sin
+	//   15..16: gate_w [E, H], gate_bias [E]
+	//   17..20: w13, sc13, w2, sc2
+	//   21: lm_w_shard [vLocal, H]
+	//   22: bad_pos [1] (used only when opts.untracedPos)
+	//   23..25: step0, tok0, done0
+	//   26..26+numLayers-1: per-layer kv_cache [B, sMax, headDim]
+	cosShape := []int64{ropeLen, halfRope}
+	if opts.rank1CosSin {
+		cosShape = []int64{halfRope}
+	}
+	outerMeta := []*pb.SlotMeta{
+		{Shape: []int64{B, 3}, Dtype: "int64"},
+		{Shape: []int64{B, maxStep}, Dtype: "int64"},
+		{Shape: []int64{vocab, H}, Dtype: "bfloat16"},
+		{Shape: []int64{mixHC, hc * H}, Dtype: "float32"},
+		{Shape: []int64{3}, Dtype: "float32"},
+		{Shape: []int64{mixHC}, Dtype: "float32"},
+		{Shape: []int64{H}, Dtype: "bfloat16"},
+		{Shape: []int64{H, H}, Dtype: "float8_e4m3fn"},
+		{Shape: []int64{1, 1}, Dtype: "float32"},
+		{Shape: []int64{headDim, H}, Dtype: "float8_e4m3fn"},
+		{Shape: []int64{1, 1}, Dtype: "float32"},
+		{Shape: []int64{headDim}, Dtype: "bfloat16"},
+		{Shape: []int64{nHeads}, Dtype: "float32"},
+		{Shape: cosShape, Dtype: "float32"},
+		{Shape: slices.Clone(cosShape), Dtype: "float32"},
+		{Shape: []int64{E, H}, Dtype: "bfloat16"},
+		{Shape: []int64{E}, Dtype: "float32"},
+		{Shape: []int64{E, 2 * dFF, H / 2}, Dtype: "uint8"},
+		{Shape: []int64{E, 2 * dFF, H / 32}, Dtype: "float8_e8m0fnu"},
+		{Shape: []int64{E, H, dFF / 2}, Dtype: "uint8"},
+		{Shape: []int64{E, H, dFF / 32}, Dtype: "float8_e8m0fnu"},
+		{Shape: []int64{vLocal, H}, Dtype: "bfloat16"},
+		{Shape: []int64{1}, Dtype: "int64"},
+		{Dtype: "int64"},
+		{Shape: []int64{B}, Dtype: "int64"},
+		{Shape: []int64{B}, Dtype: "bool"},
+	}
+	kvOuterSlots := make([]uint32, numLayers)
+	for i := range numLayers {
+		kvOuterSlots[i] = uint32(len(outerMeta))
+		outerMeta = append(outerMeta, &pb.SlotMeta{Shape: []int64{B, sMax, headDim}, Dtype: "bfloat16"})
+	}
+	numOuterInputs := uint32(len(outerMeta))
+
+	carried := []uint32{23, 24, 25, 1}
+	invariants := make([]uint32, 0, 21+numLayers)
+	for s := uint32(2); s <= 22; s++ {
+		invariants = append(invariants, s)
+	}
+	kvBodyBase := uint32(len(carried) + len(invariants))
+	invariants = append(invariants, kvOuterSlots...)
+
+	// Body input slots:
+	//   carried: 0=step, 1=tok, 2=done, 3=out_tokens
+	//   inv: 4=emb_w, 5=hc_fn, 6=hc_scale, 7=hc_base, 8=norm_w, 9=fp8_w, 10=fp8_sc,
+	//        11=fp8_k_w, 12=fp8_k_sc, 13=kv_norm_w, 14=attn_sink, 15=cos, 16=sin,
+	//        17=gate_w, 18=gate_bias, 19=w13, 20=sc13, 21=w2, 22=sc2, 23=lm_w_shard,
+	//        24=bad_pos, kvBodyBase+l=kv_cache[l]
+	bodyInMeta := make([]*pb.SlotMeta, 0, len(carried)+len(invariants))
+	for _, s := range carried {
+		bodyInMeta = append(bodyInMeta, proto.CloneOf(outerMeta[s]))
+	}
+	for _, s := range invariants {
+		bodyInMeta = append(bodyInMeta, proto.CloneOf(outerMeta[s]))
+	}
+
+	condMeta := append(slices.Clone(bodyInMeta), &pb.SlotMeta{Dtype: "bool"})
+	cond := &pb.FunctionSubgraph{
+		NumInputs: uint32(len(bodyInMeta)),
+		Ops: []*pb.FunctionOp{
+			{Op: "aten.lt.Scalar", Args: []*pb.OpArg{opSlotArg(0), intOpArg(maxStep)}},
+		},
+		OutputSlots: []uint32{uint32(len(bodyInMeta))},
+		SlotMeta:    condMeta,
+	}
+
+	bodyOps := []*pb.FunctionOp{}
+	bodyMeta := slices.Clone(bodyInMeta)
+	add := func(op *pb.FunctionOp, metas ...*pb.SlotMeta) uint32 {
+		start := uint32(len(bodyMeta))
+		bodyOps = append(bodyOps, op)
+		bodyMeta = append(bodyMeta, metas...)
+		return start
+	}
+
+	inIds := add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(1), intOpArg(1)}}, &pb.SlotMeta{Shape: []int64{B, 1}, Dtype: "int64"})
+	posPlus := add(&pb.FunctionOp{Op: "aten.add.Scalar", Args: []*pb.OpArg{opSlotArg(0), intOpArg(3)}}, &pb.SlotMeta{Dtype: "int64"})
+	pos1d := add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(posPlus), intOpArg(0)}}, &pb.SlotMeta{Shape: []int64{1}, Dtype: "int64"})
+
+	cachePos := pos1d
+	if opts.pos2D {
+		cachePos = add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(pos1d), intOpArg(0)}}, &pb.SlotMeta{Shape: []int64{1, 1}, Dtype: "int64"})
+	}
+	if opts.untracedPos {
+		cachePos = 24
+	}
+
+	cosSlot, sinSlot := uint32(15), uint32(16)
+	if opts.preSliced {
+		cosIdx := add(&pb.FunctionOp{Op: "aten.index_select.default", Args: []*pb.OpArg{opSlotArg(15), intOpArg(0), opSlotArg(pos1d)}}, &pb.SlotMeta{Shape: []int64{1, halfRope}, Dtype: "float32"})
+		sinIdx := add(&pb.FunctionOp{Op: "aten.index_select.default", Args: []*pb.OpArg{opSlotArg(16), intOpArg(0), opSlotArg(pos1d)}}, &pb.SlotMeta{Shape: []int64{1, halfRope}, Dtype: "float32"})
+		cosSlot = add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(cosIdx), intOpArg(0)}}, &pb.SlotMeta{Shape: []int64{1, 1, halfRope}, Dtype: "float32"})
+		sinSlot = add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(sinIdx), intOpArg(0)}}, &pb.SlotMeta{Shape: []int64{1, 1, halfRope}, Dtype: "float32"})
+	}
+
+	emb := add(&pb.FunctionOp{Op: "aten.embedding.default", Args: []*pb.OpArg{opSlotArg(4), opSlotArg(inIds)}}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
+	embU := add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(emb), intOpArg(2)}}, &pb.SlotMeta{Shape: []int64{B, 1, 1, H}, Dtype: "bfloat16"})
+	xHC := add(&pb.FunctionOp{Op: "aten.expand.default", Args: []*pb.OpArg{opSlotArg(embU), intSeqOpArg([]int64{B, 1, hc, H})}}, &pb.SlotMeta{Shape: []int64{B, 1, hc, H}, Dtype: "bfloat16"})
+
+	for layer := range numLayers {
+		mix := add(&pb.FunctionOp{
+			Op:            hcMixesWorkerOp,
+			UnpackOutputs: 3,
+			Args: []*pb.OpArg{
+				opSlotArg(xHC), opSlotArg(5), opSlotArg(6), opSlotArg(7),
+				intOpArg(4), {Kind: &pb.OpArg_FloatVal{FloatVal: 1e-20}}, {Kind: &pb.OpArg_FloatVal{FloatVal: 1e-6}},
+			},
+		},
+			&pb.SlotMeta{Shape: []int64{B, 1, hc}, Dtype: "float32"},
+			&pb.SlotMeta{Shape: []int64{B, 1, hc}, Dtype: "float32"},
+			&pb.SlotMeta{Shape: []int64{B, 1, hc, hc}, Dtype: "float32"},
+		)
+		pre, post, comb := mix, mix+1, mix+2
+		hAttn := add(&pb.FunctionOp{
+			Op:   hcPreRMSNormWorkerOp,
+			Args: []*pb.OpArg{opSlotArg(xHC), opSlotArg(pre), opSlotArg(8), {Kind: &pb.OpArg_FloatVal{FloatVal: 1e-6}}},
+		}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
+
+		qProj := add(&pb.FunctionOp{
+			Op:   fp8BlockLinearWorkerOp,
+			Args: []*pb.OpArg{opSlotArg(hAttn), opSlotArg(9), opSlotArg(10), none, intOpArg(64), intOpArg(64)},
+		}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
+		q4 := add(&pb.FunctionOp{Op: "aten.view.default", Args: []*pb.OpArg{opSlotArg(qProj), intSeqOpArg([]int64{B, 1, nHeads, headDim})}}, &pb.SlotMeta{Shape: []int64{B, 1, nHeads, headDim}, Dtype: "bfloat16"})
+		kProj := add(&pb.FunctionOp{
+			Op:   fp8BlockLinearWorkerOp,
+			Args: []*pb.OpArg{opSlotArg(hAttn), opSlotArg(11), opSlotArg(12), none, intOpArg(32), intOpArg(64)},
+		}, &pb.SlotMeta{Shape: []int64{B, 1, headDim}, Dtype: "bfloat16"})
+
+		kvSlot := kvBodyBase + uint32(layer)
+		if opts.shareKVCache {
+			kvSlot = kvBodyBase
+		}
+		attnOut := add(&pb.FunctionOp{
+			Op: csa2DecodeAttentionWorkerOp,
+			Args: []*pb.OpArg{
+				opSlotArg(q4), opSlotArg(kProj), opSlotArg(13), opSlotArg(cosSlot), opSlotArg(sinSlot),
+				opSlotArg(kvSlot), opSlotArg(cachePos), opSlotArg(14),
+				{Kind: &pb.OpArg_FloatVal{FloatVal: 0.17677669529663687}},
+				intOpArg(winSize),
+				{Kind: &pb.OpArg_FloatVal{FloatVal: 1e-6}},
+			},
+		}, &pb.SlotMeta{Shape: []int64{B, 1, nHeads, headDim}, Dtype: "bfloat16"})
+		attnFlat := add(&pb.FunctionOp{Op: "aten.view.default", Args: []*pb.OpArg{opSlotArg(attnOut), intSeqOpArg([]int64{B, 1, H})}}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
+		oProj := add(&pb.FunctionOp{
+			Op:   fp8BlockLinearWorkerOp,
+			Args: []*pb.OpArg{opSlotArg(attnFlat), opSlotArg(9), opSlotArg(10), none, intOpArg(64), intOpArg(64)},
+		}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
+		attnReduced := add(&pb.FunctionOp{Op: TPAllReduceSumOp, Args: []*pb.OpArg{opSlotArg(oProj)}}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
+
+		hcPostPre := add(&pb.FunctionOp{
+			Op:            hcPostPreRMSNormWorkerOp,
+			UnpackOutputs: 2,
+			Args: []*pb.OpArg{
+				opSlotArg(attnReduced), opSlotArg(xHC), opSlotArg(post), opSlotArg(comb),
+				opSlotArg(pre), opSlotArg(8), {Kind: &pb.OpArg_FloatVal{FloatVal: 1e-6}},
+			},
+		},
+			&pb.SlotMeta{Shape: []int64{B, 1, hc, H}, Dtype: "bfloat16"},
+			&pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"},
+		)
+		xHC2, hMoE := hcPostPre, hcPostPre+1
+
+		hMoEFlat := add(&pb.FunctionOp{Op: "aten.view.default", Args: []*pb.OpArg{opSlotArg(hMoE), intSeqOpArg([]int64{B, H})}}, &pb.SlotMeta{Shape: []int64{B, H}, Dtype: "bfloat16"})
+		routerOut := add(&pb.FunctionOp{
+			Op:            moeRouterTopKWorkerOp,
+			UnpackOutputs: 2,
+			Args: []*pb.OpArg{
+				opSlotArg(hMoEFlat), opSlotArg(17), opSlotArg(18), intOpArg(topK),
+				{Kind: &pb.OpArg_StringVal{StringVal: "sqrtsoftplus"}},
+				{Kind: &pb.OpArg_FloatVal{FloatVal: 1.0}},
+				boolOpArg(true),
+				{Kind: &pb.OpArg_FloatVal{FloatVal: 1.0}},
+			},
+		},
+			&pb.SlotMeta{Shape: []int64{B, topK}, Dtype: "int64"},
+			&pb.SlotMeta{Shape: []int64{B, topK}, Dtype: "float32"},
+		)
+		topIdx, topW := routerOut, routerOut+1
+		actFP4 := add(&pb.FunctionOp{
+			Op: fp4IndexedMatvecSwiGLUWorkerOp,
+			Args: []*pb.OpArg{
+				opSlotArg(hMoEFlat), opSlotArg(19), opSlotArg(20), opSlotArg(topIdx),
+				{Kind: &pb.OpArg_FloatVal{FloatVal: 0.0}},
+			},
+		}, &pb.SlotMeta{Shape: []int64{B, topK, dFF}, Dtype: "bfloat16"})
+		downFP4 := add(&pb.FunctionOp{
+			Op:   fp4IndexedMatvecWorkerOp,
+			Args: []*pb.OpArg{opSlotArg(actFP4), opSlotArg(21), opSlotArg(22), opSlotArg(topIdx)},
+		}, &pb.SlotMeta{Shape: []int64{B, topK, H}, Dtype: "bfloat16"})
+		topWU := add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(topW), intOpArg(-1)}}, &pb.SlotMeta{Shape: []int64{B, topK, 1}, Dtype: "float32"})
+		topWBF16 := add(&pb.FunctionOp{Op: "aten._to_copy.default", Args: []*pb.OpArg{opSlotArg(topWU)}, Kwargs: []*pb.NamedOpArg{{Name: "dtype", Value: &pb.OpArg{Kind: &pb.OpArg_DtypeVal{DtypeVal: "bfloat16"}}}}}, &pb.SlotMeta{Shape: []int64{B, topK, 1}, Dtype: "bfloat16"})
+		weighted := add(&pb.FunctionOp{Op: "aten.mul.Tensor", Args: []*pb.OpArg{opSlotArg(downFP4), opSlotArg(topWBF16)}}, &pb.SlotMeta{Shape: []int64{B, topK, H}, Dtype: "bfloat16"})
+		moeSum := add(&pb.FunctionOp{Op: "aten.sum.dim_IntList", Args: []*pb.OpArg{opSlotArg(weighted), intSeqOpArg([]int64{1}), boolOpArg(false)}}, &pb.SlotMeta{Shape: []int64{B, H}, Dtype: "bfloat16"})
+		moeReduced := add(&pb.FunctionOp{Op: TPAllReduceSumOp, Args: []*pb.OpArg{opSlotArg(moeSum)}}, &pb.SlotMeta{Shape: []int64{B, H}, Dtype: "bfloat16"})
+		moe3d := add(&pb.FunctionOp{Op: "aten.view.default", Args: []*pb.OpArg{opSlotArg(moeReduced), intSeqOpArg([]int64{B, 1, H})}}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
+		xHC = add(&pb.FunctionOp{
+			Op:   hcPostResidualWorkerOp,
+			Args: []*pb.OpArg{opSlotArg(moe3d), opSlotArg(xHC2), opSlotArg(post), opSlotArg(comb)},
+		}, &pb.SlotMeta{Shape: []int64{B, 1, hc, H}, Dtype: "bfloat16"})
+	}
+
+	hFinal := add(&pb.FunctionOp{Op: "aten.sum.dim_IntList", Args: []*pb.OpArg{opSlotArg(xHC), intSeqOpArg([]int64{2}), boolOpArg(false)}}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
+	localLogits3d := add(&pb.FunctionOp{
+		Op:   bf16MatvecWorkerOp,
+		Args: []*pb.OpArg{opSlotArg(hFinal), opSlotArg(23), none},
+	}, &pb.SlotMeta{Shape: []int64{B, 1, vLocal}, Dtype: "bfloat16"})
+	fullLogits3d := add(&pb.FunctionOp{
+		Op:   TPAllGatherOp,
+		Args: []*pb.OpArg{opSlotArg(localLogits3d), intOpArg(-1)},
+	}, &pb.SlotMeta{Shape: []int64{B, 1, vocab}, Dtype: "bfloat16"})
+	logits2d := add(&pb.FunctionOp{Op: "aten.select.int", Args: []*pb.OpArg{opSlotArg(fullLogits3d), intOpArg(1), intOpArg(-1)}}, &pb.SlotMeta{Shape: []int64{B, vocab}, Dtype: "bfloat16"})
+	nextTok := add(&pb.FunctionOp{Op: "aten.argmax.default", Args: []*pb.OpArg{opSlotArg(logits2d), intOpArg(-1)}}, &pb.SlotMeta{Shape: []int64{B}, Dtype: "int64"})
+
+	stepUnsq := add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(0), intOpArg(0)}}, &pb.SlotMeta{Shape: []int64{1}, Dtype: "int64"})
+	tokCol := add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(nextTok), intOpArg(1)}}, &pb.SlotMeta{Shape: []int64{B, 1}, Dtype: "int64"})
+	outUpdated := add(&pb.FunctionOp{Op: "aten.index_copy_.default", Args: []*pb.OpArg{opSlotArg(3), intOpArg(1), opSlotArg(stepUnsq), opSlotArg(tokCol)}}, &pb.SlotMeta{Shape: []int64{B, maxStep}, Dtype: "int64"})
+	nextStep := add(&pb.FunctionOp{Op: "aten.add.Scalar", Args: []*pb.OpArg{opSlotArg(0), intOpArg(1)}}, &pb.SlotMeta{Dtype: "int64"})
+
+	wl := &pb.WhileLoopOp{
+		Cond: cond,
+		Body: &pb.FunctionSubgraph{
+			NumInputs:   uint32(len(bodyInMeta)),
+			Ops:         bodyOps,
+			OutputSlots: []uint32{nextStep, nextTok, 2, outUpdated},
+			SlotMeta:    bodyMeta,
+		},
+		CarriedSlots:   carried,
+		InvariantSlots: invariants,
+	}
+
+	outerOps := []*pb.FunctionOp{
+		{Op: "aten.embedding.default", Args: []*pb.OpArg{opSlotArg(2), opSlotArg(0)}},
+		{WhileLoop: wl, UnpackOutputs: uint32(len(carried))},
+	}
+	outerMeta = append(outerMeta, &pb.SlotMeta{Shape: []int64{B, 3, H}, Dtype: "bfloat16"})
+	for _, s := range carried {
+		outerMeta = append(outerMeta, proto.CloneOf(outerMeta[s]))
+	}
+	return &pb.DefineFunctionRequest{
+		SessionId:   "sess-deepseek-v41-csa2-tp4",
+		Name:        "deepseek_v41_csa2_tp4_decode",
+		NumInputs:   numOuterInputs,
+		Ops:         outerOps,
+		OutputSlots: []uint32{uint32(len(outerMeta) - 1)},
+		SlotMeta:    outerMeta,
+	}
+}
+
+func TestSpeculativeWhileLoop_DeepSeekV41CSA2TP4(t *testing.T) {
+	inspectCSA2Verify := func(t *testing.T, vb *pb.FunctionSubgraph, wantLayers int, wantOut, wantCos, wantPos []int64) {
+		t.Helper()
+		var sliceCount, csa2Count int
+		var sharedPosSlot uint32
+		cur := vb.GetNumInputs()
+		for _, op := range vb.GetOps() {
+			cnt := max(op.GetUnpackOutputs(), 1)
+			switch op.GetOp() {
+			case "aten.slice.Tensor":
+				sliceCount++
+				if got := vb.GetSlotMeta()[cur].GetShape(); !slices.Equal(got, wantPos) {
+					t.Fatalf("pos slice shape = %v, want %v", got, wantPos)
+				}
+				sharedPosSlot = cur
+			case csa2DecodeAttentionWorkerOp:
+				csa2Count++
+				if got := vb.GetSlotMeta()[cur].GetShape(); !slices.Equal(got, wantOut) {
+					t.Fatalf("csa2 output shape = %v, want %v", got, wantOut)
+				}
+				qSlot := op.GetArgs()[0].GetValueSlot()
+				kSlot := op.GetArgs()[1].GetValueSlot()
+				cosSlot := op.GetArgs()[3].GetValueSlot()
+				sinSlot := op.GetArgs()[4].GetValueSlot()
+				posSlot := op.GetArgs()[6].GetValueSlot()
+				if got := vb.GetSlotMeta()[qSlot].GetShape(); !slices.Equal(got, wantOut) {
+					t.Fatalf("csa2 q shape = %v, want %v", got, wantOut)
+				}
+				if got := vb.GetSlotMeta()[kSlot].GetShape(); !slices.Equal(got, []int64{wantOut[0], wantOut[1], wantOut[3]}) {
+					t.Fatalf("csa2 k shape = %v, want [%d %d %d]", got, wantOut[0], wantOut[1], wantOut[3])
+				}
+				if got := vb.GetSlotMeta()[cosSlot].GetShape(); !slices.Equal(got, wantCos) {
+					t.Fatalf("csa2 cos shape = %v, want %v", got, wantCos)
+				}
+				if got := vb.GetSlotMeta()[sinSlot].GetShape(); !slices.Equal(got, wantCos) {
+					t.Fatalf("csa2 sin shape = %v, want %v", got, wantCos)
+				}
+				if posSlot != sharedPosSlot {
+					t.Fatalf("csa2 cache_pos slot = %d, want shared start-pos slice slot %d", posSlot, sharedPosSlot)
+				}
+				if got := vb.GetSlotMeta()[posSlot].GetShape(); !slices.Equal(got, wantPos) {
+					t.Fatalf("csa2 cache_pos shape = %v, want %v", got, wantPos)
+				}
+			}
+			cur += cnt
+		}
+		if sliceCount != 1 {
+			t.Fatalf("expected 1 shared start-pos aten.slice.Tensor, got %d", sliceCount)
+		}
+		if csa2Count != wantLayers {
+			t.Fatalf("csa2_decode_attention count = %d, want %d", csa2Count, wantLayers)
+		}
+	}
+
+	t.Run("cuda_table_indexed_rope_2_layers", func(t *testing.T) {
+		req := deepSeekV41CSA2TP4WhileLoopReq(deepSeekV41CSA2TestOpts{numLayers: 2, sMax: 32})
+		out, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+		plan := firstSpeculativePlan(out.GetOps())
+		if plan == nil {
+			t.Fatalf("expected speculative plan for DeepSeek-V4.1 TP=4 CSA2 loop, summary=%v", summary)
+		}
+		if plan.GetMaxDraftDepth() != 4 || plan.GetMaxCacheLen() != 32 {
+			t.Fatalf("plan depth=%d cache_len=%d, want 4, 32", plan.GetMaxDraftDepth(), plan.GetMaxCacheLen())
+		}
+		if len(plan.GetVerifyCarriedIndices()) != 0 {
+			t.Fatalf("expected no carried KV caches for invariant CSA2 buffers, got %v", plan.GetVerifyCarriedIndices())
+		}
+		vb := plan.GetVerifyBody()
+		if outMeta := vb.GetSlotMeta()[vb.GetOutputSlots()[0]]; !slices.Equal(outMeta.GetShape(), []int64{1, 5}) || outMeta.GetDtype() != "int64" {
+			t.Fatalf("verify output 0 meta = %v, want [1 5] int64", outMeta)
+		}
+		inspectCSA2Verify(t, vb, 2, []int64{1, 5, 2, 32}, []int64{32, 8}, []int64{1})
+
+		// Verify all DeepSeek-V4.1 FP8/MoE/HC/TP ops widened cleanly to M=5.
+		gotCounts := make(map[string]int)
+		cur := vb.GetNumInputs()
+		for _, op := range vb.GetOps() {
+			gotCounts[op.GetOp()]++
+			cur += max(op.GetUnpackOutputs(), 1)
+		}
+		for opName, wantCount := range map[string]int{
+			csa2DecodeAttentionWorkerOp:    2,
+			fp8BlockLinearWorkerOp:         6,
+			fp4IndexedMatvecSwiGLUWorkerOp: 2,
+			hcPostPreRMSNormWorkerOp:       2,
+			moeRouterTopKWorkerOp:          2,
+			TPAllReduceSumOp:               4,
+			TPAllGatherOp:                  2,
+		} {
+			if gotCounts[opName] != wantCount {
+				t.Fatalf("verify_body %s count = %d, want %d", opName, gotCounts[opName], wantCount)
+			}
+		}
+	})
+
+	t.Run("cuda_presliced_rope_and_2d_pos", func(t *testing.T) {
+		req := deepSeekV41CSA2TP4WhileLoopReq(deepSeekV41CSA2TestOpts{numLayers: 2, sMax: 32, preSliced: true, pos2D: true})
+		out, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+		plan := firstSpeculativePlan(out.GetOps())
+		if plan == nil {
+			t.Fatalf("expected speculative plan with pre-sliced RoPE and 2D cache_pos, summary=%v", summary)
+		}
+		inspectCSA2Verify(t, plan.GetVerifyBody(), 2, []int64{1, 5, 2, 32}, []int64{1, 5, 8}, []int64{1, 1})
+	})
+
+	t.Run("cuda_short_rope_table_caps_draft_depth", func(t *testing.T) {
+		req := deepSeekV41CSA2TP4WhileLoopReq(deepSeekV41CSA2TestOpts{numLayers: 1, sMax: 4, ropeTableLen: 4})
+		out, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+		plan := firstSpeculativePlan(out.GetOps())
+		if plan == nil {
+			t.Fatalf("expected speculative plan with capped draft depth for length-4 RoPE table, summary=%v", summary)
+		}
+		// Table length 4 caps verifyWidth to 3 (max_draft_depth = 2) so cos.shape[-2] > S_q.
+		if plan.GetMaxDraftDepth() != 2 {
+			t.Fatalf("max_draft_depth = %d, want 2", plan.GetMaxDraftDepth())
+		}
+		inspectCSA2Verify(t, plan.GetVerifyBody(), 1, []int64{1, 3, 2, 32}, []int64{4, 8}, []int64{1})
+	})
+
+	t.Run("cpu_table_indexed_rope", func(t *testing.T) {
+		req := deepSeekV41CSA2TP4WhileLoopReq(deepSeekV41CSA2TestOpts{numLayers: 1, sMax: 32})
+		out, summary := rewriteDefineFunctionForDevice(req, "cpu")
+		plan := firstSpeculativePlan(out.GetOps())
+		if plan == nil {
+			t.Fatalf("expected CPU speculative plan for CSA2 decode loop, summary=%v", summary)
+		}
+		if plan.GetMaxDraftDepth() != 4 {
+			t.Fatalf("max_draft_depth = %d, want 4", plan.GetMaxDraftDepth())
+		}
+		inspectCSA2Verify(t, plan.GetVerifyBody(), 1, []int64{1, 5, 2, 32}, []int64{32, 8}, []int64{1})
 	})
 }
 
