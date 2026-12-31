@@ -326,6 +326,215 @@ def fp4_indexed_matvec_u32_kernel(
 
 
 @triton.jit
+def _u32_dot8_bf16(w_i32, x_lo_i64, x_hi_i64):
+    """Decodes 8 packed E2M1 nibbles in w_i32 and dots them with 8 packed bf16 inputs in 2 int64s."""
+    return tl.inline_asm_elementwise(
+        asm="""
+        {
+            .reg .b32 %s, %m, %w16, %c126, %zero, %wl, %wh;
+            .reg .b32 %x01, %x23, %x45, %x67, %xl, %xh;
+            .reg .f32 %fw0, %fw1, %fx0, %fx1, %acc;
+            mov.b32 %c126, 0x7e807e80;
+            mov.b32 %zero, 0;
+            mov.b64 {%x01, %x23}, $2;
+            mov.b64 {%x45, %x67}, $3;
+
+            shl.b32 %s, $1, 12; and.b32 %s, %s, 0x80008000;
+            shl.b32 %m, $1, 6;  lop3.b32 %w16, %s, %m, 0x01c001c0, 0xF8;
+            fma.rn.bf16x2 %w16, %w16, %c126, %zero;
+            shl.b32 %wl, %w16, 16; and.b32 %wh, %w16, 0xffff0000;
+            shl.b32 %xl, %x01, 16; shl.b32 %xh, %x45, 16;
+            mov.b32 %fw0, %wl; mov.b32 %fw1, %wh;
+            mov.b32 %fx0, %xl; mov.b32 %fx1, %xh;
+            mul.rn.f32 %acc, %fw0, %fx0;
+            fma.rn.f32 %acc, %fw1, %fx1, %acc;
+
+            shl.b32 %s, $1, 8;  and.b32 %s, %s, 0x80008000;
+            shl.b32 %m, $1, 2;  lop3.b32 %w16, %s, %m, 0x01c001c0, 0xF8;
+            fma.rn.bf16x2 %w16, %w16, %c126, %zero;
+            shl.b32 %wl, %w16, 16; and.b32 %wh, %w16, 0xffff0000;
+            and.b32 %xl, %x01, 0xffff0000; and.b32 %xh, %x45, 0xffff0000;
+            mov.b32 %fw0, %wl; mov.b32 %fw1, %wh;
+            mov.b32 %fx0, %xl; mov.b32 %fx1, %xh;
+            fma.rn.f32 %acc, %fw0, %fx0, %acc;
+            fma.rn.f32 %acc, %fw1, %fx1, %acc;
+
+            shl.b32 %s, $1, 4;  and.b32 %s, %s, 0x80008000;
+            shr.b32 %m, $1, 2;  lop3.b32 %w16, %s, %m, 0x01c001c0, 0xF8;
+            fma.rn.bf16x2 %w16, %w16, %c126, %zero;
+            shl.b32 %wl, %w16, 16; and.b32 %wh, %w16, 0xffff0000;
+            shl.b32 %xl, %x23, 16; shl.b32 %xh, %x67, 16;
+            mov.b32 %fw0, %wl; mov.b32 %fw1, %wh;
+            mov.b32 %fx0, %xl; mov.b32 %fx1, %xh;
+            fma.rn.f32 %acc, %fw0, %fx0, %acc;
+            fma.rn.f32 %acc, %fw1, %fx1, %acc;
+
+            and.b32 %s, $1, 0x80008000;
+            shr.b32 %m, $1, 6;  lop3.b32 %w16, %s, %m, 0x01c001c0, 0xF8;
+            fma.rn.bf16x2 %w16, %w16, %c126, %zero;
+            shl.b32 %wl, %w16, 16; and.b32 %wh, %w16, 0xffff0000;
+            and.b32 %xl, %x23, 0xffff0000; and.b32 %xh, %x67, 0xffff0000;
+            mov.b32 %fw0, %wl; mov.b32 %fw1, %wh;
+            mov.b32 %fx0, %xl; mov.b32 %fx1, %xh;
+            fma.rn.f32 %acc, %fw0, %fx0, %acc;
+            fma.rn.f32 $0, %fw1, %fx1, %acc;
+        }
+        """,
+        constraints="=f,r,l,l",
+        args=[w_i32, x_lo_i64, x_hi_i64],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _swiglu_u32_step(
+    x_base,
+    wg_base,
+    wu_base,
+    sg_base,
+    su_base,
+    t_offs,
+    s0_offs,
+    wu_offs,
+    x_lo_offs,
+    x_hi_offs,
+    k_start,
+    k_chunks,
+    num_blocks,
+    BLOCK_SIZE: tl.constexpr,
+    V_ELEMS: tl.constexpr,
+    IS_E8M0: tl.constexpr,
+    MASKED: tl.constexpr,
+):
+    """Loads one K tile of gate/up weights, scales, and bf16 activations and returns scaled sums."""
+    w_o = (k_start // 8) + wu_offs
+    s_o = (k_start // BLOCK_SIZE) + s0_offs
+    x_o = k_start // 4
+    if MASKED:
+        w_m = ((k_start // V_ELEMS) + t_offs < k_chunks)[:, None]
+        s_m = s_o < num_blocks
+        wg = tl.load(wg_base + w_o, mask=w_m, other=0, eviction_policy="evict_first")
+        sg = tl.load(sg_base + s_o, mask=s_m, other=0, eviction_policy="evict_first")
+        wu = tl.load(wu_base + w_o, mask=w_m, other=0, eviction_policy="evict_first")
+        su = tl.load(su_base + s_o, mask=s_m, other=0, eviction_policy="evict_first")
+        x_lo = tl.load(x_base + x_o + x_lo_offs, mask=w_m, other=0, eviction_policy="evict_last")
+        x_hi = tl.load(x_base + x_o + x_hi_offs, mask=w_m, other=0, eviction_policy="evict_last")
+    else:
+        wg = tl.load(wg_base + w_o, eviction_policy="evict_first")
+        sg = tl.load(sg_base + s_o, eviction_policy="evict_first")
+        wu = tl.load(wu_base + w_o, eviction_policy="evict_first")
+        su = tl.load(su_base + s_o, eviction_policy="evict_first")
+        x_lo = tl.load(x_base + x_o + x_lo_offs, eviction_policy="evict_last")
+        x_hi = tl.load(x_base + x_o + x_hi_offs, eviction_policy="evict_last")
+    dg = _decode_scale(sg, IS_E8M0) * tl.sum(_u32_dot8_bf16(wg, x_lo, x_hi), axis=1)
+    du = _decode_scale(su, IS_E8M0) * tl.sum(_u32_dot8_bf16(wu, x_lo, x_hi), axis=1)
+    return dg, du
+
+
+@triton.jit
+def fp4_indexed_matvec_swiglu_u32_kernel(
+    x_i64_ptr,
+    w_i32_ptr,
+    s_ptr,
+    idx_ptr,
+    y_ptr,
+    E,
+    N,
+    K,
+    num_blocks,
+    top_k,
+    stride_xm_i64,
+    stride_xr_i64,
+    stride_we_i32,
+    stride_wn_i32,
+    stride_se,
+    stride_sn,
+    BLOCK_SIZE: tl.constexpr,
+    T: tl.constexpr,
+    V_U32: tl.constexpr,
+    IS_E8M0: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    SINGLE_TILE: tl.constexpr,
+    ALIGN4: tl.constexpr,
+    swiglu_limit=0.0,
+    HAS_LIMIT: tl.constexpr = False,
+):
+    """Computes one fused [gate; up] SwiGLU output element per CTA without K-loop barriers.
+
+    The kernel views four bfloat16 activations as one int64 so activations match the
+    (T, V_U32) layout of packed int32 FP4 weights. This removes the shared-memory permute
+    and split barriers from the K loop, issues gate and up streaming loads together, and
+    holds register pressure near 38 registers per thread for high occupancy on wide-SM GPUs.
+    """
+    V_ELEMS: tl.constexpr = V_U32 * 8
+    BK: tl.constexpr = T * V_ELEMS
+    T_PER_S: tl.constexpr = BLOCK_SIZE // V_ELEMS
+
+    pid = tl.program_id(0).to(tl.int64)
+    n64 = tl.cast(N, tl.int64)
+    n_idx = pid % n64
+    p = pid // n64
+    m_idx = p // top_k
+    r_idx = p % top_k
+
+    e = tl.load(idx_ptr + p).to(tl.int64)
+    e = tl.minimum(tl.maximum(e, 0), E - 1)
+
+    x_base = x_i64_ptr + m_idx * tl.cast(stride_xm_i64, tl.int64) + r_idx * tl.cast(stride_xr_i64, tl.int64)
+    if ALIGN4:
+        we4 = tl.cast(stride_we_i32, tl.int64) >> 2
+        wn4 = tl.cast(stride_wn_i32, tl.int64) >> 2
+        wg_base = w_i32_ptr + (e * we4 + n_idx * wn4) * 4
+        wu_base = w_i32_ptr + (e * we4 + (n_idx + n64) * wn4) * 4
+    else:
+        wn64 = tl.cast(stride_wn_i32, tl.int64)
+        wg_base = w_i32_ptr + e * tl.cast(stride_we_i32, tl.int64) + n_idx * wn64
+        wu_base = wg_base + n64 * wn64
+    sn64 = tl.cast(stride_sn, tl.int64)
+    sg_base = s_ptr + e * tl.cast(stride_se, tl.int64) + n_idx * sn64
+    su_base = sg_base + n64 * sn64
+
+    t_offs = tl.arange(0, T)
+    s0_offs = t_offs // T_PER_S
+    wu_offs = t_offs[:, None] * V_U32 + tl.arange(0, V_U32)[None, :]
+    x_lo_offs = wu_offs * 2
+    x_hi_offs = wu_offs * 2 + 1
+    k_chunks = K // V_ELEMS
+
+    if SINGLE_TILE:
+        ag, au = _swiglu_u32_step(
+            x_base, wg_base, wu_base, sg_base, su_base,
+            t_offs, s0_offs, wu_offs, x_lo_offs, x_hi_offs,
+            0, k_chunks, num_blocks, BLOCK_SIZE, V_ELEMS, IS_E8M0, not EVEN_K,
+        )
+    else:
+        k_full_end = (K // BK) * BK
+        ag = tl.zeros((T,), dtype=tl.float32)
+        au = tl.zeros((T,), dtype=tl.float32)
+        for k_start in range(0, K if EVEN_K else k_full_end, BK):
+            dg, du = _swiglu_u32_step(
+                x_base, wg_base, wu_base, sg_base, su_base,
+                t_offs, s0_offs, wu_offs, x_lo_offs, x_hi_offs,
+                k_start, k_chunks, num_blocks, BLOCK_SIZE, V_ELEMS, IS_E8M0, False,
+            )
+            ag += dg
+            au += du
+        if not EVEN_K:
+            dg, du = _swiglu_u32_step(
+                x_base, wg_base, wu_base, sg_base, su_base,
+                t_offs, s0_offs, wu_offs, x_lo_offs, x_hi_offs,
+                k_full_end, k_chunks, num_blocks, BLOCK_SIZE, V_ELEMS, IS_E8M0, True,
+            )
+            ag += dg
+            au += du
+
+    out = _swiglu_epilogue(tl.sum(ag, axis=0), tl.sum(au, axis=0), swiglu_limit, HAS_LIMIT)
+    tl.store(y_ptr + p * n64 + n_idx, out.to(y_ptr.dtype.element_ty))
+
+
+@triton.jit
 def _load_x_pair(x_base, k_start, K, BK: tl.constexpr, EVEN_K: tl.constexpr):
     """Loads one BK activation slice as float32 and splits even/odd K lanes."""
     BK_HALF: tl.constexpr = BK // 2

@@ -33,17 +33,53 @@ from .._triton_util import (
 from . import validate_fp4_indexed_matvec_args, validate_fp4_indexed_matvec_swiglu_args
 
 _MIN_U32_CAPABILITY: tuple[int, int] = (8, 0)
+_MIN_WIDE_SM_COUNT: int = 100
+_DEVICE_INFO: dict[int | None, tuple[int, bool]] = {}
 
-_u32_kernel, _kernel = load_triton_kernels(
-    __package__, "fp4_indexed_matvec_u32_kernel", "fp4_indexed_matvec_kernel"
+_swiglu_u32_kernel, _u32_kernel, _kernel = load_triton_kernels(
+    __package__,
+    "fp4_indexed_matvec_swiglu_u32_kernel",
+    "fp4_indexed_matvec_u32_kernel",
+    "fp4_indexed_matvec_kernel",
 )
 
 
-def _supports_u32_kernel(device: torch.device) -> bool:
-    """Returns True when the target CUDA device supports fma.rn.bf16x2 (SM >= 8.0)."""
+def _cuda_device_info(device: torch.device) -> tuple[int, bool]:
+    """Returns cached (sm_count, supports_u32) without forcing host sync."""
     if not torch.cuda.is_available():
-        return False
-    return torch.cuda.get_device_capability(device) >= _MIN_U32_CAPABILITY
+        return 0, False
+    idx = device.index
+    info = _DEVICE_INFO.get(idx)
+    if info is None:
+        cuda_mod: Any = torch.cuda
+        props: Any = cuda_mod.get_device_properties(idx)
+        cap = (int(props.major), int(props.minor))
+        info = (int(props.multi_processor_count), cap >= _MIN_U32_CAPABILITY)
+        _DEVICE_INFO[idx] = info
+    return info
+
+
+def select_swiglu_vec_tiles(
+    K: int, block_size: int, sm_count: int
+) -> tuple[int, int, int, bool] | None:
+    """Selects (T, V_U32, num_warps, single_tile) for zero-barrier BF16 SwiGLU on wide-SM GPUs.
+
+    Returns None on narrower GPUs where BN=8 reuse already saturates SMs and L2 throughput.
+    Also returns None when K or block_size is not a multiple of 16 elements.
+    """
+    if sm_count < _MIN_WIDE_SM_COUNT or K < 16 or K % 16 != 0:
+        return None
+    if block_size < 16 or block_size % 16 != 0:
+        return None
+    if K <= 512:
+        t_size = next_pow2(K // 16, minimum=16)
+        bk = t_size * 16
+        if bk % block_size != 0:
+            return None
+        return t_size, 2, 1, True
+    if 1024 % block_size != 0:
+        return None
+    return 64, 2, 2, K <= 1024
 
 
 def _select_tiles(N: int, K: int, block_size: int, top_k: int) -> tuple[int, int, int, int, int, bool]:
@@ -137,20 +173,69 @@ def _run_fp4_indexed_matvec(
     bn = bn_total // 2 if fuse_swiglu else bn_total
     rem = K % bk
     has_limit = fuse_swiglu and swiglu_limit > 0.0
-    can_u32 = (
-        use_u32
-        and _u32_kernel is not None
+    sm_count, supports_u32 = _cuda_device_info(x.device)
+    w_u32_aligned = (
+        supports_u32
         and w_c.stride(1) % 4 == 0
         and w_c.stride(0) % 4 == 0
         and w_c.storage_offset() % 4 == 0
-        and _supports_u32_kernel(x.device)
     )
+    if (
+        fuse_swiglu
+        and w_u32_aligned
+        and _swiglu_u32_kernel is not None
+        and x_c.dtype == torch.bfloat16
+        and x_c.storage_offset() % 4 == 0
+        and stride_xm % 4 == 0
+        and stride_xr % 4 == 0
+    ):
+        vec_cfg = select_swiglu_vec_tiles(K, block_size, sm_count)
+        if vec_cfg is not None:
+            t_size, v_u32, vec_warps, single_tile = vec_cfg
+            vec_bk = t_size * v_u32 * 8
+            x_i64 = x_c.view(torch.int64)
+            w_i32 = w_c.view(torch.int32)
+            align4 = w_i32.stride(1) % 4 == 0 and w_i32.stride(0) % 4 == 0
+            kern: Any = wrap_triton(_swiglu_u32_kernel, traced=traced)
+            with launch_device_context(x.device, traced=traced):
+                kern[(N * m * top_k,)](
+                    x_i64,
+                    w_i32,
+                    s_c,
+                    idx_c,
+                    y,
+                    E,
+                    N,
+                    K,
+                    num_blocks,
+                    top_k,
+                    stride_xm // 4,
+                    stride_xr // 4,
+                    w_i32.stride(0),
+                    w_i32.stride(1),
+                    s_c.stride(0),
+                    s_c.stride(1),
+                    BLOCK_SIZE=block_size,
+                    T=t_size,
+                    V_U32=v_u32,
+                    IS_E8M0=is_e8m0,
+                    EVEN_K=(K % vec_bk == 0),
+                    SINGLE_TILE=single_tile,
+                    ALIGN4=align4,
+                    swiglu_limit=float(swiglu_limit),
+                    HAS_LIMIT=has_limit,
+                    num_warps=vec_warps,
+                    num_stages=1,
+                )
+            return y
+
+    can_u32 = use_u32 and _u32_kernel is not None and w_u32_aligned
     if can_u32:
         w_i32 = w_c.view(torch.int32)
         n_blocks = (N + bn - 1) // bn
         single_main = (K // bk == 1) if bk_tail > 0 else (K <= bk)
         align4 = w_i32.stride(1) % 4 == 0 and w_i32.stride(0) % 4 == 0
-        kern: Any = wrap_triton(_u32_kernel, traced=traced)
+        kern = wrap_triton(_u32_kernel, traced=traced)
         with launch_device_context(x.device, traced=traced):
             kern[(n_blocks * m * top_k,)](
                 x_c,
@@ -275,7 +360,7 @@ def _fp4_indexed_matvec_swiglu_triton_op(
     "vxpu::fp4_indexed_matvec_swiglu",
     "gpu_triton",
     when="fused Triton CUDA FP4 E2M1 indexed matvec with SwiGLU epilogue for packed MoE decode",
-    applies=make_triton_applies(_u32_kernel, _kernel),
+    applies=make_triton_applies(_swiglu_u32_kernel, _u32_kernel, _kernel),
 )
 def gpu_triton_swiglu(
     x: torch.Tensor,
