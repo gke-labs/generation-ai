@@ -1763,12 +1763,14 @@ func TestSpeculativeLoopController_AdaptiveDrafterSelection(t *testing.T) {
 		// Exponential decay must also trigger on verifyStepCount when draftedByPos[0] stays small.
 		var decayCtrl speculativeLoopController
 		decayCtrl.register("s1", 8, 3, 3)
-		for range 6 {
-			decayCtrl.observe("s1", 8, specStats(ngram, []int64{1, 1, 1}, []int64{0, 0, 0}, 0, 60, 60.0, 0.1))
+		const decayIters, verifyPerCall = 20, 60
+		for range decayIters {
+			decayCtrl.observe("s1", 8, specStats(ngram, []int64{1, 1, 1}, []int64{0, 0, 0}, 0, verifyPerCall, 60.0, 0.1))
 		}
 		st := decayCtrl.fns[speculativeFnKey{sessionID: "s1", handle: 8}]
-		if got := st.drafters[ngram].verifyStepCount; got > speculativeStatsDecayWindow {
-			t.Fatalf("verifyStepCount = %d after zero-draft-heavy calls, want decay <= %d", got, speculativeStatsDecayWindow)
+		got := st.drafters[ngram].verifyStepCount
+		if got <= 0 || got >= decayIters*verifyPerCall || got > speculativeStatsDecayWindow {
+			t.Fatalf("verifyStepCount = %d after %d zero-draft-heavy verify steps, want decayed count in (0, %d] and < %d", got, decayIters*verifyPerCall, speculativeStatsDecayWindow, decayIters*verifyPerCall)
 		}
 	})
 }
