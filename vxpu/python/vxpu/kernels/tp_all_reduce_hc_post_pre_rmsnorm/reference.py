@@ -15,7 +15,7 @@
 
 """Custom op, selection context, fake, and reference implementation for vxpu::tp_all_reduce_hc_post_pre_rmsnorm."""
 
-from typing import Any, cast
+from typing import Any, Optional, cast
 
 import torch
 
@@ -36,11 +36,15 @@ def tp_all_reduce_hc_post_pre_rmsnorm(
     weight: torch.Tensor,
     eps: float = 1e-6,
     wait_side_stream: bool = False,
+    prefetch_w0: Optional[torch.Tensor] = None,
+    prefetch_w1: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sums y across TP ranks and computes fused HC post-residual, pre-reduction, and RMSNorm.
 
     When ``wait_side_stream`` is True on CUDA, forwards the side-stream join to
     ``hc_post_pre_rmsnorm`` so the all-reduce can overlap with side-stream work.
+    Optional ``prefetch_w0`` and ``prefetch_w1`` warm downstream CUDA weights
+    into L2 cache on a side stream during symmetric-memory all-reduce.
     """
     _, hidden_size = validate_hc_post_pre_rmsnorm_args(y, residual, post_mix, comb_mix, pre_mix, weight, eps)
     if residual.is_meta:
@@ -57,7 +61,20 @@ def tp_all_reduce_hc_post_pre_rmsnorm(
             weight,
             eps,
             wait_side_stream,
-        ).fn(y, residual, post_mix, comb_mix, pre_mix, weight, eps, wait_side_stream),
+            prefetch_w0,
+            prefetch_w1,
+        ).fn(
+            y,
+            residual,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            weight,
+            eps,
+            wait_side_stream,
+            prefetch_w0,
+            prefetch_w1,
+        ),
     )
 
 
@@ -71,8 +88,10 @@ def _tp_all_reduce_hc_post_pre_rmsnorm_context(
     weight: torch.Tensor,
     eps: float = 1e-6,
     wait_side_stream: bool = False,
+    prefetch_w0: Optional[torch.Tensor] = None,
+    prefetch_w1: Optional[torch.Tensor] = None,
 ) -> tuple[str, str, dict[str, Any]]:
-    del y, post_mix, comb_mix, pre_mix, weight, eps, wait_side_stream
+    del y, post_mix, comb_mix, pre_mix, weight, eps, wait_side_stream, prefetch_w0, prefetch_w1
     hc = int(residual.shape[-2]) if residual.ndim >= 2 else 0
     hidden_size = int(residual.shape[-1]) if residual.ndim >= 1 else 0
     shape = "x".join(str(d) for d in residual.shape)
@@ -89,8 +108,10 @@ def _tp_all_reduce_hc_post_pre_rmsnorm_fake(
     weight: torch.Tensor,
     eps: float = 1e-6,
     wait_side_stream: bool = False,
+    prefetch_w0: Optional[torch.Tensor] = None,
+    prefetch_w1: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    del wait_side_stream
+    del wait_side_stream, prefetch_w0, prefetch_w1
     _, hidden_size = validate_hc_post_pre_rmsnorm_args(y, residual, post_mix, comb_mix, pre_mix, weight, eps)
     return residual.new_empty(residual.shape), residual.new_empty((*residual.shape[:-2], hidden_size))
 
@@ -110,9 +131,11 @@ def _tp_all_reduce_hc_post_pre_rmsnorm_reference(
     weight: torch.Tensor,
     eps: float = 1e-6,
     wait_side_stream: bool = False,
+    prefetch_w0: Optional[torch.Tensor] = None,
+    prefetch_w1: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     validate_hc_post_pre_rmsnorm_args(y, residual, post_mix, comb_mix, pre_mix, weight, eps)
-    reduced = tp_runtime.all_reduce_sum(y)
+    reduced = tp_runtime.all_reduce_sum(y, prefetch_w0=prefetch_w0, prefetch_w1=prefetch_w1)
     ref = plan.reference_of("vxpu::hc_post_pre_rmsnorm")
     assert ref is not None
     return cast(

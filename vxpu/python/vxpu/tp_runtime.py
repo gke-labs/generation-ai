@@ -33,6 +33,7 @@ _LOG = logging.getLogger(__name__)
 _SYMM_MEM_MAX_BYTES: int = 256 * 1024
 # PyTorch's CUDA two_shot_all_reduce_ kernel dispatches only bfloat16 and float32.
 _SYMM_MEM_DTYPES: frozenset[torch.dtype] = frozenset({torch.bfloat16, torch.float32})
+_L2_PREFETCH_NUM_CTAS: int = 16
 
 _lock = threading.Lock()
 _config: TPConfig | None = None
@@ -43,6 +44,7 @@ _symm_mem_buf: torch.Tensor | None = None
 _symm_mem_handle: Any = None
 _symm_mem_stream: torch.cuda.Stream | None = None
 _symm_mem_unavailable: bool = False
+_prefetch_streams: dict[torch.device, torch.cuda.Stream] = {}
 
 
 @dataclass(frozen=True)
@@ -163,6 +165,7 @@ def _reset_symm_mem_locked() -> None:
     _symm_mem_handle = None
     _symm_mem_stream = None
     _symm_mem_unavailable = False
+    _prefetch_streams.clear()
 
 
 def _log_symm_mem_fallback(group_name: str, exc: Exception) -> None:
@@ -260,10 +263,35 @@ def _get_symm_mem_buffer(
         return buf, stream
 
 
+def _get_prefetch_stream(device: torch.device) -> torch.cuda.Stream:
+    """Returns a lazily cached per-device secondary CUDA stream for overlapped L2 prefetch.
+
+    Kept separate from _triton_util's side stream so hc_post_pre_rmsnorm(wait_side_stream=True)
+    does not serialize on in-flight L2 prefetches before consuming the reduced activation.
+    """
+    stream = _prefetch_streams.get(device)
+    if stream is not None:
+        return stream
+    with _lock:
+        stream = _prefetch_streams.get(device)
+        if stream is None:
+            stream = torch.cuda.Stream(device=device)
+            _prefetch_streams[device] = stream
+        return stream
+
+
+def _launch_l2_prefetch(tensor: torch.Tensor) -> None:
+    from . import ops
+
+    ops.l2_prefetch(tensor, _L2_PREFETCH_NUM_CTAS)
+
+
 def _try_symm_mem_all_reduce_sum_into(
     x: torch.Tensor,
     group_name: str,
     consume: Callable[[torch.Tensor], tuple[torch.Tensor, ...]],
+    prefetch_w0: torch.Tensor | None = None,
+    prefetch_w1: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...] | None:
     """Runs two_shot_all_reduce_ on the cached symmetric slot and passes the slot directly to consume."""
     if (
@@ -278,6 +306,11 @@ def _try_symm_mem_all_reduce_sum_into(
     if cached is None:
         return None
     buf, symm_stream = cached
+    prefetch = tuple(
+        w
+        for w in (prefetch_w0, prefetch_w1)
+        if w is not None and _is_cuda_tensor(w) and w.device == x.device and w.is_contiguous()
+    )
     capturing = _is_capturing_cuda()
     reduced = False
 
@@ -286,9 +319,23 @@ def _try_symm_mem_all_reduce_sum_into(
         with torch.no_grad():
             slot = buf[: x.nbytes].view(x.dtype).view(x.shape)
             slot.copy_(x)
-            _symm_mem_two_shot_all_reduce_(slot, group_name)
-            reduced = True
-            return consume(slot)
+            main_stream: torch.cuda.Stream | None = None
+            side_stream: torch.cuda.Stream | None = None
+            if prefetch:
+                main_stream = torch.cuda.current_stream(x.device)
+                side_stream = _get_prefetch_stream(x.device)
+                side_stream.wait_stream(main_stream)
+            try:
+                _symm_mem_two_shot_all_reduce_(slot, group_name)
+                reduced = True
+                if side_stream is not None:
+                    with torch.cuda.stream(side_stream):
+                        for w in prefetch:
+                            _launch_l2_prefetch(w)
+                return consume(slot)
+            finally:
+                if side_stream is not None and main_stream is not None:
+                    main_stream.wait_stream(side_stream)
 
     try:
         # CUDA graph capture already serializes work on the capture stream.
@@ -315,9 +362,20 @@ def _try_symm_mem_all_reduce_sum_into(
         return None
 
 
-def _try_symm_mem_all_reduce_sum(x: torch.Tensor, group_name: str) -> torch.Tensor | None:
+def _try_symm_mem_all_reduce_sum(
+    x: torch.Tensor,
+    group_name: str,
+    prefetch_w0: torch.Tensor | None = None,
+    prefetch_w1: torch.Tensor | None = None,
+) -> torch.Tensor | None:
     """Runs two_shot_all_reduce_ on the cached symmetric buffer and clones the slot before returning."""
-    outs = _try_symm_mem_all_reduce_sum_into(x, group_name, lambda slot: (slot.clone(),))
+    outs = _try_symm_mem_all_reduce_sum_into(
+        x,
+        group_name,
+        lambda slot: (slot.clone(),),
+        prefetch_w0=prefetch_w0,
+        prefetch_w1=prefetch_w1,
+    )
     return outs[0] if outs is not None else None
 
 
@@ -385,14 +443,18 @@ def all_gather_shape(x: torch.Tensor, dim: int = -1) -> tuple[int, ...]:
     return tuple(out_shape)
 
 
-def all_reduce_sum(x: torch.Tensor) -> torch.Tensor:
+def all_reduce_sum(
+    x: torch.Tensor,
+    prefetch_w0: torch.Tensor | None = None,
+    prefetch_w1: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Sums x across active TP ranks, using symmetric memory for small CUDA tensors."""
     if x.is_meta:
         return torch.empty_like(x)
     group_name = _group_name if (_group_name is not None and dist.is_initialized()) else ensure_initialized(x.device)
     if group_name is None or x.numel() == 0:
         return x.clone()
-    out = _try_symm_mem_all_reduce_sum(x, group_name)
+    out = _try_symm_mem_all_reduce_sum(x, group_name, prefetch_w0=prefetch_w0, prefetch_w1=prefetch_w1)
     if out is not None:
         return out
     return _c10d_all_reduce_sum(x, group_name)
@@ -401,6 +463,8 @@ def all_reduce_sum(x: torch.Tensor) -> torch.Tensor:
 def all_reduce_sum_into(
     x: torch.Tensor,
     consume: Callable[[torch.Tensor], tuple[torch.Tensor, ...]],
+    prefetch_w0: torch.Tensor | None = None,
+    prefetch_w1: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Sums x across active TP ranks and passes the reduced tensor directly to consume.
 
@@ -414,7 +478,9 @@ def all_reduce_sum_into(
     group_name = _group_name if (_group_name is not None and dist.is_initialized()) else ensure_initialized(x.device)
     if group_name is None or x.numel() == 0:
         return consume(x)
-    outs = _try_symm_mem_all_reduce_sum_into(x, group_name, consume)
+    outs = _try_symm_mem_all_reduce_sum_into(
+        x, group_name, consume, prefetch_w0=prefetch_w0, prefetch_w1=prefetch_w1
+    )
     if outs is not None:
         return outs
     return consume(_c10d_all_reduce_sum(x, group_name))
