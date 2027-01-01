@@ -1046,14 +1046,17 @@ func TestSpeculativeWhileLoop_TPFP8MoEHC(t *testing.T) {
 }
 
 type deepSeekV41CSA2TestOpts struct {
-	numLayers    int
-	sMax         int64
-	ropeTableLen int64
-	preSliced    bool
-	pos2D        bool
-	shareKVCache bool
-	rank1CosSin  bool
-	untracedPos  bool
+	numLayers     int
+	sMax          int64
+	ropeTableLen  int64
+	preSliced     bool
+	pos2D         bool
+	shareKVCache  bool
+	rank1CosSin   bool
+	untracedPos   bool
+	fusedOps      bool
+	noWeightedRes bool
+	condLtTensor  bool
 }
 
 // deepSeekV41CSA2TP4WhileLoopReq builds a DeepSeek-V4.1-Flash-style TP=4 decode
@@ -1146,15 +1149,25 @@ func deepSeekV41CSA2TP4WhileLoopReq(opts deepSeekV41CSA2TestOpts) *pb.DefineFunc
 		kvOuterSlots[i] = uint32(len(outerMeta))
 		outerMeta = append(outerMeta, &pb.SlotMeta{Shape: []int64{B, sMax, headDim}, Dtype: "bfloat16"})
 	}
+	var sharedDownOuterSlot uint32
+	if opts.fusedOps {
+		sharedDownOuterSlot = uint32(len(outerMeta))
+		outerMeta = append(outerMeta, &pb.SlotMeta{Shape: []int64{H, dFF}, Dtype: "float8_e4m3fn"})
+	}
 	numOuterInputs := uint32(len(outerMeta))
 
 	carried := []uint32{23, 24, 25, 1}
-	invariants := make([]uint32, 0, 21+numLayers)
+	invariants := make([]uint32, 0, 22+numLayers)
 	for s := uint32(2); s <= 22; s++ {
 		invariants = append(invariants, s)
 	}
 	kvBodyBase := uint32(len(carried) + len(invariants))
 	invariants = append(invariants, kvOuterSlots...)
+	var sharedDownBodySlot uint32
+	if opts.fusedOps {
+		sharedDownBodySlot = uint32(len(carried) + len(invariants))
+		invariants = append(invariants, sharedDownOuterSlot)
+	}
 
 	// Body input slots:
 	//   carried: 0=step, 1=tok, 2=done, 3=out_tokens
@@ -1170,14 +1183,31 @@ func deepSeekV41CSA2TP4WhileLoopReq(opts deepSeekV41CSA2TestOpts) *pb.DefineFunc
 		bodyInMeta = append(bodyInMeta, proto.CloneOf(outerMeta[s]))
 	}
 
-	condMeta := append(slices.Clone(bodyInMeta), &pb.SlotMeta{Dtype: "bool"})
 	cond := &pb.FunctionSubgraph{
 		NumInputs: uint32(len(bodyInMeta)),
 		Ops: []*pb.FunctionOp{
 			{Op: "aten.lt.Scalar", Args: []*pb.OpArg{opSlotArg(0), intOpArg(maxStep)}},
 		},
 		OutputSlots: []uint32{uint32(len(bodyInMeta))},
-		SlotMeta:    condMeta,
+		SlotMeta:    append(slices.Clone(bodyInMeta), &pb.SlotMeta{Dtype: "bool"}),
+	}
+	if opts.condLtTensor {
+		limSlot := uint32(len(bodyInMeta))
+		cond = &pb.FunctionSubgraph{
+			NumInputs: uint32(len(bodyInMeta)),
+			Ops: []*pb.FunctionOp{
+				{
+					Op:   "aten.scalar_tensor.default",
+					Args: []*pb.OpArg{intOpArg(maxStep)},
+					Kwargs: []*pb.NamedOpArg{
+						{Name: "dtype", Value: &pb.OpArg{Kind: &pb.OpArg_DtypeVal{DtypeVal: "int64"}}},
+					},
+				},
+				{Op: "aten.lt.Tensor", Args: []*pb.OpArg{opSlotArg(0), opSlotArg(limSlot)}},
+			},
+			OutputSlots: []uint32{limSlot + 1},
+			SlotMeta:    append(slices.Clone(bodyInMeta), &pb.SlotMeta{Dtype: "int64"}, &pb.SlotMeta{Dtype: "bool"}),
+		}
 	}
 
 	bodyOps := []*pb.FunctionOp{}
@@ -1261,20 +1291,36 @@ func deepSeekV41CSA2TP4WhileLoopReq(opts deepSeekV41CSA2TestOpts) *pb.DefineFunc
 			Op:   fp8BlockLinearWorkerOp,
 			Args: []*pb.OpArg{opSlotArg(attnFlat), opSlotArg(9), opSlotArg(10), none, intOpArg(64), intOpArg(64)},
 		}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
-		attnReduced := add(&pb.FunctionOp{Op: TPAllReduceSumOp, Args: []*pb.OpArg{opSlotArg(oProj)}}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
 
-		hcPostPre := add(&pb.FunctionOp{
-			Op:            hcPostPreRMSNormWorkerOp,
-			UnpackOutputs: 2,
-			Args: []*pb.OpArg{
-				opSlotArg(attnReduced), opSlotArg(xHC), opSlotArg(post), opSlotArg(comb),
-				opSlotArg(pre), opSlotArg(8), {Kind: &pb.OpArg_FloatVal{FloatVal: 1e-6}},
+		var xHC2, hMoE uint32
+		if opts.fusedOps {
+			hcPostPre := add(&pb.FunctionOp{
+				Op:            tpAllReduceHCPostPreRMSNormWorkerOp,
+				UnpackOutputs: 2,
+				Args: []*pb.OpArg{
+					opSlotArg(oProj), opSlotArg(xHC), opSlotArg(post), opSlotArg(comb),
+					opSlotArg(pre), opSlotArg(8), {Kind: &pb.OpArg_FloatVal{FloatVal: 1e-6}},
+				},
 			},
-		},
-			&pb.SlotMeta{Shape: []int64{B, 1, hc, H}, Dtype: "bfloat16"},
-			&pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"},
-		)
-		xHC2, hMoE := hcPostPre, hcPostPre+1
+				&pb.SlotMeta{Shape: []int64{B, 1, hc, H}, Dtype: "bfloat16"},
+				&pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"},
+			)
+			xHC2, hMoE = hcPostPre, hcPostPre+1
+		} else {
+			attnReduced := add(&pb.FunctionOp{Op: TPAllReduceSumOp, Args: []*pb.OpArg{opSlotArg(oProj)}}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
+			hcPostPre := add(&pb.FunctionOp{
+				Op:            hcPostPreRMSNormWorkerOp,
+				UnpackOutputs: 2,
+				Args: []*pb.OpArg{
+					opSlotArg(attnReduced), opSlotArg(xHC), opSlotArg(post), opSlotArg(comb),
+					opSlotArg(pre), opSlotArg(8), {Kind: &pb.OpArg_FloatVal{FloatVal: 1e-6}},
+				},
+			},
+				&pb.SlotMeta{Shape: []int64{B, 1, hc, H}, Dtype: "bfloat16"},
+				&pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"},
+			)
+			xHC2, hMoE = hcPostPre, hcPostPre+1
+		}
 
 		hMoEFlat := add(&pb.FunctionOp{Op: "aten.view.default", Args: []*pb.OpArg{opSlotArg(hMoE), intSeqOpArg([]int64{B, H})}}, &pb.SlotMeta{Shape: []int64{B, H}, Dtype: "bfloat16"})
 		routerOut := add(&pb.FunctionOp{
@@ -1299,14 +1345,43 @@ func deepSeekV41CSA2TP4WhileLoopReq(opts deepSeekV41CSA2TestOpts) *pb.DefineFunc
 				{Kind: &pb.OpArg_FloatVal{FloatVal: 0.0}},
 			},
 		}, &pb.SlotMeta{Shape: []int64{B, topK, dFF}, Dtype: "bfloat16"})
-		downFP4 := add(&pb.FunctionOp{
-			Op:   fp4IndexedMatvecWorkerOp,
-			Args: []*pb.OpArg{opSlotArg(actFP4), opSlotArg(21), opSlotArg(22), opSlotArg(topIdx)},
-		}, &pb.SlotMeta{Shape: []int64{B, topK, H}, Dtype: "bfloat16"})
-		topWU := add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(topW), intOpArg(-1)}}, &pb.SlotMeta{Shape: []int64{B, topK, 1}, Dtype: "float32"})
-		topWBF16 := add(&pb.FunctionOp{Op: "aten._to_copy.default", Args: []*pb.OpArg{opSlotArg(topWU)}, Kwargs: []*pb.NamedOpArg{{Name: "dtype", Value: &pb.OpArg{Kind: &pb.OpArg_DtypeVal{DtypeVal: "bfloat16"}}}}}, &pb.SlotMeta{Shape: []int64{B, topK, 1}, Dtype: "bfloat16"})
-		weighted := add(&pb.FunctionOp{Op: "aten.mul.Tensor", Args: []*pb.OpArg{opSlotArg(downFP4), opSlotArg(topWBF16)}}, &pb.SlotMeta{Shape: []int64{B, topK, H}, Dtype: "bfloat16"})
-		moeSum := add(&pb.FunctionOp{Op: "aten.sum.dim_IntList", Args: []*pb.OpArg{opSlotArg(weighted), intSeqOpArg([]int64{1}), boolOpArg(false)}}, &pb.SlotMeta{Shape: []int64{B, H}, Dtype: "bfloat16"})
+
+		var moeSum uint32
+		if opts.fusedOps {
+			sharedGateUp := add(&pb.FunctionOp{
+				Op: fp8BlockLinearSwiGLUWorkerOp,
+				Args: []*pb.OpArg{
+					opSlotArg(hMoEFlat), opSlotArg(9), opSlotArg(10), none,
+					intOpArg(64), intOpArg(64), {Kind: &pb.OpArg_FloatVal{FloatVal: 7.0}},
+				},
+			}, &pb.SlotMeta{Shape: []int64{B, dFF}, Dtype: "bfloat16"})
+			sharedOut := add(&pb.FunctionOp{
+				Op: fp8BlockLinearWorkerOp,
+				Args: []*pb.OpArg{
+					opSlotArg(sharedGateUp), opSlotArg(sharedDownBodySlot), opSlotArg(10), none,
+					intOpArg(64), intOpArg(32),
+				},
+			}, &pb.SlotMeta{Shape: []int64{B, H}, Dtype: "bfloat16"})
+			wsArgs := []*pb.OpArg{
+				opSlotArg(actFP4), opSlotArg(21), opSlotArg(22), opSlotArg(topIdx), opSlotArg(topW),
+			}
+			if !opts.noWeightedRes {
+				wsArgs = append(wsArgs, opSlotArg(sharedOut))
+			}
+			moeSum = add(&pb.FunctionOp{
+				Op:   fp4IndexedMatvecWeightedSumOp,
+				Args: wsArgs,
+			}, &pb.SlotMeta{Shape: []int64{B, H}, Dtype: "bfloat16"})
+		} else {
+			downFP4 := add(&pb.FunctionOp{
+				Op:   fp4IndexedMatvecWorkerOp,
+				Args: []*pb.OpArg{opSlotArg(actFP4), opSlotArg(21), opSlotArg(22), opSlotArg(topIdx)},
+			}, &pb.SlotMeta{Shape: []int64{B, topK, H}, Dtype: "bfloat16"})
+			topWU := add(&pb.FunctionOp{Op: "aten.unsqueeze.default", Args: []*pb.OpArg{opSlotArg(topW), intOpArg(-1)}}, &pb.SlotMeta{Shape: []int64{B, topK, 1}, Dtype: "float32"})
+			topWBF16 := add(&pb.FunctionOp{Op: "aten._to_copy.default", Args: []*pb.OpArg{opSlotArg(topWU)}, Kwargs: []*pb.NamedOpArg{{Name: "dtype", Value: &pb.OpArg{Kind: &pb.OpArg_DtypeVal{DtypeVal: "bfloat16"}}}}}, &pb.SlotMeta{Shape: []int64{B, topK, 1}, Dtype: "bfloat16"})
+			weighted := add(&pb.FunctionOp{Op: "aten.mul.Tensor", Args: []*pb.OpArg{opSlotArg(downFP4), opSlotArg(topWBF16)}}, &pb.SlotMeta{Shape: []int64{B, topK, H}, Dtype: "bfloat16"})
+			moeSum = add(&pb.FunctionOp{Op: "aten.sum.dim_IntList", Args: []*pb.OpArg{opSlotArg(weighted), intSeqOpArg([]int64{1}), boolOpArg(false)}}, &pb.SlotMeta{Shape: []int64{B, H}, Dtype: "bfloat16"})
+		}
 		moeReduced := add(&pb.FunctionOp{Op: TPAllReduceSumOp, Args: []*pb.OpArg{opSlotArg(moeSum)}}, &pb.SlotMeta{Shape: []int64{B, H}, Dtype: "bfloat16"})
 		moe3d := add(&pb.FunctionOp{Op: "aten.view.default", Args: []*pb.OpArg{opSlotArg(moeReduced), intSeqOpArg([]int64{B, 1, H})}}, &pb.SlotMeta{Shape: []int64{B, 1, H}, Dtype: "bfloat16"})
 		xHC = add(&pb.FunctionOp{
@@ -1492,6 +1567,207 @@ func TestSpeculativeWhileLoop_DeepSeekV41CSA2TP4(t *testing.T) {
 			t.Fatalf("max_draft_depth = %d, want 4", plan.GetMaxDraftDepth())
 		}
 		inspectCSA2Verify(t, plan.GetVerifyBody(), 1, []int64{1, 5, 2, 32}, []int64{32, 8}, []int64{1})
+	})
+
+	t.Run("cuda_newly_fused_ops_and_lt_tensor_cond", func(t *testing.T) {
+		req := deepSeekV41CSA2TP4WhileLoopReq(deepSeekV41CSA2TestOpts{
+			numLayers:    2,
+			sMax:         32,
+			fusedOps:     true,
+			condLtTensor: true,
+		})
+		out, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+		plan := firstSpeculativePlan(out.GetOps())
+		if plan == nil {
+			t.Fatalf("expected speculative plan for TP=4 DeepSeek-V4.1 with newly fused ops and aten.lt.Tensor cond, summary=%v", summary)
+		}
+		if plan.GetMaxDraftDepth() != 4 || plan.GetMaxCacheLen() != 32 {
+			t.Fatalf("plan depth=%d cache_len=%d, want 4, 32", plan.GetMaxDraftDepth(), plan.GetMaxCacheLen())
+		}
+		vb := plan.GetVerifyBody()
+		inspectCSA2Verify(t, vb, 2, []int64{1, 5, 2, 32}, []int64{32, 8}, []int64{1})
+
+		gotShapes := make(map[string][][]int64)
+		cur := vb.GetNumInputs()
+		for _, op := range vb.GetOps() {
+			cnt := max(op.GetUnpackOutputs(), 1)
+			for k := range cnt {
+				gotShapes[op.GetOp()] = append(gotShapes[op.GetOp()], slices.Clone(vb.GetSlotMeta()[cur+k].GetShape()))
+			}
+			cur += cnt
+		}
+		for opName, want := range map[string][][]int64{
+			tpAllReduceHCPostPreRMSNormWorkerOp: {{1, 5, 4, 64}, {1, 5, 64}, {1, 5, 4, 64}, {1, 5, 64}},
+			fp8BlockLinearSwiGLUWorkerOp:        {{5, 32}, {5, 32}},
+			fp4IndexedMatvecWeightedSumOp:       {{5, 64}, {5, 64}},
+		} {
+			if !slices.EqualFunc(gotShapes[opName], want, slices.Equal) {
+				t.Fatalf("verify_body %s shapes = %v, want %v", opName, gotShapes[opName], want)
+			}
+		}
+	})
+
+	t.Run("cuda_weighted_sum_without_residual", func(t *testing.T) {
+		req := deepSeekV41CSA2TP4WhileLoopReq(deepSeekV41CSA2TestOpts{
+			numLayers:     1,
+			sMax:          32,
+			fusedOps:      true,
+			noWeightedRes: true,
+			condLtTensor:  true,
+		})
+		out, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+		plan := firstSpeculativePlan(out.GetOps())
+		if plan == nil {
+			t.Fatalf("expected speculative plan for fp4_indexed_matvec_weighted_sum without residual, summary=%v", summary)
+		}
+		inspectCSA2Verify(t, plan.GetVerifyBody(), 1, []int64{1, 5, 2, 32}, []int64{32, 8}, []int64{1})
+	})
+}
+
+func TestSpeculativeWhileLoop_CondLtTensor(t *testing.T) {
+	dtypeKW := func(dt string) *pb.NamedOpArg {
+		return &pb.NamedOpArg{Name: "dtype", Value: &pb.OpArg{Kind: &pb.OpArg_DtypeVal{DtypeVal: dt}}}
+	}
+	baseCond := func(withEOS bool) (*pb.DefineFunctionRequest, *pb.WhileLoopOp) {
+		req := autoregressiveWhileLoopReq(1, 10, 16, withEOS, false, false)
+		return req, req.Ops[len(req.Ops)-1].GetWhileLoop()
+	}
+
+	t.Run("inline_int_with_eos", func(t *testing.T) {
+		req, wl := baseCond(true)
+		wl.Cond.Ops[0].Op = "aten.lt.Tensor"
+		out, _ := rewriteDefineFunctionForDevice(req, "cuda:0")
+		if plan := firstSpeculativePlan(out.GetOps()); plan == nil || plan.GetMaxDraftDepth() != 4 {
+			t.Fatalf("expected speculative plan for inline-int aten.lt.Tensor cond, got %v", plan)
+		}
+	})
+
+	t.Run("cond_scalar_tensor_const_with_eos", func(t *testing.T) {
+		req, wl := baseCond(true)
+		base := wl.Cond.GetNumInputs()
+		// Replace op 0 (aten.lt.Scalar) with scalar_tensor + alias + lt.Tensor, shifting subsequent slot indices by +2.
+		oldOps := wl.Cond.GetOps()
+		limSlot := base
+		aliasSlot := base + 1
+		ltSlot := base + 2
+		newOps := []*pb.FunctionOp{
+			{Op: "aten.scalar_tensor.default", Args: []*pb.OpArg{intOpArg(10)}, Kwargs: []*pb.NamedOpArg{dtypeKW("int64")}},
+			{Op: "aten.alias.default", Args: []*pb.OpArg{opSlotArg(limSlot)}},
+			{Op: "aten.lt.Tensor", Args: []*pb.OpArg{opSlotArg(0), opSlotArg(aliasSlot)}},
+			oldOps[1], // aten.all.default(done)
+			{Op: "aten.bitwise_not.default", Args: []*pb.OpArg{opSlotArg(ltSlot + 1)}},
+			{Op: "aten.bitwise_and.Tensor", Args: []*pb.OpArg{opSlotArg(ltSlot), opSlotArg(ltSlot + 2)}},
+		}
+		meta := append(slices.Clone(wl.Cond.SlotMeta[:base]),
+			&pb.SlotMeta{Dtype: "int64"}, &pb.SlotMeta{Dtype: "int64"},
+			&pb.SlotMeta{Dtype: "bool"}, &pb.SlotMeta{Dtype: "bool"},
+			&pb.SlotMeta{Dtype: "bool"}, &pb.SlotMeta{Dtype: "bool"},
+		)
+		wl.Cond.Ops = newOps
+		wl.Cond.OutputSlots = []uint32{ltSlot + 3}
+		wl.Cond.SlotMeta = meta
+
+		out, _ := rewriteDefineFunctionForDevice(req, "cuda:0")
+		if plan := firstSpeculativePlan(out.GetOps()); plan == nil || plan.GetMaxDraftDepth() != 4 {
+			t.Fatalf("expected speculative plan for scalar_tensor aten.lt.Tensor cond, got %v", plan)
+		}
+	})
+
+	t.Run("outer_invariant_scalar_tensor_const", func(t *testing.T) {
+		req, wl := baseCond(false)
+		// Insert scalar_tensor constant op in outer right before WhileLoopOp.
+		loopIdx := len(req.Ops) - 1
+		constOuterSlot := req.GetNumInputs() + uint32(len(req.GetBoundInputHandles())) + uint32(loopIdx)
+		constOp := &pb.FunctionOp{
+			Op:     "aten.scalar_tensor.default",
+			Args:   []*pb.OpArg{intOpArg(10)},
+			Kwargs: []*pb.NamedOpArg{dtypeKW("int64")},
+		}
+		req.Ops = slices.Insert(req.Ops, loopIdx, constOp)
+		req.SlotMeta = slices.Insert(req.SlotMeta, int(constOuterSlot), &pb.SlotMeta{Dtype: "int64"})
+		for i := range req.OutputSlots {
+			if req.OutputSlots[i] >= constOuterSlot {
+				req.OutputSlots[i]++
+			}
+		}
+		invBodySlot := wl.Cond.GetNumInputs()
+		wl.InvariantSlots = append(wl.InvariantSlots, constOuterSlot)
+		wl.Cond.NumInputs++
+		wl.Cond.Ops = []*pb.FunctionOp{{Op: "aten.lt.Tensor", Args: []*pb.OpArg{opSlotArg(0), opSlotArg(invBodySlot)}}}
+		wl.Cond.OutputSlots = []uint32{invBodySlot + 1}
+		wl.Cond.SlotMeta = append(slices.Clone(wl.Cond.SlotMeta[:invBodySlot]), &pb.SlotMeta{Dtype: "int64"}, &pb.SlotMeta{Dtype: "bool"})
+		// Append the extra invariant slot to body inputs and shift body op slot references >= invBodySlot by +1.
+		shiftSlot := func(s uint32) uint32 {
+			if s >= invBodySlot {
+				return s + 1
+			}
+			return s
+		}
+		for _, op := range wl.Body.Ops {
+			for _, a := range op.Args {
+				if v, ok := a.GetKind().(*pb.OpArg_ValueSlot); ok {
+					v.ValueSlot = shiftSlot(v.ValueSlot)
+				}
+			}
+			for _, kw := range op.Kwargs {
+				if v, ok := kw.Value.GetKind().(*pb.OpArg_ValueSlot); ok {
+					v.ValueSlot = shiftSlot(v.ValueSlot)
+				}
+			}
+		}
+		for i, s := range wl.Body.OutputSlots {
+			wl.Body.OutputSlots[i] = shiftSlot(s)
+		}
+		wl.Body.NumInputs++
+		wl.Body.SlotMeta = slices.Insert(wl.Body.SlotMeta, int(invBodySlot), &pb.SlotMeta{Dtype: "int64"})
+
+		out, _ := rewriteDefineFunctionForDevice(req, "cuda:0")
+		if plan := firstSpeculativePlan(out.GetOps()); plan == nil || plan.GetMaxDraftDepth() != 4 {
+			t.Fatalf("expected speculative plan for outer invariant scalar_tensor aten.lt.Tensor cond, got %v", plan)
+		}
+	})
+
+	t.Run("rejects_non_const_and_non_scalar_int_limits", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			op   *pb.FunctionOp
+			meta *pb.SlotMeta
+		}{
+			{
+				name: "1d_tensor",
+				op:   &pb.FunctionOp{Op: "aten.full.default", Args: []*pb.OpArg{intSeqOpArg([]int64{1}), intOpArg(10)}, Kwargs: []*pb.NamedOpArg{dtypeKW("int64")}},
+				meta: &pb.SlotMeta{Shape: []int64{1}, Dtype: "int64"},
+			},
+			{
+				name: "float_scalar_tensor",
+				op:   &pb.FunctionOp{Op: "aten.scalar_tensor.default", Args: []*pb.OpArg{{Kind: &pb.OpArg_FloatVal{FloatVal: 10.0}}}, Kwargs: []*pb.NamedOpArg{dtypeKW("float32")}},
+				meta: &pb.SlotMeta{Dtype: "float32"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req, wl := baseCond(false)
+				limSlot := wl.Cond.GetNumInputs()
+				wl.Cond.Ops = []*pb.FunctionOp{
+					tc.op,
+					{Op: "aten.lt.Tensor", Args: []*pb.OpArg{opSlotArg(0), opSlotArg(limSlot)}},
+				}
+				wl.Cond.OutputSlots = []uint32{limSlot + 1}
+				wl.Cond.SlotMeta = append(slices.Clone(wl.Cond.SlotMeta[:limSlot]), tc.meta, &pb.SlotMeta{Dtype: "bool"})
+				out, _ := rewriteDefineFunctionForDevice(req, "cuda:0")
+				if plan := firstSpeculativePlan(out.GetOps()); plan != nil {
+					t.Fatalf("expected %s limit to fail closed, got %v", tc.name, plan)
+				}
+			})
+		}
+
+		// Runtime (non-constant) invariant scalar slot must fail closed.
+		req, wl := baseCond(false)
+		// Slot 0 in cond is carried step (not a constant), so comparing against a non-constant carried slot must fail closed.
+		wl.Cond.Ops = []*pb.FunctionOp{{Op: "aten.lt.Tensor", Args: []*pb.OpArg{opSlotArg(0), opSlotArg(0)}}}
+		out, _ := rewriteDefineFunctionForDevice(req, "cuda:0")
+		if plan := firstSpeculativePlan(out.GetOps()); plan != nil {
+			t.Fatalf("expected non-constant tensor slot limit to fail closed, got %v", plan)
+		}
 	})
 }
 
