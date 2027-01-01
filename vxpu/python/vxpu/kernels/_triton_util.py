@@ -15,15 +15,19 @@
 
 """Shared Triton kernel wrapper utilities for CUDA kernel variants."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 import contextlib
 from contextlib import AbstractContextManager
 import importlib
+import threading
 from typing import Any, Protocol
 
 import torch
 
 from ..plan import Applies
+
+_SIDE_STREAMS: dict[int, torch.cuda.Stream] = {}
+_SIDE_STREAM_LOCK = threading.Lock()
 
 
 class _TritonPlan(Protocol):
@@ -134,3 +138,66 @@ def largest_pow2_divisor(n: int, cap: int) -> int:
     while p * 2 <= cap and n % (p * 2) == 0:
         p *= 2
     return p
+
+
+def _cuda_device_index(device: torch.device) -> int | None:
+    """Returns the CUDA device index for device, or None when not on CUDA."""
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return None
+    return device.index if ":" in str(device) else int(torch.cuda.current_device())
+
+
+def get_side_stream(device: torch.device) -> torch.cuda.Stream | None:
+    """Returns the cached priority-0 CUDA side stream for device, creating it lazily."""
+    idx = _cuda_device_index(device)
+    if idx is None:
+        return None
+    stream = _SIDE_STREAMS.get(idx)
+    if stream is not None:
+        return stream
+    with _SIDE_STREAM_LOCK:
+        stream = _SIDE_STREAMS.get(idx)
+        if stream is None:
+            stream = torch.cuda.Stream(device=idx, priority=0)
+            _SIDE_STREAMS[idx] = stream
+        return stream
+
+
+@contextlib.contextmanager
+def side_stream_context(
+    device: torch.device,
+    *,
+    fork: bool = True,
+) -> Generator[torch.cuda.Stream | None]:
+    """Runs a block on device's cached CUDA side stream, forking from the current stream.
+
+    When ``fork`` is True, records ``side.wait_stream(main)`` before entering
+    ``torch.cuda.stream(side)``. Acts as a no-op yielding None on CPU or when
+    CUDA is unavailable.
+    """
+    side = get_side_stream(device)
+    if side is None:
+        yield None
+        return
+    main = torch.cuda.current_stream(device)
+    if fork and main != side:
+        side.wait_stream(main)
+    with torch.cuda.stream(side):
+        yield side
+
+
+def wait_side_stream(device: torch.device) -> None:
+    """Records ``main.wait_stream(side)`` on CUDA when a side stream exists for device.
+
+    Acts as a no-op on CPU, when CUDA is unavailable, or when no side stream has
+    been created for device yet.
+    """
+    idx = _cuda_device_index(device)
+    if idx is None:
+        return
+    side = _SIDE_STREAMS.get(idx)
+    if side is None:
+        return
+    main = torch.cuda.current_stream(device)
+    if main != side:
+        main.wait_stream(side)

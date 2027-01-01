@@ -35,8 +35,13 @@ def tp_all_reduce_hc_post_pre_rmsnorm(
     pre_mix: torch.Tensor,
     weight: torch.Tensor,
     eps: float = 1e-6,
+    wait_side_stream: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sums y across TP ranks and computes fused HC post-residual, pre-reduction, and RMSNorm."""
+    """Sums y across TP ranks and computes fused HC post-residual, pre-reduction, and RMSNorm.
+
+    When ``wait_side_stream`` is True on CUDA, forwards the side-stream join to
+    ``hc_post_pre_rmsnorm`` so the all-reduce can overlap with side-stream work.
+    """
     _, hidden_size = validate_hc_post_pre_rmsnorm_args(y, residual, post_mix, comb_mix, pre_mix, weight, eps)
     if residual.is_meta:
         return residual.new_empty(residual.shape), residual.new_empty((*residual.shape[:-2], hidden_size))
@@ -51,7 +56,8 @@ def tp_all_reduce_hc_post_pre_rmsnorm(
             pre_mix,
             weight,
             eps,
-        ).fn(y, residual, post_mix, comb_mix, pre_mix, weight, eps),
+            wait_side_stream,
+        ).fn(y, residual, post_mix, comb_mix, pre_mix, weight, eps, wait_side_stream),
     )
 
 
@@ -64,8 +70,9 @@ def _tp_all_reduce_hc_post_pre_rmsnorm_context(
     pre_mix: torch.Tensor,
     weight: torch.Tensor,
     eps: float = 1e-6,
+    wait_side_stream: bool = False,
 ) -> tuple[str, str, dict[str, Any]]:
-    del y, post_mix, comb_mix, pre_mix, weight, eps
+    del y, post_mix, comb_mix, pre_mix, weight, eps, wait_side_stream
     hc = int(residual.shape[-2]) if residual.ndim >= 2 else 0
     hidden_size = int(residual.shape[-1]) if residual.ndim >= 1 else 0
     shape = "x".join(str(d) for d in residual.shape)
@@ -81,7 +88,9 @@ def _tp_all_reduce_hc_post_pre_rmsnorm_fake(
     pre_mix: torch.Tensor,
     weight: torch.Tensor,
     eps: float = 1e-6,
+    wait_side_stream: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    del wait_side_stream
     _, hidden_size = validate_hc_post_pre_rmsnorm_args(y, residual, post_mix, comb_mix, pre_mix, weight, eps)
     return residual.new_empty(residual.shape), residual.new_empty((*residual.shape[:-2], hidden_size))
 
@@ -100,6 +109,7 @@ def _tp_all_reduce_hc_post_pre_rmsnorm_reference(
     pre_mix: torch.Tensor,
     weight: torch.Tensor,
     eps: float = 1e-6,
+    wait_side_stream: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     validate_hc_post_pre_rmsnorm_args(y, residual, post_mix, comb_mix, pre_mix, weight, eps)
     reduced = tp_runtime.all_reduce_sum(y)
@@ -107,5 +117,5 @@ def _tp_all_reduce_hc_post_pre_rmsnorm_reference(
     assert ref is not None
     return cast(
         tuple[torch.Tensor, torch.Tensor],
-        ref.fn(reduced, residual, post_mix, comb_mix, pre_mix, weight, eps),
+        ref.fn(reduced, residual, post_mix, comb_mix, pre_mix, weight, eps, wait_side_stream),
     )

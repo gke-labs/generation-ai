@@ -15,9 +15,12 @@
 
 """Fused Triton CUDA variant (gpu_triton) of vxpu::hc_mixes."""
 
+import contextlib
+from contextlib import AbstractContextManager
 from typing import Any, cast
 
 import torch
+from torch._subclasses.fake_tensor import is_fake
 
 from .. import variant
 from .._triton_util import (
@@ -27,6 +30,7 @@ from .._triton_util import (
     next_pow2,
     register_triton_op,
     require_cuda_triton,
+    side_stream_context,
     wrap_triton,
 )
 from . import validate_hc_mixes_args
@@ -139,6 +143,7 @@ def _run_hc_mixes(
     norm_eps: float,
     hc_eps: float,
     *,
+    side_stream: bool = False,
     traced: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Validates inputs and executes fused hc_mixes in two Triton launches."""
@@ -180,16 +185,21 @@ def _run_hc_mixes(
 
     packed_sq = hc == 4
     pm_stride = 32 if packed_sq else mix_hc
-    partial_mixes = torch.empty((rows, split_k, pm_stride), dtype=torch.float32, device=x.device)
-    partial_sq = (
-        partial_mixes
-        if packed_sq
-        else torch.empty((rows, split_k), dtype=torch.float32, device=x.device)
+    proj_kern: Any = wrap_triton(_proj_norm_kernel, traced=traced)
+    stream_ctx: AbstractContextManager[torch.cuda.Stream | None] = (
+        side_stream_context(x.device) if (side_stream and not is_fake(x)) else contextlib.nullcontext()
     )
 
-    proj_kern: Any = wrap_triton(_proj_norm_kernel, traced=traced)
-
-    with launch_device_context(x.device, traced=traced):
+    with launch_device_context(x.device, traced=traced), stream_ctx as side:
+        if side is not None:
+            for tensor in (x2, w2, sc, base, pre, post, comb):
+                tensor.record_stream(side)
+        partial_mixes = torch.empty((rows, split_k, pm_stride), dtype=torch.float32, device=x.device)
+        partial_sq = (
+            partial_mixes
+            if packed_sq
+            else torch.empty((rows, split_k), dtype=torch.float32, device=x.device)
+        )
         proj_kern[(rows, n_tiles, split_k)](
             x2,
             w2,
@@ -259,9 +269,11 @@ def _hc_mixes_triton_op(
     hc_sinkhorn_iters: int = 20,
     norm_eps: float = 1e-20,
     hc_eps: float = 1e-6,
+    side_stream: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return _run_hc_mixes(
-        x, hc_fn, hc_scale, hc_base, hc_sinkhorn_iters, norm_eps, hc_eps, traced=True
+        x, hc_fn, hc_scale, hc_base, hc_sinkhorn_iters, norm_eps, hc_eps,
+        side_stream=side_stream, traced=True,
     )
 
 
@@ -277,6 +289,7 @@ def gpu_triton(
     hc_sinkhorn_iters: int = 20,
     norm_eps: float = 1e-20,
     hc_eps: float = 1e-6,
+    side_stream: bool = False,
     *,
     tk: Any = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -291,8 +304,10 @@ def gpu_triton(
             int(hc_sinkhorn_iters),
             float(norm_eps),
             float(hc_eps),
+            bool(side_stream),
         )
         return cast(torch.Tensor, res[0]), cast(torch.Tensor, res[1]), cast(torch.Tensor, res[2])
     return _run_hc_mixes(
-        x, hc_fn, hc_scale, hc_base, hc_sinkhorn_iters, norm_eps, hc_eps, traced=False
+        x, hc_fn, hc_scale, hc_base, hc_sinkhorn_iters, norm_eps, hc_eps,
+        side_stream=side_stream, traced=False,
     )

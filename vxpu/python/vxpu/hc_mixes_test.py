@@ -15,15 +15,19 @@
 
 """Tests for vxpu::hc_mixes op and fused Triton CUDA kernels."""
 
+import contextlib
 from typing import Any, cast
 import unittest
+from unittest import mock
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from . import lower, ops, plan, testutil
 from .kernel_tools import check
+from .kernels import _triton_util
 from .kernels import hc_mixes as mixes_mod
+from .kernels import hc_post_pre_rmsnorm as post_pre_mod
 from .kernels.hc_mixes import gpu_triton as hc_mixes_triton
 from .models.deepseek_v41 import DeepSeekV41Config, DeepSeekV41DecoderLayer
 
@@ -177,6 +181,128 @@ class HCMixesTest(unittest.TestCase):
         # Larger batches pack 4 output rows per CTA.
         bn_b, _, _, _, _, _ = hc_mixes_triton.select_proj_config(16, 24, 20480, sm_count=188)
         self.assertEqual(bn_b, 4)
+
+    def test_side_stream_helper_and_op_flags(self) -> None:
+        cpu = torch.device("cpu")
+        self.assertIsNone(_triton_util.get_side_stream(cpu))
+        with _triton_util.side_stream_context(cpu) as s:
+            self.assertIsNone(s)
+        _triton_util.wait_side_stream(cpu)
+
+        events: list[str] = []
+
+        class _FakeStream:
+            def __init__(self, name: str, device: int = 0, priority: int = 0) -> None:
+                self.name = name
+                self.device = device
+                self.priority = priority
+
+            def wait_stream(self, other: "_FakeStream") -> None:
+                events.append(f"{self.name}.wait({other.name})")
+
+        main_stream = _FakeStream("main")
+        created: list[_FakeStream] = []
+
+        def _make_stream(*, device: int, priority: int = 0) -> _FakeStream:
+            st = _FakeStream(f"side{device}", device=device, priority=priority)
+            created.append(st)
+            return st
+
+        @contextlib.contextmanager
+        def _fake_stream_ctx(st: _FakeStream) -> Any:
+            events.append(f"enter({st.name})")
+            try:
+                yield
+            finally:
+                events.append(f"exit({st.name})")
+
+        with (
+            mock.patch.dict(_triton_util._SIDE_STREAMS, {}, clear=True),  # pyright: ignore[reportPrivateUsage]
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "current_device", return_value=0),
+            mock.patch.object(torch.cuda, "current_stream", return_value=main_stream),
+            mock.patch.object(torch.cuda, "Stream", side_effect=_make_stream),
+            mock.patch.object(torch.cuda, "stream", side_effect=_fake_stream_ctx),
+        ):
+            cuda0 = torch.device("cuda:0")
+            _triton_util.wait_side_stream(cuda0)
+            self.assertEqual(created, [])
+            self.assertEqual(events, [])
+
+            with _triton_util.side_stream_context(cuda0, fork=True) as s1:
+                self.assertIs(s1, created[0])
+            self.assertEqual(len(created), 1)
+            self.assertEqual((created[0].device, created[0].priority), (0, 0))
+
+            with _triton_util.side_stream_context(torch.device("cuda"), fork=False) as s2:
+                self.assertIs(s2, created[0])
+            self.assertEqual(len(created), 1)
+
+            _triton_util.wait_side_stream(cuda0)
+            self.assertEqual(
+                events,
+                [
+                    "side0.wait(main)",
+                    "enter(side0)",
+                    "exit(side0)",
+                    "enter(side0)",
+                    "exit(side0)",
+                    "main.wait(side0)",
+                ],
+            )
+
+        x, hc_fn, hc_scale, hc_base, iters, norm_eps, hc_eps = mixes_mod.inputs(
+            "1x2x4x64 float32", "cpu", seed=31
+        )
+        y, residual, _, _, _, weight, eps = post_pre_mod.inputs("1x2x4x64 float32", "cpu", seed=32)
+        pre0, post0, comb0 = cast(
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+            ops.hc_mixes(x, hc_fn, hc_scale, hc_base, iters, norm_eps, hc_eps),
+        )
+        pre1, post1, comb1 = cast(
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+            ops.hc_mixes(x, hc_fn, hc_scale, hc_base, iters, norm_eps, hc_eps, True),
+        )
+        for a, b in zip((pre0, post0, comb0), (pre1, post1, comb1)):
+            torch.testing.assert_close(a, b, atol=0.0, rtol=0.0)
+
+        want_next, want_norm = cast(
+            tuple[torch.Tensor, torch.Tensor],
+            ops.hc_post_pre_rmsnorm(y, residual, post0, comb0, pre0, weight, eps),
+        )
+        got_next, got_norm = cast(
+            tuple[torch.Tensor, torch.Tensor],
+            ops.hc_post_pre_rmsnorm(y, residual, post1, comb1, pre1, weight, eps, True),
+        )
+        torch.testing.assert_close(got_next, want_next, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(got_norm, want_norm, atol=0.0, rtol=0.0)
+
+        tp_next, tp_norm = cast(
+            tuple[torch.Tensor, torch.Tensor],
+            ops.tp_all_reduce_hc_post_pre_rmsnorm(y, residual, post1, comb1, pre1, weight, eps, True),
+        )
+        torch.testing.assert_close(tp_next, want_next, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(tp_norm, want_norm, atol=0.0, rtol=0.0)
+
+        with FakeTensorMode() as mode:
+            fx, ffn, fsc, fbs = (mode.from_tensor(t) for t in (x, hc_fn, hc_scale, hc_base))
+            fy, fres, fw = mode.from_tensor(y), mode.from_tensor(residual), mode.from_tensor(weight)
+            fpre, fpost, fcomb = cast(
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+                ops.hc_mixes(fx, ffn, fsc, fbs, iters, norm_eps, hc_eps, True),
+            )
+            fnext, fnorm = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                ops.hc_post_pre_rmsnorm(fy, fres, fpost, fcomb, fpre, fw, eps, True),
+            )
+            ftp_next, ftp_norm = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                ops.tp_all_reduce_hc_post_pre_rmsnorm(fy, fres, fpost, fcomb, fpre, fw, eps, True),
+            )
+            self.assertEqual(tuple(fnext.shape), tuple(residual.shape))
+            self.assertEqual(tuple(fnorm.shape), tuple(y.shape))
+            self.assertEqual(tuple(ftp_next.shape), tuple(residual.shape))
+            self.assertEqual(tuple(ftp_norm.shape), tuple(y.shape))
 
 
 @testutil.requires_cuda_triton
@@ -412,6 +538,100 @@ class HCMixesCudaTest(unittest.TestCase):
             )
             for g, w in zip(got, want):
                 torch.testing.assert_close(g, w, atol=1e-4, rtol=1e-4)
+
+    def test_side_stream_overlap_cudagraph_and_compile(self) -> None:
+        args = mixes_mod.inputs("1x1x4x5120 bfloat16", "cuda", seed=37)
+        x, hc_fn, hc_scale, hc_base, iters, norm_eps, hc_eps = args
+        _, residual, _, _, _, weight, eps = post_pre_mod.inputs("1x1x4x5120 bfloat16", "cuda", seed=38)
+        gen = torch.Generator(device="cuda").manual_seed(39)
+        act = torch.randn((1, 1, 5120), device="cuda", dtype=torch.bfloat16, generator=gen)
+        w_proj = torch.randn((5120, 5120), device="cuda", dtype=torch.bfloat16, generator=gen) * 0.02
+
+        main_stream = torch.cuda.current_stream(x.device)
+        side_stream = _triton_util.get_side_stream(x.device)
+        self.assertIsNotNone(side_stream)
+        self.assertIs(side_stream, _triton_util.get_side_stream(torch.device("cuda")))
+        self.assertNotEqual(side_stream, main_stream)
+        with _triton_util.side_stream_context(x.device) as active:
+            self.assertIs(active, side_stream)
+            self.assertEqual(torch.cuda.current_stream(x.device), side_stream)
+        _triton_util.wait_side_stream(x.device)
+
+        class _OverlapMod(torch.nn.Module):
+            def __init__(self, use_side: bool, use_tp: bool = False) -> None:
+                super().__init__()
+                self.use_side = use_side
+                self.use_tp = use_tp
+
+            def forward(
+                self,
+                x_in: torch.Tensor,
+                act_in: torch.Tensor,
+                res_in: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                pre, post, comb = cast(
+                    tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+                    ops.hc_mixes(
+                        x_in, hc_fn, hc_scale, hc_base, iters, norm_eps, hc_eps, self.use_side
+                    ),
+                )
+                y_main = torch.matmul(act_in, w_proj)
+                if self.use_tp:
+                    return cast(
+                        tuple[torch.Tensor, torch.Tensor],
+                        ops.tp_all_reduce_hc_post_pre_rmsnorm(
+                            y_main, res_in, post, comb, pre, weight, eps, self.use_side
+                        ),
+                    )
+                return cast(
+                    tuple[torch.Tensor, torch.Tensor],
+                    ops.hc_post_pre_rmsnorm(
+                        y_main, res_in, post, comb, pre, weight, eps, self.use_side
+                    ),
+                )
+
+        seq_mod = _OverlapMod(use_side=False)
+        side_mod = _OverlapMod(use_side=True)
+        tp_side_mod = _OverlapMod(use_side=True, use_tp=True)
+
+        want_next, want_norm = seq_mod(x, act, residual)
+        got_next, got_norm = side_mod(x, act, residual)
+        torch.testing.assert_close(got_next, want_next, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(got_norm, want_norm, atol=0.0, rtol=0.0)
+
+        tp_next, tp_norm = tp_side_mod(x, act, residual)
+        torch.testing.assert_close(tp_next, want_next, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(tp_norm, want_norm, atol=0.0, rtol=0.0)
+
+        # Manual CUDA Graph capture/replay with side-stream fork/join inside capture.
+        static_x, static_act, static_res = x.clone(), act.clone(), residual.clone()
+        _ = side_mod(static_x, static_act, static_res)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            cg_next, cg_norm = side_mod(static_x, static_act, static_res)
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(cg_next, want_next, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(cg_norm, want_norm, atol=0.0, rtol=0.0)
+
+        # torch.compile(mode="reduce-overhead") across changing inputs.
+        try:
+            compiled: Any = torch.compile(side_mod, mode="reduce-overhead", fullgraph=True)
+            for step in range(4):
+                step_x = x * (1.0 + 0.1 * step)
+                step_act = act * (1.0 - 0.05 * step)
+                step_res = residual + 0.05 * step
+                ref_next, ref_norm = seq_mod(step_x, step_act, step_res)
+                torch.compiler.cudagraph_mark_step_begin()
+                out_next, out_norm = cast(
+                    tuple[torch.Tensor, torch.Tensor],
+                    compiled(step_x, step_act, step_res),
+                )
+                torch.testing.assert_close(out_next, ref_next, atol=0.0, rtol=0.0)
+                torch.testing.assert_close(out_norm, ref_norm, atol=0.0, rtol=0.0)
+        finally:
+            torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
 
 
 if __name__ == "__main__":
