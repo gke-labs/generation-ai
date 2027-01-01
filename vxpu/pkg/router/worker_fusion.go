@@ -276,6 +276,13 @@ func rewriteDefineFunctionWithPagedKV(req *pb.DefineFunctionRequest, device stri
 				AppliedCount: uint32(count),
 			})
 		}
+		if overlapped, count := scheduleSharedExpertSideStream(cur); count > 0 {
+			cur = overlapped
+			summary = append(summary, &pb.FunctionRewriteRuleInfo{
+				Rule:         sharedExpertSideStreamRuleName,
+				AppliedCount: uint32(count),
+			})
+		}
 	}
 	if hasWhileLoop(cur.GetOps()) && len(cur.GetBoundInputHandles()) > 0 {
 		if hoisted, count := hoistWhileLoopBoundWeights(cur); count > 0 {
