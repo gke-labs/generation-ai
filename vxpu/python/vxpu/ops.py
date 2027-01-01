@@ -940,19 +940,30 @@ def _(buffers: torch.Tensor) -> torch.Tensor:
 
 
 @custom_op("vxpu::tp_all_reduce_sum", mutates_args=())  # functional collective: capturable
-def tp_all_reduce_sum(x: torch.Tensor) -> torch.Tensor:
+def tp_all_reduce_sum(
+    x: torch.Tensor,
+    prefetch_w0: Optional[torch.Tensor] = None,
+    prefetch_w1: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
     """Sums x elementwise across all active tensor-parallel worker ranks.
 
     Returns an unaliased copy of x when world_size == 1 or no tensor-parallel
-    process group is active.
+    process group is active. Optional prefetch_w0 and prefetch_w1 warm
+    downstream CUDA weights into L2 cache on a side stream during symmetric-
+    memory all-reduce.
     """
     if x.is_meta:
         return torch.empty_like(x)
-    return tp_runtime.all_reduce_sum(x)
+    return tp_runtime.all_reduce_sum(x, prefetch_w0=prefetch_w0, prefetch_w1=prefetch_w1)
 
 
 @tp_all_reduce_sum.register_fake
-def _(x: torch.Tensor) -> torch.Tensor:
+def _(
+    x: torch.Tensor,
+    prefetch_w0: Optional[torch.Tensor] = None,
+    prefetch_w1: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    del prefetch_w0, prefetch_w1
     return torch.empty_like(x)
 
 

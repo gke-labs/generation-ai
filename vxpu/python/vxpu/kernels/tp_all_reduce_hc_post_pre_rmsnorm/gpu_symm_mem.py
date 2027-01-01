@@ -15,7 +15,7 @@
 
 """Fused symmetric-memory all-reduce into hc_post_pre_rmsnorm CUDA variant."""
 
-from typing import cast
+from typing import Optional, cast
 
 import torch
 
@@ -36,6 +36,8 @@ def gpu_symm_mem(
     weight: torch.Tensor,
     eps: float = 1e-6,
     wait_side_stream: bool = False,
+    prefetch_w0: Optional[torch.Tensor] = None,
+    prefetch_w1: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Runs symmetric-memory all-reduce in place and feeds the slot directly to hc_post_pre_rmsnorm."""
     validate_hc_post_pre_rmsnorm_args(y, residual, post_mix, comb_mix, pre_mix, weight, eps)
@@ -53,5 +55,7 @@ def gpu_symm_mem(
             ops.hc_post_pre_rmsnorm(reduced, residual, post_mix, comb_mix, pre_mix, weight, eps),
         )
 
-    outs = tp_runtime.all_reduce_sum_into(y, _consume)
+    outs = tp_runtime.all_reduce_sum_into(
+        y, _consume, prefetch_w0=prefetch_w0, prefetch_w1=prefetch_w1
+    )
     return outs[0], outs[1]

@@ -981,6 +981,270 @@ class TPRuntimeTest(unittest.TestCase):
         finally:
             torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
 
+    def test_symm_mem_l2_prefetch_overlap_and_fallbacks(self) -> None:
+        """Verifies side-stream l2_prefetch fork/join ordering, parity, compile, and non-CUDA no-ops."""
+        ops_ns: Any = getattr(torch.ops, "vxpu")
+        gpu_impl = next(i for i in plan.REGISTRY["vxpu::tp_all_reduce_hc_post_pre_rmsnorm"] if i.name == "gpu_symm_mem")
+        x = torch.randn(1, 5120, dtype=torch.bfloat16)
+        w0 = torch.randn(64, 128, dtype=torch.bfloat16)
+        w1 = torch.randn(64, 128, dtype=torch.bfloat16)
+        y, residual, post, comb, pre_mix, weight, eps = hc_fused_mod.inputs("1x1x4x5120 bfloat16", "cpu", seed=20)
+        real_hc_op = ops.hc_post_pre_rmsnorm
+        stream_log: list[tuple[Any, ...]] = []
+        prefetch_calls: list[tuple[int, int]] = []
+
+        def spy_prefetch(tensor: torch.Tensor, num_ctas: int = 16) -> torch.Tensor:
+            cur = cast(_FakeCudaStream, torch.cuda.current_stream(tensor.device))
+            prefetch_calls.append((tensor.data_ptr(), num_ctas))
+            stream_log.append(("l2_prefetch", tensor.data_ptr(), num_ctas, cur.name))
+            return tensor.new_zeros((num_ctas,), dtype=torch.int32)
+
+        def fake_empty(size: tuple[int, ...], *, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+            return torch.empty(size, dtype=dtype, device=device)
+
+        def fake_is_cuda(t: torch.Tensor) -> bool:
+            return t is not weight
+
+        # CPU, single-rank, meta, FakeTensor, and torch.compile accept prefetch_w* cleanly.
+        with mock.patch.object(ops, "l2_prefetch", side_effect=spy_prefetch):
+            torch.testing.assert_close(cast(torch.Tensor, ops.tp_all_reduce_sum(x, w0, w1)), x)
+            want_sr = cast(tuple[torch.Tensor, torch.Tensor], real_hc_op(y, residual, post, comb, pre_mix, weight, eps))
+            got_sr = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                ops.tp_all_reduce_hc_post_pre_rmsnorm(
+                    y, residual, post, comb, pre_mix, weight, eps, prefetch_w0=w0, prefetch_w1=w1
+                ),
+            )
+            torch.testing.assert_close(got_sr[0], want_sr[0], atol=0.0, rtol=0.0)
+            torch.testing.assert_close(got_sr[1], want_sr[1], atol=0.0, rtol=0.0)
+            self.assertEqual(prefetch_calls, [])
+
+        meta_ar = cast(torch.Tensor, ops_ns.tp_all_reduce_sum.default(x.to("meta"), w0.to("meta"), w1.to("meta")))
+        self.assertEqual((tuple(meta_ar.shape), meta_ar.device.type), (tuple(x.shape), "meta"))
+        with FakeTensorMode() as fake_mode:
+            fa = cast(
+                torch.Tensor,
+                ops_ns.tp_all_reduce_sum.default(
+                    fake_mode.from_tensor(x), fake_mode.from_tensor(w0), fake_mode.from_tensor(w1)
+                ),
+            )
+            fn_next, fn_norm = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                ops_ns.tp_all_reduce_hc_post_pre_rmsnorm.default(
+                    fake_mode.from_tensor(y),
+                    fake_mode.from_tensor(residual),
+                    fake_mode.from_tensor(post),
+                    fake_mode.from_tensor(comb),
+                    fake_mode.from_tensor(pre_mix),
+                    fake_mode.from_tensor(weight),
+                    eps,
+                    False,
+                    fake_mode.from_tensor(w0),
+                    fake_mode.from_tensor(w1),
+                ),
+            )
+            self.assertEqual(
+                (tuple(fa.shape), tuple(fn_next.shape), tuple(fn_norm.shape)),
+                (tuple(x.shape), tuple(residual.shape), tuple(y.shape)),
+            )
+
+        captured_targets: list[Any] = []
+
+        def _capture_backend(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Any:
+            del example_inputs
+            captured_targets.extend(n.target for n in gm.graph.nodes if n.op == "call_function")
+            return gm.forward
+
+        def _compiled_ar(t: torch.Tensor, pw0: torch.Tensor, pw1: torch.Tensor) -> torch.Tensor:
+            return cast(torch.Tensor, ops_ns.tp_all_reduce_sum.default(t, pw0, pw1))
+
+        torch.testing.assert_close(torch.compile(_compiled_ar, backend=_capture_backend, fullgraph=True)(x, w0, w1), x)
+        self.assertEqual(captured_targets, [ops_ns.tp_all_reduce_sum.default])
+
+        def fake_two_shot(slot: torch.Tensor, group_name: str) -> None:
+            self.assertEqual(group_name, "tp0")
+            stream_log.append(("two_shot", cast(_FakeCudaStream, torch.cuda.current_stream(slot.device)).name))
+            slot.mul_(2.0)
+
+        def spy_hc(
+            y_in: torch.Tensor,
+            res_in: torch.Tensor,
+            post_in: torch.Tensor,
+            comb_in: torch.Tensor,
+            pre_in: torch.Tensor,
+            w_in: torch.Tensor,
+            eps_in: float = 1e-6,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            stream_log.append(("consume", cast(_FakeCudaStream, torch.cuda.current_stream(y_in.device)).name))
+            return cast(tuple[torch.Tensor, torch.Tensor], real_hc_op(y_in, res_in, post_in, comb_in, pre_in, w_in, eps_in))
+
+        want_hc = cast(tuple[torch.Tensor, torch.Tensor], real_hc_op(y * 2.0, residual, post, comb, pre_mix, weight, eps))
+        with (
+            _fake_cuda_streams(stream_log) as (streams, cur_stream),
+            mock.patch.object(dist, "is_initialized", return_value=True),
+            mock.patch.object(tp_runtime, "_group_name", "tp0"),
+            mock.patch.object(tp_runtime, "_is_cuda_tensor", side_effect=fake_is_cuda),
+            mock.patch.object(symm_mem, "empty", side_effect=fake_empty),
+            mock.patch.object(symm_mem, "rendezvous", return_value=object()),
+            mock.patch.object(tp_runtime, "_symm_mem_two_shot_all_reduce_", side_effect=fake_two_shot),
+            mock.patch.object(ops, "l2_prefetch", side_effect=spy_prefetch),
+            mock.patch.object(ops, "hc_post_pre_rmsnorm", side_effect=spy_hc),
+        ):
+            # Eager symm_mem forks side stream before two_shot_all_reduce_, launches l2_prefetch on side, and joins.
+            out = cast(torch.Tensor, ops.tp_all_reduce_sum(x, w0, w1))
+            torch.testing.assert_close(out, x * 2.0)
+            self.assertEqual(len(streams), 2)
+            self.assertEqual(
+                stream_log,
+                [
+                    ("wait", "symm0", "default"),
+                    ("stream", "symm0"),
+                    ("wait", "symm1", "symm0"),
+                    ("two_shot", "symm0"),
+                    ("stream", "symm1"),
+                    ("l2_prefetch", w0.data_ptr(), 16, "symm1"),
+                    ("l2_prefetch", w1.data_ptr(), 16, "symm1"),
+                    ("wait", "symm0", "symm1"),
+                    ("wait", "default", "symm0"),
+                    ("record", out.data_ptr(), "default"),
+                ],
+            )
+
+            # Capture path reuses cached side stream, overlaps l2_prefetch with two_shot + hc consumer, and joins cleanly.
+            stream_log.clear()
+            cur_stream[0] = _FakeCudaStream("capture", y.device, stream_log)
+            with mock.patch.object(tp_runtime, "_is_capturing_cuda", return_value=True):
+                got_next, got_normed = cast(
+                    tuple[torch.Tensor, torch.Tensor],
+                    gpu_impl.fn(y, residual, post, comb, pre_mix, weight, eps, False, w0, w1),
+                )
+            torch.testing.assert_close(got_next, want_hc[0], atol=0.0, rtol=0.0)
+            torch.testing.assert_close(got_normed, want_hc[1], atol=0.0, rtol=0.0)
+            self.assertEqual(len(streams), 2)
+            self.assertEqual(
+                stream_log,
+                [
+                    ("wait", "symm1", "capture"),
+                    ("two_shot", "capture"),
+                    ("stream", "symm1"),
+                    ("l2_prefetch", w0.data_ptr(), 16, "symm1"),
+                    ("l2_prefetch", w1.data_ptr(), 16, "symm1"),
+                    ("consume", "capture"),
+                    ("wait", "capture", "symm1"),
+                ],
+            )
+
+            # Non-CUDA and non-contiguous prefetch tensors are ignored; prefetch_w1 alone still prefetches.
+            stream_log.clear()
+            with mock.patch.object(tp_runtime, "_is_capturing_cuda", return_value=True):
+                torch.testing.assert_close(tp_runtime.all_reduce_sum(x, weight, w0.t()), x * 2.0)
+            self.assertEqual(stream_log, [("two_shot", "capture")])
+
+            stream_log.clear()
+            with mock.patch.object(tp_runtime, "_is_capturing_cuda", return_value=True):
+                torch.testing.assert_close(tp_runtime.all_reduce_sum(x, None, w1), x * 2.0)
+            self.assertEqual(
+                stream_log,
+                [
+                    ("wait", "symm1", "capture"),
+                    ("two_shot", "capture"),
+                    ("stream", "symm1"),
+                    ("l2_prefetch", w1.data_ptr(), 16, "symm1"),
+                    ("wait", "capture", "symm1"),
+                ],
+            )
+
+            tp_runtime.destroy()
+            self.assertEqual(tp_runtime._prefetch_streams, {})  # pyright: ignore[reportPrivateUsage]
+
+    @testutil.requires_cuda_triton
+    def test_tp_all_reduce_l2_prefetch_cuda_compile_and_cudagraph(self) -> None:
+        """Verifies real CUDA side-stream l2_prefetch overlap under CUDAGraph capture and torch.compile."""
+        x = torch.randn(1, 5120, dtype=torch.bfloat16, device="cuda")
+        w0 = torch.randn(1024, 512, dtype=torch.float32, device="cuda").to(torch.float8_e4m3fn)
+        w1 = torch.randn(1024, 512, dtype=torch.float32, device="cuda").to(torch.float8_e4m3fn)
+        w0_before, w1_before = w0.clone(), w1.clone()
+        y, residual, post, comb, pre_mix, weight, eps = hc_fused_mod.inputs("1x1x4x5120 bfloat16", "cuda", seed=21)
+        want_next, want_normed = cast(
+            tuple[torch.Tensor, torch.Tensor],
+            ops.hc_post_pre_rmsnorm(y * 2.0, residual, post, comb, pre_mix, weight, eps),
+        )
+        real_l2_prefetch = ops.l2_prefetch
+        prefetch_calls: list[tuple[int, int, torch.cuda.Stream]] = []
+
+        def spy_l2_prefetch(tensor: torch.Tensor, num_ctas: int = 16) -> torch.Tensor:
+            prefetch_calls.append((tensor.data_ptr(), num_ctas, torch.cuda.current_stream(tensor.device)))
+            return cast(torch.Tensor, real_l2_prefetch(tensor, num_ctas))
+
+        def fake_cuda_empty(size: tuple[int, ...], *, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+            return torch.empty(size, dtype=dtype, device=device)
+
+        def fake_cuda_rendezvous(buf: torch.Tensor, group_name: str) -> object:
+            del buf, group_name
+            return object()
+
+        def fake_cuda_two_shot(slot: torch.Tensor, group_name: str) -> None:
+            del group_name
+            slot.mul_(2.0)
+
+        def fake_is_initialized() -> bool:
+            return True
+
+        try:
+            # Use direct replacements instead of MagicMock(side_effect=...) so
+            # call_args_list does not retain CUDAGraph pool tensor references.
+            with (
+                mock.patch.object(dist, "is_initialized", fake_is_initialized),
+                mock.patch.object(tp_runtime, "_group_name", "tp0"),
+                mock.patch.object(symm_mem, "empty", fake_cuda_empty),
+                mock.patch.object(symm_mem, "rendezvous", fake_cuda_rendezvous),
+                mock.patch.object(tp_runtime, "_symm_mem_two_shot_all_reduce_", fake_cuda_two_shot),
+                mock.patch.object(ops, "l2_prefetch", spy_l2_prefetch),
+            ):
+                # Warm up symm_mem buffer, side stream, and Triton l2_prefetch kernel before CUDA graph capture.
+                _ = ops.tp_all_reduce_sum(x, w0, w1)
+                _ = ops.tp_all_reduce_hc_post_pre_rmsnorm(
+                    y, residual, post, comb, pre_mix, weight, eps, prefetch_w0=w0, prefetch_w1=w1
+                )
+                torch.cuda.synchronize()
+                prefetch_calls.clear()
+
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    capture_stream = torch.cuda.current_stream(x.device)
+                    cg_ar = cast(torch.Tensor, ops.tp_all_reduce_sum(x, w0, w1))
+                    cg_next, cg_normed = cast(
+                        tuple[torch.Tensor, torch.Tensor],
+                        ops.tp_all_reduce_hc_post_pre_rmsnorm(
+                            y, residual, post, comb, pre_mix, weight, eps, prefetch_w0=w0, prefetch_w1=w1
+                        ),
+                    )
+                graph.replay()
+                torch.cuda.synchronize()
+                torch.testing.assert_close(cg_ar, x * 2.0)
+                torch.testing.assert_close(cg_next, want_next, atol=2e-2, rtol=2e-2)
+                torch.testing.assert_close(cg_normed, want_normed, atol=2e-2, rtol=2e-2)
+                self.assertEqual(
+                    [(ptr, ctas) for ptr, ctas, _ in prefetch_calls],
+                    [(w0.data_ptr(), 16), (w1.data_ptr(), 16), (w0.data_ptr(), 16), (w1.data_ptr(), 16)],
+                )
+                for _, _, stream in prefetch_calls:
+                    self.assertNotEqual(stream, capture_stream)
+
+                class _Mod(torch.nn.Module):
+                    def forward(self, t: torch.Tensor, pw0: torch.Tensor, pw1: torch.Tensor) -> torch.Tensor:
+                        return cast(torch.Tensor, ops.tp_all_reduce_sum(t, pw0, pw1))
+
+                compiled = cast(Any, torch.compile(_Mod(), mode="reduce-overhead", fullgraph=True))
+                for _ in range(3):
+                    torch.testing.assert_close(cast(torch.Tensor, compiled(x, w0, w1)), x * 2.0)
+                torch.cuda.synchronize()
+                self.assertTrue(torch.equal(w0, w0_before))
+                self.assertTrue(torch.equal(w1, w1_before))
+        finally:
+            tp_runtime.destroy()
+            torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+
 
 if __name__ == "__main__":
     unittest.main()
