@@ -1171,7 +1171,15 @@ class DeepSeekV41Attention(nn.Module):
             if self.wo_a.weight_scale_inv is not None
             else self.wo_a.weight.to(o.dtype)
         )
-        o = torch.einsum("bsgd,grd->bsgr", o, w_oa.view(self.o_groups, self.o_lora_rank, -1))
+        o = (
+            torch.bmm(
+                o.permute(2, 0, 1, 3).contiguous().reshape(self.o_groups, bsz * seq_len, -1),
+                w_oa.view(self.o_groups, self.o_lora_rank, -1).transpose(1, 2),
+            )
+            .view(self.o_groups, bsz, seq_len, self.o_lora_rank)
+            .permute(1, 2, 0, 3)
+            .contiguous()
+        )
         return self.wo_b(o.flatten(2))
 
 
@@ -1410,8 +1418,9 @@ class DeepSeekV41Model(nn.Module):
                 comp_cos, comp_sin = comp_cos.unsqueeze(0), comp_sin.unsqueeze(0)
 
         h = self.embed_tokens(input_ids).unsqueeze(2).expand(bsz, seq_len, self.hc_mult, -1).contiguous()
-        pre_mix = h.new_zeros((bsz, seq_len, self.hc_mult), dtype=torch.float32)
-        pre_mix[:, :, 0] = 1.0
+        pre_mix = input_ids.unsqueeze(-1).to(torch.float32) * 0.0 + (
+            torch.arange(self.hc_mult, device=h.device) == 0
+        ).to(torch.float32)
         shared = _SharedAttentionState()
 
         for layer_mod in self.layers:

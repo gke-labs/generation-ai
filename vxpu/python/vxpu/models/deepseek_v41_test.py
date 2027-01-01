@@ -920,6 +920,100 @@ class DeepSeekV41Test(unittest.TestCase):
         )
         self.assertEqual(tuple(scale_first_ex.gate_up_proj.shape), (2, 32, 16))
 
+    def test_while_loop_pre_mix_pure_and_wo_a_bmm(self) -> None:
+        _manual_seed(7)
+        cfg = deepseek_v41.DeepSeekV41Config(
+            vocab_size=64,
+            hidden_size=32,
+            moe_intermediate_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=8,
+            num_key_value_heads=1,
+            head_dim=32,
+            qk_rope_head_dim=8,
+            q_lora_rank=16,
+            o_lora_rank=16,
+            o_groups=4,
+            sliding_window=4,
+            compress_ratios=(0,),
+            kv_source_layer_ids=(),
+            index_source_layer_ids=(),
+            engram_layer_ids=(),
+            n_routed_experts=4,
+            n_shared_experts=1,
+            num_experts_per_tok=2,
+            hc_mult=2,
+            hc_sinkhorn_iters=4,
+            fp8_block_size=(16, 16),
+            dtype=torch.float32,
+        )
+        model = deepseek_v41.DeepSeekV41ForCausalLM(cfg).eval()
+        attn = cast(deepseek_v41.DeepSeekV41DecoderLayer, model.model.layers[0]).self_attn
+
+        # Explicit torch.bmm wo_a matches torch.einsum for both M=1 and M>1 verify widths.
+        for bsz, seq_len in ((1, 1), (1, 5), (2, 4)):
+            o = torch.randn(bsz, seq_len, attn.o_groups, attn.num_heads * attn.head_dim // attn.o_groups)
+            w_oa = attn.wo_a.weight.to(o.dtype)
+            want = torch.einsum("bsgd,grd->bsgr", o, w_oa.view(attn.o_groups, attn.o_lora_rank, -1))
+            got = (
+                torch.bmm(
+                    o.permute(2, 0, 1, 3).contiguous().reshape(attn.o_groups, bsz * seq_len, -1),
+                    w_oa.view(attn.o_groups, attn.o_lora_rank, -1).transpose(1, 2),
+                )
+                .view(attn.o_groups, bsz, seq_len, attn.o_lora_rank)
+                .permute(1, 2, 0, 3)
+                .contiguous()
+            )
+            torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+        # Trace WhileLoopDecoder body and verify pre_mix uses pure ops (no copy_/select.int)
+        # and wo_a lowers to grouped aten.bmm.default with shape [o_groups, bsz*seq_len, D].
+        from collections.abc import Iterable, Sequence
+        from torch._functorch.aot_autograd import aot_module_simplified
+
+        captured: list[torch.fx.GraphModule] = []
+
+        def inspect_backend(gm: torch.fx.GraphModule, example_inputs: list[Any]) -> Callable[..., Any]:
+            def fw(gm: torch.fx.GraphModule, example_inputs: Sequence[Any]) -> torch.fx.GraphModule:
+                del example_inputs
+                captured.append(gm)
+                return gm
+
+            return aot_module_simplified(gm, example_inputs, fw_compiler=fw)
+
+        cache = model.allocate_cache(1, 16)
+        dec = generate.WhileLoopDecoder(model, cache, max_new_tokens=4, eos_token_ids=())
+        prompt = torch.tensor([[3, 7, 11, 15]], dtype=torch.long)
+        comp = torch.compile(dec, backend=inspect_backend, fullgraph=True, dynamic=False)
+        with torch.no_grad():
+            comp(prompt, None, None)
+
+        subgraphs = [
+            mod
+            for name, mod in cast(Iterable[tuple[str, nn.Module]], captured[0].named_modules())
+            if name and isinstance(mod, torch.fx.GraphModule)
+        ]
+        body = max(subgraphs, key=lambda m: len(list(m.graph.nodes)))
+        call_nodes = [n for n in body.graph.nodes if n.op == "call_function"]
+
+        # Only the 1 KV cache update uses aten.copy_.default; pre_mix must not.
+        copy_nodes = [n for n in call_nodes if str(n.target) == "aten.copy_.default"]
+        self.assertEqual(len(copy_nodes), 1)
+        for n in copy_nodes:
+            val = cast(torch.Tensor, n.meta["val"])
+            self.assertNotEqual(tuple(val.shape), (1, 1, cfg.hc_mult))
+
+        # Grouped wo_a bmm receives [o_groups, 1, head_dim_per_group] x [o_groups, head_dim_per_group, o_lora_rank].
+        wo_a_bmms = [
+            n
+            for n in call_nodes
+            if str(n.target) == "aten.bmm.default"
+            and tuple(cast(torch.Tensor, cast(torch.fx.Node, n.args[0]).meta["val"]).shape) == (cfg.o_groups, 1, 64)
+            and tuple(cast(torch.Tensor, cast(torch.fx.Node, n.args[1]).meta["val"]).shape)
+            == (cfg.o_groups, 64, cfg.o_lora_rank)
+        ]
+        self.assertEqual(len(wo_a_bmms), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

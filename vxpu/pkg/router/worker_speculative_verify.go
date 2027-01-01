@@ -52,7 +52,11 @@ func (s symShape) concrete(batchSize, width int64) []int64 {
 		case symM:
 			out[i] = width
 		case symBM:
-			out[i] = batchSize * width
+			if d.val > 0 {
+				out[i] = d.val * width
+			} else {
+				out[i] = batchSize * width
+			}
 		default:
 			out[i] = d.val
 		}
@@ -183,7 +187,8 @@ func synthesizeVerifyBody(
 			outSyms []symShape
 			ok      bool
 		)
-		if op.GetOp() == csa2DecodeAttentionWorkerOp {
+		switch op.GetOp() {
+		case csa2DecodeAttentionWorkerOp:
 			newOp, outSyms, ok = widenCSA2DecodeAttentionOp(
 				op, slotMap, symShapes, idx.meta, batchSize, verifyWidth,
 				func(mappedPos uint32, sliceDim int64, slicedShape []int64, dtype string) uint32 {
@@ -208,7 +213,21 @@ func synthesizeVerifyBody(
 					return s
 				},
 			)
-		} else {
+		case fp4IndexedMatvecWeightedSumWorkerOp:
+			newOp, outSyms, ok = widenFP4IndexedMatvecWeightedSumOp(
+				op, slotMap, symShapes, idx.meta, origOutMetas[0], batchSize, verifyWidth,
+				func(mappedX uint32, shape []int64, dtype string) uint32 {
+					s := nextSlot
+					outOps = append(outOps, &pb.FunctionOp{
+						Op:   "aten.view.default",
+						Args: []*pb.OpArg{opSlotArg(mappedX), intSeqOpArg(shape)},
+					})
+					slotMeta = append(slotMeta, &pb.SlotMeta{Shape: shape, Dtype: dtype})
+					nextSlot++
+					return s
+				},
+			)
+		default:
 			newOp, outSyms, ok = widenOpForVerify(op, slotMap, symShapes, idx.meta, origOutMetas, batchSize, verifyWidth)
 		}
 		if !ok {
@@ -354,7 +373,7 @@ func appendVerifyArgmax(
 	case len(logitsSym) == 3 && logitsSym[0] == (symDim{symConst, batchSize}) &&
 		logitsSym[1].kind == symM && logitsSym[2].kind == symConst:
 		vocabSize = logitsSym[2].val
-	case len(logitsSym) == 2 && logitsSym[0].kind == symBM && logitsSym[1].kind == symConst:
+	case len(logitsSym) == 2 && logitsSym[0] == (symDim{symBM, batchSize}) && logitsSym[1].kind == symConst:
 		vocabSize = logitsSym[1].val
 		logitsArgSlot = emit(&pb.FunctionOp{
 			Op:   "aten.view.default",
@@ -479,7 +498,7 @@ func widenOpForVerify(
 	switch name {
 	case "aten.where.self":
 		return widenWhereOp(op, remapped, symShapes)
-	case "aten.embedding.default", hostEmbeddingWorkerOp, "aten.t.default", "aten.mm.default", "aten.addmm.default", "aten.linear.default":
+	case "aten.embedding.default", hostEmbeddingWorkerOp, "aten.t.default", "aten.mm.default", "aten.addmm.default", "aten.bmm.default", "aten.linear.default":
 		return widenLinearOrEmbedOp(op, remapped, symShapes, origOutMetas[0])
 	case TPAllGatherOp:
 		return widenTPAllGatherOp(op, remapped, symShapes, origOutMetas[0])
@@ -500,7 +519,7 @@ func widenOpForVerify(
 	case fp4IndexedMatvecWorkerOp, fp4IndexedMatvecSwiGLUWorkerOp:
 		return widenFP4IndexedMatvecOp(op, remapped, symShapes, origOutMetas[0])
 	case fp4IndexedMatvecWeightedSumWorkerOp:
-		return widenFP4IndexedMatvecWeightedSumOp(op, remapped, symShapes, origOutMetas[0], batchSize)
+		return widenFP4IndexedMatvecWeightedSumOp(op, slotMap, symShapes, origMeta, origOutMetas[0], batchSize, verifyWidth, nil)
 	case hcMixesWorkerOp, hcPreRMSNormWorkerOp, hcPostResidualWorkerOp, hcPostPreRMSNormWorkerOp, tpAllReduceHCPostPreRMSNormWorkerOp:
 		return widenHCOp(op, remapped, symShapes, origOutMetas)
 	case moeRouterTopKWorkerOp:
@@ -616,6 +635,17 @@ func widenLinearOrEmbedOp(op, remapped *pb.FunctionOp, symShapes map[uint32]symS
 			return nil, nil, false
 		}
 		return remapped, []symShape{{aSym[0], bSym[1]}}, true
+	case "aten.bmm.default":
+		aSlot, okA := argAtSlot(op, 0)
+		bSlot, okB := argAtSlot(op, 1)
+		if !okA || !okB {
+			return nil, nil, false
+		}
+		aSym, bSym := symShapes[aSlot], symShapes[bSlot]
+		if len(aSym) != 3 || len(bSym) != 3 || aSym[0] != bSym[0] || aSym[2] != bSym[1] || aSym[2].kind != symConst || bSym.hasDynamic() {
+			return nil, nil, false
+		}
+		return remapped, []symShape{{aSym[0], aSym[1], bSym[2]}}, true
 	case "aten.linear.default":
 		xSlot, okX := argAtSlot(op, 0)
 		wSlot, okW := argAtSlot(op, 1)
@@ -800,12 +830,20 @@ func widenFP4IndexedMatvecOp(op, remapped *pb.FunctionOp, symShapes map[uint32]s
 }
 
 func widenFP4IndexedMatvecWeightedSumOp(
-	op, remapped *pb.FunctionOp,
+	op *pb.FunctionOp,
+	slotMap map[uint32]uint32,
 	symShapes map[uint32]symShape,
+	origMeta []*pb.SlotMeta,
 	outMeta *pb.SlotMeta,
-	batchSize int64,
+	batchSize, verifyWidth int64,
+	emitView func(mappedX uint32, shape []int64, dtype string) uint32,
 ) (*pb.FunctionOp, []symShape, bool) {
-	b, ok := bindOp(op, fp4IndexedMatvecWeightedSumWorkerOp, 0, "x", "packed_weight", "scale", "expert_indices", "expert_weights", "residual", "wait_side_stream")
+	remapped, ok := remapFunctionOp(op, slotMap)
+	if !ok {
+		return nil, nil, false
+	}
+	b, ok := bindOp(op, fp4IndexedMatvecWeightedSumWorkerOp, 0,
+		"x", "packed_weight", "scale", "expert_indices", "expert_weights", "residual", "wait_side_stream")
 	if !ok || (b[6] != nil && !isKind[*pb.OpArg_BoolVal](b[6])) {
 		return nil, nil, false
 	}
@@ -822,27 +860,7 @@ func widenFP4IndexedMatvecWeightedSumOp(
 		return nil, nil, false
 	}
 	kDim := symDim{kind: symConst, val: wSym[2].val * 2}
-	if len(xSym) < 2 || xSym[len(xSym)-2] != idxSym[1] || xSym[len(xSym)-1] != kDim {
-		return nil, nil, false
-	}
-	switch len(xSym) {
-	case 2:
-		if idxSym[0] != (symDim{symConst, 1}) {
-			return nil, nil, false
-		}
-	case 3:
-		if xSym[0] != idxSym[0] {
-			return nil, nil, false
-		}
-	case 4:
-		dynMatch := xSym[0] == (symDim{symConst, batchSize}) && xSym[1].kind == symM &&
-			(idxSym[0].kind == symBM || (batchSize == 1 && idxSym[0].kind == symM))
-		constMatch := xSym[0].kind == symConst && xSym[1].kind == symConst &&
-			idxSym[0].kind == symConst && xSym[0].val*xSym[1].val == idxSym[0].val
-		if !dynMatch && !constMatch {
-			return nil, nil, false
-		}
-	default:
+	if len(xSym) < 2 || len(xSym) > 4 || xSym[len(xSym)-1] != kDim {
 		return nil, nil, false
 	}
 	if b[5] != nil && !isNoneArg(b[5]) {
@@ -855,11 +873,59 @@ func widenFP4IndexedMatvecWeightedSumOp(
 			return nil, nil, false
 		}
 	}
+	switch len(xSym) {
+	case 2:
+		if emitView != nil && xSym[0].kind == symBM && idxSym[0].kind == symBM && xSym[0].val == idxSym[0].val*idxSym[1].val {
+			origXSlot, okX := argSlot(b[0])
+			if !okX {
+				return nil, nil, false
+			}
+			viewShape := (symShape{idxSym[0], idxSym[1], xSym[1]}).concrete(batchSize, verifyWidth)
+			viewSlot := emitView(slotMap[origXSlot], viewShape, origMeta[origXSlot].GetDtype())
+			if !setOpSlotArg(remapped, 0, "x", viewSlot) {
+				return nil, nil, false
+			}
+		} else if !(idxSym[0] == (symDim{symConst, 1}) && xSym[0] == idxSym[1]) {
+			return nil, nil, false
+		}
+	case 3:
+		if xSym[0] != idxSym[0] || xSym[1] != idxSym[1] {
+			return nil, nil, false
+		}
+	case 4:
+		if xSym[2] != idxSym[1] {
+			return nil, nil, false
+		}
+		dynMatch := xSym[0] == (symDim{symConst, batchSize}) && xSym[1].kind == symM &&
+			(idxSym[0] == (symDim{symBM, batchSize}) || (batchSize == 1 && idxSym[0].kind == symM))
+		constMatch := xSym[0].kind == symConst && xSym[1].kind == symConst &&
+			idxSym[0].kind == symConst && xSym[0].val*xSym[1].val == idxSym[0].val
+		if !dynMatch && !constMatch {
+			return nil, nil, false
+		}
+	}
 	out := symShape{idxSym[0], wSym[1]}
-	if !slices.Equal(out.concrete(batchSize, 1), outMeta.GetShape()) {
+	if len(outMeta.GetShape()) != 2 || outMeta.GetShape()[1] != wSym[1].val ||
+		(idxSym[0].kind == symConst && outMeta.GetShape()[0] != idxSym[0].val) ||
+		(idxSym[0].kind == symM && outMeta.GetShape()[0] != 1) ||
+		(idxSym[0].kind == symBM && outMeta.GetShape()[0] != idxSym[0].val && outMeta.GetShape()[0] != batchSize) {
 		return nil, nil, false
 	}
 	return remapped, []symShape{out}, true
+}
+
+func setOpSlotArg(op *pb.FunctionOp, pos int, name string, slot uint32) bool {
+	if len(op.Args) > pos {
+		op.Args[pos] = opSlotArg(slot)
+		return true
+	}
+	for _, kw := range op.Kwargs {
+		if kw.GetName() == name {
+			kw.Value = opSlotArg(slot)
+			return true
+		}
+	}
+	return false
 }
 
 func widenHCOp(op, remapped *pb.FunctionOp, symShapes map[uint32]symShape, origOutMetas []*pb.SlotMeta) (*pb.FunctionOp, []symShape, bool) {
@@ -1227,24 +1293,10 @@ func widenCSA2DecodeAttentionOp(
 		return nil, nil, false
 	}
 	startPosSlot := emitStartPos(mappedPosSlot, posSliceDim, posSlicedShape, origMeta[origPosSlot].GetDtype())
-	if !setCSA2CachePosArg(remapped, startPosSlot) {
+	if !setOpSlotArg(remapped, 6, "cache_pos", startPosSlot) {
 		return nil, nil, false
 	}
 	return remapped, []symShape{slices.Clone(qSym)}, true
-}
-
-func setCSA2CachePosArg(op *pb.FunctionOp, slot uint32) bool {
-	if len(op.Args) > 6 {
-		op.Args[6] = opSlotArg(slot)
-		return true
-	}
-	for _, kw := range op.Kwargs {
-		if kw.GetName() == "cache_pos" {
-			kw.Value = opSlotArg(slot)
-			return true
-		}
-	}
-	return false
 }
 
 func verifySDPAMaskSymShape(maskSym, qSym, kSym symShape) bool {
@@ -1591,7 +1643,14 @@ func widenViewOp(
 	outMeta *pb.SlotMeta,
 	batchSize, verifyWidth int64,
 ) (*pb.FunctionOp, []symShape, bool) {
-	b, ok := bindOp(op, op.GetOp(), 0, "self", "size")
+	sizeParam := "size"
+	if op.GetOp() == "aten.reshape.default" {
+		sizeParam = "shape"
+	}
+	b, ok := bindOp(op, op.GetOp(), 0, "self", sizeParam)
+	if !ok && sizeParam == "shape" {
+		b, ok = bindOp(op, op.GetOp(), 0, "self", "size")
+	}
 	if !ok {
 		return nil, nil, false
 	}
@@ -1607,6 +1666,14 @@ func widenViewOp(
 	outSym := inferWidenedViewShape(inSym, outConcrete, batchSize)
 	if outSym == nil || !setSizeArg(remapped, outSym.concrete(batchSize, verifyWidth)) {
 		return nil, nil, false
+	}
+	if remapped.Op == "aten.view.default" || remapped.Op == "aten._unsafe_view.default" {
+		remapped.Op = "aten.reshape.default"
+		for _, kw := range remapped.Kwargs {
+			if kw.GetName() == "size" {
+				kw.Name = "shape"
+			}
+		}
 	}
 	return remapped, []symShape{outSym}, true
 }
@@ -1641,7 +1708,7 @@ func inferWidenedViewShape(inSym symShape, outConcrete []int64, batchSize int64)
 		}
 	}
 	// Unflatten [B*M, Out] -> [B, M, rest...] after mm/addmm.
-	if len(inSym) == 2 && inSym[0].kind == symBM && inSym[1].kind == symConst &&
+	if len(inSym) == 2 && inSym[0] == (symDim{symBM, batchSize}) && inSym[1].kind == symConst &&
 		len(outConcrete) >= 3 && outConcrete[0] == batchSize && outConcrete[1] == 1 &&
 		intProd(outConcrete[2:]) == inSym[1].val {
 		out := make(symShape, 0, len(outConcrete))
@@ -1650,6 +1717,21 @@ func inferWidenedViewShape(inSym symShape, outConcrete []int64, batchSize int64)
 			out = append(out, symDim{symConst, d})
 		}
 		return out
+	}
+	// Flatten MoE expert-expanded dims [B*M, k, D] -> [(B*k)*M, D] and [B*M, k] -> [(B*k)*M, 1].
+	if len(inSym) == 3 && inSym[0].kind == symBM && inSym[1].kind == symConst && inSym[2].kind == symConst &&
+		len(outConcrete) == 2 && outConcrete[0] == inSym[0].val*inSym[1].val && outConcrete[1] == inSym[2].val {
+		return symShape{{symBM, outConcrete[0]}, {symConst, outConcrete[1]}}
+	}
+	if len(inSym) == 2 && inSym[0].kind == symBM && inSym[1].kind == symConst &&
+		len(outConcrete) == 2 && outConcrete[0] == inSym[0].val*inSym[1].val && outConcrete[1] == 1 {
+		return symShape{{symBM, outConcrete[0]}, {symConst, 1}}
+	}
+	// Unflatten MoE expert-expanded dims [(B*k)*M, D] -> [B*M, k, D] with k > 1.
+	if len(inSym) == 2 && inSym[0].kind == symBM && inSym[1].kind == symConst &&
+		len(outConcrete) == 3 && outConcrete[0] == batchSize && outConcrete[1] > 1 &&
+		batchSize*outConcrete[1] == inSym[0].val && outConcrete[2] == inSym[1].val {
+		return symShape{{symBM, batchSize}, {symConst, outConcrete[1]}, {symConst, outConcrete[2]}}
 	}
 	// Split/merge trailing head dims while preserving [B, M, ...].
 	if len(inSym) >= 3 && inSym[0] == (symDim{symConst, batchSize}) && inSym[1].kind == symM &&
@@ -1661,6 +1743,14 @@ func inferWidenedViewShape(inSym symShape, outConcrete []int64, batchSize int64)
 				out = append(out, symDim{symConst, d})
 			}
 			return out
+		}
+	}
+	// Preserve a leading constant group dimension ([G, B, M, ...] <-> [G, B*M, ...]).
+	if len(inSym) >= 3 && len(outConcrete) >= 3 &&
+		inSym[0].kind == symConst && inSym[0].val == outConcrete[0] &&
+		inSym[1].kind != symM {
+		if rest := inferWidenedViewShape(inSym[1:], outConcrete[1:], batchSize); rest != nil {
+			return append(symShape{inSym[0]}, rest...)
 		}
 	}
 	return nil
@@ -1722,7 +1812,7 @@ func setSizeArg(op *pb.FunctionOp, newShape []int64) bool {
 		return true
 	}
 	for _, kw := range op.Kwargs {
-		if kw.GetName() == "size" {
+		if kw.GetName() == "size" || kw.GetName() == "shape" {
 			kw.Value = intSeqOpArg(newShape)
 			return true
 		}
