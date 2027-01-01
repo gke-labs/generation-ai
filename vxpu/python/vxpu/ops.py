@@ -38,9 +38,11 @@ import time
 from typing import Any, Optional, TypeVar
 
 import torch
+from torch._subclasses.fake_tensor import is_fake
 from torch.library import custom_op
 
 from . import experts_cpu, kernels, tp_runtime, triton_ops
+from .kernels._triton_util import side_stream_context
 from .kernels.csa2_attention import validate_csa2_attention_args
 from .kernels.fp8_block_indexed_matvec import validate_fp8_block_indexed_matvec_args
 from .kernels.fp8_block_linear import (
@@ -2071,19 +2073,22 @@ def fp8_block_linear(
     bias: Optional[torch.Tensor] = None,
     block_n: int = _FP8_BLOCK_N,
     block_k: int = _FP8_BLOCK_K,
+    side_stream: bool = False,
 ) -> torch.Tensor:
     """Computes y = x @ dequant(weight, weight_scale_inv).T + bias for block-scaled FP8 weights.
 
     Expects x (..., K) in bfloat16/float16/float32, weight (N, K) in float8_e4m3fn,
     weight_scale_inv (ceil(N / block_n), ceil(K / block_k)) in float32, optional bias (N,),
-    and positive block_n, block_k. Returns (..., N) with dtype matching x.
+    and positive block_n, block_k. Returns (..., N) with dtype matching x. When
+    ``side_stream`` is True on CUDA, runs on the cached per-device side stream so
+    main-stream ops can overlap until a consumer calls ``wait_side_stream``.
     """
     _, N = validate_fp8_block_linear_args(x, weight, weight_scale_inv, bias, block_n, block_k)
     if x.is_meta:
         return x.new_empty(tuple(x.shape[:-1]) + (N,))
     return select(
-        "vxpu::fp8_block_linear", x, weight, weight_scale_inv, bias, block_n, block_k
-    ).fn(x, weight, weight_scale_inv, bias, block_n, block_k)
+        "vxpu::fp8_block_linear", x, weight, weight_scale_inv, bias, block_n, block_k, side_stream
+    ).fn(x, weight, weight_scale_inv, bias, block_n, block_k, side_stream)
 
 
 @implementation(
@@ -2099,26 +2104,38 @@ def _fp8_block_linear_reference(
     bias: Optional[torch.Tensor] = None,
     block_n: int = _FP8_BLOCK_N,
     block_k: int = _FP8_BLOCK_K,
+    side_stream: bool = False,
 ) -> torch.Tensor:
     K, N = validate_fp8_block_linear_args(x, weight, weight_scale_inv, bias, block_n, block_k)
     out_shape = tuple(x.shape[:-1]) + (N,)
-    x2 = x.reshape(-1, K)
-    sn, sk = int(weight_scale_inv.shape[0]), int(weight_scale_inv.shape[1])
-    if N % block_n == 0 and K % block_k == 0:
-        w_f32 = (
-            weight.to(torch.float32).reshape(sn, block_n, sk, block_k)
-            * weight_scale_inv.reshape(sn, 1, sk, 1)
-        ).reshape(N, K)
-    else:
-        scale = (
-            weight_scale_inv.repeat_interleave(block_n, dim=0)[:N, :]
-            .repeat_interleave(block_k, dim=1)[:, :K]
-        )
-        w_f32 = weight.to(torch.float32) * scale
-    y = torch.matmul(x2.to(torch.float32), w_f32.t())
-    if bias is not None:
-        y = y + bias.to(torch.float32)
-    return y.to(x.dtype).reshape(out_shape)
+    use_side = side_stream and not is_fake(x)
+    main_stream = torch.cuda.current_stream(x.device) if (use_side and x.is_cuda) else None
+    stream_ctx = side_stream_context(x.device) if use_side else contextlib.nullcontext()
+    with stream_ctx as side:
+        if side is not None:
+            for tensor in (x, weight, weight_scale_inv, bias):
+                if tensor is not None:
+                    tensor.record_stream(side)
+        x2 = x.reshape(-1, K)
+        sn, sk = int(weight_scale_inv.shape[0]), int(weight_scale_inv.shape[1])
+        if N % block_n == 0 and K % block_k == 0:
+            w_f32 = (
+                weight.to(torch.float32).reshape(sn, block_n, sk, block_k)
+                * weight_scale_inv.reshape(sn, 1, sk, 1)
+            ).reshape(N, K)
+        else:
+            scale = (
+                weight_scale_inv.repeat_interleave(block_n, dim=0)[:N, :]
+                .repeat_interleave(block_k, dim=1)[:, :K]
+            )
+            w_f32 = weight.to(torch.float32) * scale
+        y = torch.matmul(x2.to(torch.float32), w_f32.t())
+        if bias is not None:
+            y = y + bias.to(torch.float32)
+        out = y.to(x.dtype).reshape(out_shape)
+        if side is not None and main_stream is not None:
+            out.record_stream(main_stream)
+    return out
 
 
 @fp8_block_linear.register_fake
@@ -2129,7 +2146,9 @@ def _(
     bias: Optional[torch.Tensor] = None,
     block_n: int = _FP8_BLOCK_N,
     block_k: int = _FP8_BLOCK_K,
+    side_stream: bool = False,
 ) -> torch.Tensor:
+    del side_stream
     _, N = validate_fp8_block_linear_args(x, weight, weight_scale_inv, bias, block_n, block_k)
     return x.new_empty(tuple(x.shape[:-1]) + (N,))
 
@@ -2141,7 +2160,9 @@ def _fp8_block_linear_context(
     bias: Optional[torch.Tensor] = None,
     block_n: int = _FP8_BLOCK_N,
     block_k: int = _FP8_BLOCK_K,
+    side_stream: bool = False,
 ) -> tuple[str, str, dict[str, Any]]:
+    del side_stream
     rows: int | torch.SymInt = x.numel() // x.shape[-1]
     ctx: dict[str, Any] = {"rows": rows} if type(rows) is int else {}
     return x.device.type, f"{rows}x{x.shape[-1]}->{weight.shape[0]}", ctx

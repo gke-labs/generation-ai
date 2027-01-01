@@ -18,9 +18,10 @@
 from typing import Any, Optional, cast
 
 import torch
+from torch._subclasses.fake_tensor import is_fake
 
 from ... import plan
-from .. import variant
+from .. import _triton_util, variant
 from .._triton_util import (
     launch_device_context,
     load_triton_kernels,
@@ -420,6 +421,7 @@ def _run_fp4_indexed_matvec_weighted_sum(
     expert_weights: torch.Tensor,
     residual: Optional[torch.Tensor] = None,
     *,
+    wait_side_stream: bool = False,
     traced: bool = False,
 ) -> torch.Tensor:
     """Validates inputs and runs FP4 indexed matvec weighted sum on CUDA in one launch."""
@@ -427,6 +429,8 @@ def _run_fp4_indexed_matvec_weighted_sum(
     E, N, K, num_blocks, top_k = validate_fp4_indexed_matvec_weighted_sum_args(
         x, packed_weight, scale, expert_indices, expert_weights, residual
     )
+    if wait_side_stream and not is_fake(x):
+        _triton_util.wait_side_stream(x.device)
     m = expert_indices.shape[0]
     y = torch.empty((m, N), dtype=x.dtype, device=x.device)
     if type(m) is int and m == 0:
@@ -563,9 +567,17 @@ def _fp4_indexed_matvec_weighted_sum_triton_op(
     expert_indices: torch.Tensor,
     expert_weights: torch.Tensor,
     residual: Optional[torch.Tensor] = None,
+    wait_side_stream: bool = False,
 ) -> torch.Tensor:
     return _run_fp4_indexed_matvec_weighted_sum(
-        x, packed_weight, scale, expert_indices, expert_weights, residual, traced=True
+        x,
+        packed_weight,
+        scale,
+        expert_indices,
+        expert_weights,
+        residual,
+        wait_side_stream=wait_side_stream,
+        traced=True,
     )
 
 
@@ -582,6 +594,7 @@ def gpu_triton_weighted_sum(
     expert_indices: torch.Tensor,
     expert_weights: torch.Tensor,
     residual: Optional[torch.Tensor] = None,
+    wait_side_stream: bool = False,
     *,
     tk: Any = None,
 ) -> torch.Tensor:
@@ -591,9 +604,22 @@ def gpu_triton_weighted_sum(
         return cast(
             torch.Tensor,
             op_ns.fp4_indexed_matvec_weighted_sum(
-                x, packed_weight, scale, expert_indices, expert_weights, residual
+                x,
+                packed_weight,
+                scale,
+                expert_indices,
+                expert_weights,
+                residual,
+                bool(wait_side_stream),
             ),
         )
     return _run_fp4_indexed_matvec_weighted_sum(
-        x, packed_weight, scale, expert_indices, expert_weights, residual, traced=False
+        x,
+        packed_weight,
+        scale,
+        expert_indices,
+        expert_weights,
+        residual,
+        wait_side_stream=wait_side_stream,
+        traced=False,
     )

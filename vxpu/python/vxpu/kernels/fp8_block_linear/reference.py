@@ -15,11 +15,15 @@
 
 """Custom op, selection context, fake, and reference for vxpu::fp8_block_linear_swiglu."""
 
+import contextlib
+from contextlib import AbstractContextManager
 from typing import Any, Optional, cast
 
 import torch
+from torch._subclasses.fake_tensor import is_fake
 
 from ... import ops, plan
+from .._triton_util import side_stream_context
 from . import (
     DEFAULT_BLOCK_K,
     DEFAULT_BLOCK_N,
@@ -37,6 +41,7 @@ def fp8_block_linear_swiglu(
     block_n: int = DEFAULT_BLOCK_N,
     block_k: int = DEFAULT_BLOCK_K,
     swiglu_limit: float = 0.0,
+    side_stream: bool = False,
 ) -> torch.Tensor:
     """Computes block-scaled FP8 linear fused with contiguous [gate; up] SwiGLU.
 
@@ -45,7 +50,9 @@ def fp8_block_linear_swiglu(
     ceil(K / block_k)) in float32, optional bias (2 * N,), positive block_n and block_k,
     and finite swiglu_limit >= 0.0 (when > 0, clamps gate <= swiglu_limit and
     -swiglu_limit <= up <= swiglu_limit matching DeepSeekV41MLP). Returns (..., N)
-    with dtype matching x.
+    with dtype matching x. When ``side_stream`` is True on CUDA, runs on the cached
+    per-device side stream so main-stream ops can overlap until a consumer calls
+    ``wait_side_stream``.
     """
     _, N = validate_fp8_block_linear_swiglu_args(
         x, weight, weight_scale_inv, bias, block_n, block_k, swiglu_limit
@@ -63,7 +70,8 @@ def fp8_block_linear_swiglu(
             block_n,
             block_k,
             swiglu_limit,
-        ).fn(x, weight, weight_scale_inv, bias, block_n, block_k, swiglu_limit),
+            side_stream,
+        ).fn(x, weight, weight_scale_inv, bias, block_n, block_k, swiglu_limit, side_stream),
     )
 
 
@@ -76,8 +84,10 @@ def _fp8_block_linear_swiglu_context(
     block_n: int = DEFAULT_BLOCK_N,
     block_k: int = DEFAULT_BLOCK_K,
     swiglu_limit: float = 0.0,
+    side_stream: bool = False,
 ) -> tuple[str, str, dict[str, Any]]:
     """Extracts device type, shape summary, and metadata for vxpu::fp8_block_linear_swiglu."""
+    del side_stream
     rows: int | torch.SymInt = x.numel() // x.shape[-1]
     ctx: dict[str, Any] = {"swiglu_limit": swiglu_limit}
     if type(rows) is int:
@@ -99,30 +109,44 @@ def _fp8_block_linear_swiglu_reference(
     block_n: int = DEFAULT_BLOCK_N,
     block_k: int = DEFAULT_BLOCK_K,
     swiglu_limit: float = 0.0,
+    side_stream: bool = False,
 ) -> torch.Tensor:
     K, N = validate_fp8_block_linear_swiglu_args(
         x, weight, weight_scale_inv, bias, block_n, block_k, swiglu_limit
     )
     n2 = 2 * N
     out_shape = tuple(x.shape[:-1]) + (N,)
-    x2 = x.reshape(-1, K)
-    sn, sk = int(weight_scale_inv.shape[0]), int(weight_scale_inv.shape[1])
-    if n2 % block_n == 0 and K % block_k == 0:
-        w_f32 = (
-            weight.to(torch.float32).reshape(sn, block_n, sk, block_k)
-            * weight_scale_inv.reshape(sn, 1, sk, 1)
-        ).reshape(n2, K)
-    else:
-        scale = (
-            weight_scale_inv.repeat_interleave(block_n, dim=0)[:n2, :]
-            .repeat_interleave(block_k, dim=1)[:, :K]
-        )
-        w_f32 = weight.to(torch.float32) * scale
-    y = torch.matmul(x2.to(torch.float32), w_f32.t())
-    if bias is not None:
-        y = y + bias.to(torch.float32)
-    y = apply_swiglu_f32(y, swiglu_limit)
-    return y.to(x.dtype).reshape(out_shape)
+    use_side = side_stream and not is_fake(x)
+    main_stream = torch.cuda.current_stream(x.device) if (use_side and x.is_cuda) else None
+    stream_ctx: AbstractContextManager[torch.cuda.Stream | None] = (
+        side_stream_context(x.device) if use_side else contextlib.nullcontext()
+    )
+    with stream_ctx as side:
+        if side is not None:
+            for tensor in (x, weight, weight_scale_inv, bias):
+                if tensor is not None:
+                    tensor.record_stream(side)
+        x2 = x.reshape(-1, K)
+        sn, sk = int(weight_scale_inv.shape[0]), int(weight_scale_inv.shape[1])
+        if n2 % block_n == 0 and K % block_k == 0:
+            w_f32 = (
+                weight.to(torch.float32).reshape(sn, block_n, sk, block_k)
+                * weight_scale_inv.reshape(sn, 1, sk, 1)
+            ).reshape(n2, K)
+        else:
+            scale = (
+                weight_scale_inv.repeat_interleave(block_n, dim=0)[:n2, :]
+                .repeat_interleave(block_k, dim=1)[:, :K]
+            )
+            w_f32 = weight.to(torch.float32) * scale
+        y = torch.matmul(x2.to(torch.float32), w_f32.t())
+        if bias is not None:
+            y = y + bias.to(torch.float32)
+        y = apply_swiglu_f32(y, swiglu_limit)
+        out = y.to(x.dtype).reshape(out_shape)
+        if side is not None and main_stream is not None:
+            out.record_stream(main_stream)
+    return out
 
 
 @ops.register_fake("vxpu::fp8_block_linear_swiglu")
@@ -134,7 +158,9 @@ def _fp8_block_linear_swiglu_fake(
     block_n: int = DEFAULT_BLOCK_N,
     block_k: int = DEFAULT_BLOCK_K,
     swiglu_limit: float = 0.0,
+    side_stream: bool = False,
 ) -> torch.Tensor:
+    del side_stream
     _, N = validate_fp8_block_linear_swiglu_args(
         x, weight, weight_scale_inv, bias, block_n, block_k, swiglu_limit
     )
