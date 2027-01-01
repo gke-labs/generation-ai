@@ -2089,6 +2089,12 @@ def _define_prefetch_chain(
 
 if _has_torch:
 
+    def _cuda_allocated_bytes() -> int:
+        """Returns allocated CUDA bytes excluding cached cuBLAS workspaces."""
+        torch.cuda.synchronize()
+        torch._C._cuda_clearCublasWorkspaces()  # pyright: ignore[reportPrivateUsage]
+        return torch.cuda.memory_allocated()
+
     @testutil.requires_cuda
     class TestWorkerTieredSwappingCUDA(unittest.TestCase):
         """Verifies CUDA HBM reclamation and transparent fault-in under tiered swapping."""
@@ -2110,7 +2116,7 @@ if _has_torch:
                 try:
                     gc.collect()
                     torch.cuda.empty_cache()
-                    base_alloc = torch.cuda.memory_allocated()
+                    base_alloc = _cuda_allocated_bytes()
 
                     sid = stub.CreateSession(
                         worker_pb2.CreateSessionRequest(device="cuda")
@@ -2122,7 +2128,7 @@ if _has_torch:
                     self.assertEqual(servicer.memory.handle_tier(sid, h_a), worker_memory.Tier.DISK)
                     self.assertEqual(servicer.memory.handle_tier(sid, h_b), worker_memory.Tier.HOST)
                     self.assertEqual(servicer.memory.handle_tier(sid, h_c), worker_memory.Tier.DEVICE)
-                    self.assertLessEqual(torch.cuda.memory_allocated() - base_alloc, tensor_bytes)
+                    self.assertLessEqual(_cuda_allocated_bytes() - base_alloc, tensor_bytes)
                     self.assertEqual(len(list(spill_path.iterdir())), 1)
 
                     mm_resp = stub.RunOp(
@@ -2137,12 +2143,12 @@ if _has_torch:
                     )
                     h_mm = int(mm_resp.result.tensor.handle)
                     torch.testing.assert_close(_get(stub, sid, h_mm), a @ b, rtol=1e-3, atol=1e-3)
-                    self.assertLessEqual(torch.cuda.memory_allocated() - base_alloc, tensor_bytes)
+                    self.assertLessEqual(_cuda_allocated_bytes() - base_alloc, tensor_bytes)
 
                     close_resp = stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
                     self.assertEqual(close_resp.freed_tensors, 4)
                     self.assertEqual(list(spill_path.iterdir()), [])
-                    self.assertLessEqual(torch.cuda.memory_allocated(), base_alloc)
+                    self.assertLessEqual(_cuda_allocated_bytes(), base_alloc)
                 finally:
                     channel.close()
                     server.stop(grace=1)
@@ -2169,7 +2175,7 @@ if _has_torch:
                 try:
                     gc.collect()
                     torch.cuda.empty_cache()
-                    base_alloc = torch.cuda.memory_allocated()
+                    base_alloc = _cuda_allocated_bytes()
 
                     sid_a = stub.CreateSession(
                         worker_pb2.CreateSessionRequest(device="cuda")
@@ -2183,7 +2189,7 @@ if _has_torch:
                             session_id=sid_a, artifact="org/m:main", blobs=[blob]
                         )
                     ).weights[0].tensor.handle
-                    alloc_after_first = torch.cuda.memory_allocated() - base_alloc
+                    alloc_after_first = _cuda_allocated_bytes() - base_alloc
                     self.assertEqual(alloc_after_first, weight_bytes)
 
                     h_b = stub.LoadModelWeights(
@@ -2191,14 +2197,14 @@ if _has_torch:
                             session_id=sid_b, artifact="org/m:main", blobs=[blob]
                         )
                     ).weights[0].tensor.handle
-                    self.assertEqual(torch.cuda.memory_allocated() - base_alloc, weight_bytes)
+                    self.assertEqual(_cuda_allocated_bytes() - base_alloc, weight_bytes)
 
                     # Pushing a mutable tensor evicts the shared weight cleanly with zero writeback.
                     x = torch.eye(512, dtype=torch.float32)
                     h_x = _put(stub, sid_a, x)
                     self.assertEqual(servicer.memory.handle_tier(sid_a, h_a), worker_memory.Tier.BLOB)
                     self.assertEqual(servicer.memory.handle_tier(sid_b, h_b), worker_memory.Tier.BLOB)
-                    self.assertLessEqual(torch.cuda.memory_allocated() - base_alloc, weight_bytes)
+                    self.assertLessEqual(_cuda_allocated_bytes() - base_alloc, weight_bytes)
                     self.assertEqual(list(spill_dir.iterdir()), [])
                     self.assertEqual(servicer.memory.stats().evictions_to_host, 0)
 
@@ -2219,7 +2225,7 @@ if _has_torch:
 
                     stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid_a))
                     stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid_b))
-                    self.assertLessEqual(torch.cuda.memory_allocated(), base_alloc)
+                    self.assertLessEqual(_cuda_allocated_bytes(), base_alloc)
                 finally:
                     channel.close()
                     server.stop(grace=1)
@@ -2286,7 +2292,7 @@ if _has_torch:
                 try:
                     gc.collect()
                     torch.cuda.empty_cache()
-                    base_alloc = torch.cuda.memory_allocated()
+                    base_alloc = _cuda_allocated_bytes()
 
                     sid = stub.CreateSession(
                         worker_pb2.CreateSessionRequest(device="cuda")
@@ -2316,7 +2322,7 @@ if _has_torch:
 
                     stub.CloseSession(worker_pb2.CloseSessionRequest(session_id=sid))
                     self.assertEqual(list(Path(spill_tmp).iterdir()), [])
-                    self.assertLessEqual(torch.cuda.memory_allocated(), base_alloc)
+                    self.assertLessEqual(_cuda_allocated_bytes(), base_alloc)
                 finally:
                     channel.close()
                     server.stop(grace=1)

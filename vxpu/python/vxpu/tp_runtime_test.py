@@ -21,6 +21,7 @@ from collections.abc import Generator
 import contextlib
 import multiprocessing as mp
 from multiprocessing.queues import Queue
+import operator
 import socket
 from typing import Any, cast
 import unittest
@@ -32,7 +33,9 @@ import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from . import ops, plan, tp_runtime, worker_pb2, worker_pb2_grpc, worker_server
+from . import ops, plan, testutil, tp_runtime, worker_pb2, worker_pb2_grpc, worker_server
+from .kernel_tools import check
+from .kernels import hc_post_pre_rmsnorm as hc_fused_mod
 
 
 class _FakeCudaStream:
@@ -672,6 +675,311 @@ class TPRuntimeTest(unittest.TestCase):
                 got = worker_server.bytes_to_tensor(raw, shape, "float32", torch.device("cpu"))
                 self.assertEqual(tuple(got.shape), tuple(want.shape), f"rank {rank} {label} shape mismatch")
                 torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+    def test_tp_all_reduce_hc_post_pre_rmsnorm_single_rank_meta_fake_and_compile(self) -> None:
+        """Verifies single-rank parity, meta/FakeTensor shapes, validation, compile, and registry for fused op."""
+        ops_ns: Any = getattr(torch.ops, "vxpu")
+        impl_names = [i.name for i in plan.REGISTRY["vxpu::tp_all_reduce_hc_post_pre_rmsnorm"]]
+        self.assertEqual(impl_names, ["gpu_symm_mem", "reference"])
+        self.assertEqual(
+            cast(Any, plan.Plan("cuda")).select("vxpu::tp_all_reduce_hc_post_pre_rmsnorm", "cuda", hc=4, hidden_size=5120).name,
+            "gpu_symm_mem",
+        )
+        traits = worker_server._inspect_op(  # pyright: ignore[reportPrivateUsage]
+            "vxpu.tp_all_reduce_hc_post_pre_rmsnorm.default",
+            ops_ns.tp_all_reduce_hc_post_pre_rmsnorm.default,
+        )
+        self.assertFalse(traits.deterministic)
+
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            dt = str(dtype).removeprefix("torch.")
+            y, residual, post, comb, pre_mix, weight, eps = hc_fused_mod.inputs(f"1x2x4x64 {dt}", "cpu", seed=11)
+            want_next, want_normed = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                ops.hc_post_pre_rmsnorm(ops.tp_all_reduce_sum(y), residual, post, comb, pre_mix, weight, eps),
+            )
+            got_next, got_normed = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                ops_ns.tp_all_reduce_hc_post_pre_rmsnorm.default(y, residual, post, comb, pre_mix, weight, eps),
+            )
+            torch.testing.assert_close(got_next, want_next, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(got_normed, want_normed, atol=0.0, rtol=0.0)
+            got_via_ops = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                ops.tp_all_reduce_hc_post_pre_rmsnorm(y, residual, post, comb, pre_mix, weight, eps),
+            )
+            torch.testing.assert_close(got_via_ops[0], want_next, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(got_via_ops[1], want_normed, atol=0.0, rtol=0.0)
+
+        y, residual, post, comb, pre_mix, weight, eps = hc_fused_mod.inputs("1x2x4x64 bfloat16", "cpu", seed=12)
+        with self.assertRaises(ValueError):
+            ops.tp_all_reduce_hc_post_pre_rmsnorm(y[..., :32], residual, post, comb, pre_mix, weight, eps)
+
+        meta_inputs = tuple(t.to("meta") for t in (y, residual, post, comb, pre_mix, weight))
+        meta_next, meta_normed = cast(
+            tuple[torch.Tensor, torch.Tensor],
+            ops_ns.tp_all_reduce_hc_post_pre_rmsnorm.default(*meta_inputs, eps),
+        )
+        self.assertEqual((tuple(meta_next.shape), meta_next.dtype, meta_next.device.type), (tuple(residual.shape), residual.dtype, "meta"))
+        self.assertEqual((tuple(meta_normed.shape), meta_normed.dtype, meta_normed.device.type), (tuple(y.shape), residual.dtype, "meta"))
+
+        with FakeTensorMode():
+            f_next, f_normed = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                ops_ns.tp_all_reduce_hc_post_pre_rmsnorm.default(
+                    torch.empty(y.shape, dtype=y.dtype),
+                    torch.empty(residual.shape, dtype=residual.dtype),
+                    torch.empty(post.shape, dtype=post.dtype),
+                    torch.empty(comb.shape, dtype=comb.dtype),
+                    torch.empty(pre_mix.shape, dtype=pre_mix.dtype),
+                    torch.empty(weight.shape, dtype=weight.dtype),
+                    eps,
+                ),
+            )
+            self.assertEqual((tuple(f_next.shape), f_next.dtype), (tuple(residual.shape), residual.dtype))
+            self.assertEqual((tuple(f_normed.shape), f_normed.dtype), (tuple(y.shape), residual.dtype))
+
+        captured_targets: list[Any] = []
+
+        def _capture(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Any:
+            del example_inputs
+            captured_targets.extend(n.target for n in gm.graph.nodes if n.op == "call_function")
+            return gm.forward
+
+        def _run_fused(
+            y_in: torch.Tensor,
+            res_in: torch.Tensor,
+            post_in: torch.Tensor,
+            comb_in: torch.Tensor,
+            pre_in: torch.Tensor,
+            w_in: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return cast(
+                tuple[torch.Tensor, torch.Tensor],
+                ops_ns.tp_all_reduce_hc_post_pre_rmsnorm.default(y_in, res_in, post_in, comb_in, pre_in, w_in, eps),
+            )
+
+        compiled = cast(Any, torch.compile(_run_fused, backend=_capture, fullgraph=True))
+        comp_next, comp_normed = cast(
+            tuple[torch.Tensor, torch.Tensor],
+            compiled(y, residual, post, comb, pre_mix, weight),
+        )
+        want_next, want_normed = cast(
+            tuple[torch.Tensor, torch.Tensor],
+            ops.hc_post_pre_rmsnorm(ops.tp_all_reduce_sum(y), residual, post, comb, pre_mix, weight, eps),
+        )
+        self.assertEqual(
+            captured_targets,
+            [ops_ns.tp_all_reduce_hc_post_pre_rmsnorm.default, operator.getitem, operator.getitem],
+        )
+        torch.testing.assert_close(comp_next, want_next, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(comp_normed, want_normed, atol=0.0, rtol=0.0)
+
+        r = check.run_check("vxpu::tp_all_reduce_hc_post_pre_rmsnorm", "reference", "1x2x4x64", device="cpu", repeat=1)
+        self.assertTrue(r.passed)
+
+    def test_tp_all_reduce_hc_post_pre_rmsnorm_symm_mem_zero_clone_and_fallbacks(self) -> None:
+        """Verifies symm_mem feeds slot directly to hc_post_pre_rmsnorm with zero clone, plus capture and fallbacks."""
+        gpu_impl = next(i for i in plan.REGISTRY["vxpu::tp_all_reduce_hc_post_pre_rmsnorm"] if i.name == "gpu_symm_mem")
+        allocs: list[torch.Tensor] = []
+        stream_log: list[tuple[Any, ...]] = []
+        recorded_streams: list[tuple[int, str]] = []
+        two_shot_calls = 0
+        c10d_calls = 0
+        received_y_ptrs: list[int] = []
+        clone_calls = 0
+        real_hc_op = ops.hc_post_pre_rmsnorm
+        real_clone = torch.Tensor.clone
+
+        def fake_empty(size: tuple[int, ...], *, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+            buf = torch.empty(size, dtype=dtype, device=device)
+            allocs.append(buf)
+            return buf
+
+        def fake_two_shot(slot: torch.Tensor, group_name: str) -> None:
+            nonlocal two_shot_calls
+            self.assertEqual(group_name, "tp0")
+            two_shot_calls += 1
+            slot.mul_(2.0)
+
+        def fake_c10d(x: torch.Tensor, group_name: str) -> torch.Tensor:
+            nonlocal c10d_calls
+            self.assertEqual(group_name, "tp0")
+            c10d_calls += 1
+            return x * 2.0
+
+        def fake_record_stream(tensor: torch.Tensor, stream: Any) -> None:
+            recorded_streams.append((tensor.data_ptr(), str(stream.name)))
+
+        def spy_hc(
+            y_in: torch.Tensor,
+            res_in: torch.Tensor,
+            post_in: torch.Tensor,
+            comb_in: torch.Tensor,
+            pre_in: torch.Tensor,
+            w_in: torch.Tensor,
+            eps_in: float = 1e-6,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            received_y_ptrs.append(y_in.data_ptr())
+            return cast(
+                tuple[torch.Tensor, torch.Tensor],
+                real_hc_op(y_in, res_in, post_in, comb_in, pre_in, w_in, eps_in),
+            )
+
+        def spy_clone(self_t: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+            nonlocal clone_calls
+            clone_calls += 1
+            return real_clone(self_t, *args, **kwargs)
+
+        y, residual, post, comb, pre_mix, weight, eps = hc_fused_mod.inputs("1x1x4x5120 bfloat16", "cpu", seed=17)
+        want_next, want_normed = cast(
+            tuple[torch.Tensor, torch.Tensor],
+            real_hc_op(y * 2.0, residual, post, comb, pre_mix, weight, eps),
+        )
+
+        with (
+            _fake_cuda_streams(stream_log) as (streams, _),
+            mock.patch.object(dist, "is_initialized", return_value=True),
+            mock.patch.object(tp_runtime, "_group_name", "tp0"),
+            mock.patch.object(tp_runtime, "_is_cuda_tensor", return_value=True),
+            mock.patch.object(symm_mem, "empty", side_effect=fake_empty),
+            mock.patch.object(symm_mem, "rendezvous", return_value=object()),
+            mock.patch.object(tp_runtime, "_symm_mem_two_shot_all_reduce_", side_effect=fake_two_shot),
+            mock.patch.object(tp_runtime, "_c10d_all_reduce_sum", side_effect=fake_c10d),
+            mock.patch.object(tp_runtime, "_record_stream", side_effect=fake_record_stream),
+            mock.patch.object(ops, "hc_post_pre_rmsnorm", side_effect=spy_hc),
+            mock.patch.object(torch.Tensor, "clone", spy_clone),
+        ):
+            # Eager symm_mem path: switches to symm_stream, consumes slot in place (zero clone), records both outputs.
+            got_next, got_normed = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                gpu_impl.fn(y, residual, post, comb, pre_mix, weight, eps),
+            )
+            torch.testing.assert_close(got_next, want_next, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(got_normed, want_normed, atol=0.0, rtol=0.0)
+            self.assertEqual((two_shot_calls, c10d_calls, clone_calls, len(allocs), len(streams)), (1, 0, 0, 1, 1))
+            self.assertEqual(received_y_ptrs, [allocs[0].data_ptr()])
+            self.assertEqual(stream_log, [("wait", "symm0", "default"), ("stream", "symm0"), ("wait", "default", "symm0")])
+            self.assertEqual(
+                recorded_streams,
+                [(got_next.data_ptr(), "default"), (got_normed.data_ptr(), "default")],
+            )
+
+            # CUDA graph capture path: stays on capture stream with zero clone, zero stream sync, and buffer reuse.
+            stream_log.clear()
+            recorded_streams.clear()
+            received_y_ptrs.clear()
+            with mock.patch.object(tp_runtime, "_is_capturing_cuda", return_value=True):
+                cap_next, cap_normed = cast(
+                    tuple[torch.Tensor, torch.Tensor],
+                    gpu_impl.fn(y, residual, post, comb, pre_mix, weight, eps),
+                )
+            torch.testing.assert_close(cap_next, want_next, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(cap_normed, want_normed, atol=0.0, rtol=0.0)
+            self.assertEqual((two_shot_calls, c10d_calls, clone_calls, len(allocs)), (2, 0, 0, 1))
+            self.assertEqual(received_y_ptrs, [allocs[0].data_ptr()])
+            self.assertEqual((stream_log, recorded_streams), ([], []))
+
+            # Consumer failure after two_shot_all_reduce_ must propagate without c10d fallback or disabling symm_mem.
+            with (
+                mock.patch.object(ops, "hc_post_pre_rmsnorm", side_effect=RuntimeError("consumer boom")),
+                self.assertRaisesRegex(RuntimeError, "consumer boom"),
+            ):
+                gpu_impl.fn(y, residual, post, comb, pre_mix, weight, eps)
+            self.assertEqual((two_shot_calls, c10d_calls, tp_runtime._symm_mem_unavailable), (3, 0, False))  # pyright: ignore[reportPrivateUsage]
+
+            # Fallbacks: VXPU_TP_SYMM_MEM=0 and unsupported float16 use c10d all-reduce + hc_post_pre_rmsnorm.
+            with mock.patch.dict("os.environ", {"VXPU_TP_SYMM_MEM": "0"}):
+                off_next, off_normed = cast(
+                    tuple[torch.Tensor, torch.Tensor],
+                    gpu_impl.fn(y, residual, post, comb, pre_mix, weight, eps),
+                )
+            torch.testing.assert_close(off_next, want_next, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(off_normed, want_normed, atol=0.0, rtol=0.0)
+            self.assertEqual((two_shot_calls, c10d_calls), (3, 1))
+
+            y16, res16, post16, comb16, pre16, w16, eps16 = hc_fused_mod.inputs("1x1x4x128 float16", "cpu", seed=18)
+            f16_next, f16_normed = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                gpu_impl.fn(y16, res16, post16, comb16, pre16, w16, eps16),
+            )
+            want16_next, want16_normed = cast(
+                tuple[torch.Tensor, torch.Tensor],
+                real_hc_op(y16 * 2.0, res16, post16, comb16, pre16, w16, eps16),
+            )
+            torch.testing.assert_close(f16_next, want16_next, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(f16_normed, want16_normed, atol=0.0, rtol=0.0)
+            self.assertEqual((two_shot_calls, c10d_calls), (3, 2))
+
+        # Single-rank fallback via gpu_symm_mem runs cleanly without touching collectives.
+        tp_runtime.destroy()
+        sr_next, sr_normed = cast(
+            tuple[torch.Tensor, torch.Tensor],
+            gpu_impl.fn(y, residual, post, comb, pre_mix, weight, eps),
+        )
+        want_sr_next, want_sr_normed = cast(
+            tuple[torch.Tensor, torch.Tensor],
+            ops.hc_post_pre_rmsnorm(ops.tp_all_reduce_sum(y), residual, post, comb, pre_mix, weight, eps),
+        )
+        torch.testing.assert_close(sr_next, want_sr_next, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(sr_normed, want_sr_normed, atol=0.0, rtol=0.0)
+
+    @testutil.requires_cuda_triton
+    def test_tp_all_reduce_hc_post_pre_rmsnorm_cuda_compile_and_cudagraph(self) -> None:
+        """Verifies CUDA parity, torch.compile(mode='reduce-overhead'), and CUDAGraph replay."""
+        y, residual, post, comb, pre_mix, weight, eps = hc_fused_mod.inputs("1x1x4x5120 bfloat16", "cuda", seed=19)
+        want_next, want_normed = cast(
+            tuple[torch.Tensor, torch.Tensor],
+            ops.hc_post_pre_rmsnorm(ops.tp_all_reduce_sum(y), residual, post, comb, pre_mix, weight, eps),
+        )
+
+        class _Mod(torch.nn.Module):
+            def forward(
+                self,
+                y_in: torch.Tensor,
+                res_in: torch.Tensor,
+                post_in: torch.Tensor,
+                comb_in: torch.Tensor,
+                pre_in: torch.Tensor,
+                w_in: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                return cast(
+                    tuple[torch.Tensor, torch.Tensor],
+                    ops.tp_all_reduce_hc_post_pre_rmsnorm(y_in, res_in, post_in, comb_in, pre_in, w_in, eps),
+                )
+
+        try:
+            compiled = cast(Any, torch.compile(_Mod(), mode="reduce-overhead", fullgraph=True))
+            for _ in range(3):
+                got_next, got_normed = cast(
+                    tuple[torch.Tensor, torch.Tensor],
+                    compiled(y, residual, post, comb, pre_mix, weight),
+                )
+                torch.testing.assert_close(got_next, want_next, atol=2e-2, rtol=2e-2)
+                torch.testing.assert_close(got_normed, want_normed, atol=2e-2, rtol=2e-2)
+
+            graph = torch.cuda.CUDAGraph()
+            static_y = y.clone()
+            static_res = residual.clone()
+            static_post = post.clone()
+            static_comb = comb.clone()
+            static_pre = pre_mix.clone()
+            static_w = weight.clone()
+            ops.tp_all_reduce_hc_post_pre_rmsnorm(static_y, static_res, static_post, static_comb, static_pre, static_w, eps)
+            torch.cuda.synchronize()
+            with torch.cuda.graph(graph):
+                cg_next, cg_normed = cast(
+                    tuple[torch.Tensor, torch.Tensor],
+                    ops.tp_all_reduce_hc_post_pre_rmsnorm(
+                        static_y, static_res, static_post, static_comb, static_pre, static_w, eps
+                    ),
+                )
+            graph.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(cg_next, want_next, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(cg_normed, want_normed, atol=2e-2, rtol=2e-2)
+        finally:
+            torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
 
 
 if __name__ == "__main__":
