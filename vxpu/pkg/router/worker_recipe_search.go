@@ -40,12 +40,17 @@ type OptimizationRecipeSearchConfig struct {
 	Seed uint64
 	// Store persists the winning recipe when non-nil.
 	Store *OptimizationRecipeStore
+	// Validator optionally checks numerical equivalence between the unoptimized
+	// baseline request and each unique candidate graph before selection.
+	Validator OptimizationRecipeValidator
+	// OnRejected optionally receives each candidate rejected by Validator.
+	OnRejected func(RejectedOptimizationCandidate)
 }
 
 // SearchOptimizationRecipe deterministically explores valid SSA rewrite pass
 // subsets and orderings for req on device, verifies each candidate with
-// ApplyOptimizationRecipe, evaluates unique rewritten graphs via eval, and
-// returns the best measured OptimizationRecipe.
+// ApplyOptimizationRecipe and optional numerical validation, evaluates unique
+// rewritten graphs via eval, and returns the best measured OptimizationRecipe.
 func SearchOptimizationRecipe(req *pb.DefineFunctionRequest, device string, cfg OptimizationRecipeSearchConfig, eval OptimizationRecipeEvaluator) (OptimizationRecipe, error) {
 	if eval == nil {
 		return OptimizationRecipe{}, errors.New("recipe evaluator is required")
@@ -68,10 +73,11 @@ func SearchOptimizationRecipe(req *pb.DefineFunctionRequest, device string, cfg 
 
 	seenSteps, seenGraphs := make(map[string]struct{}), make(map[string]struct{})
 	var (
-		best    OptimizationRecipe
-		hasBest bool
-		lastErr error
-		trials  int
+		best     OptimizationRecipe
+		hasBest  bool
+		lastErr  error
+		trials   int
+		rejected []RejectedOptimizationCandidate
 	)
 	tryCandidate := func(steps []OptimizationStep) []*pb.FunctionRewriteRuleInfo {
 		if trials >= maxTrials {
@@ -93,6 +99,21 @@ func SearchOptimizationRecipe(req *pb.DefineFunctionRequest, device string, cfg 
 			return summary
 		}
 		seenGraphs[graphFP] = struct{}{}
+		if cfg.Validator != nil {
+			if err := cfg.Validator(req, rewritten, cloneOptimizationRecipe(cand)); err != nil {
+				rej := RejectedOptimizationCandidate{
+					Recipe:           cloneOptimizationRecipe(cand),
+					GraphFingerprint: graphFP,
+					Err:              err,
+				}
+				rejected = append(rejected, rej)
+				lastErr = err
+				if cfg.OnRejected != nil {
+					cfg.OnRejected(rej)
+				}
+				return summary
+			}
+		}
 		trials++
 		micros, tps, err := eval(rewritten, cloneOptimizationRecipe(cand))
 		if err != nil {
@@ -125,6 +146,9 @@ func SearchOptimizationRecipe(req *pb.DefineFunctionRequest, device string, cfg 
 		}
 	}
 	if !hasBest {
+		if len(rejected) > 0 {
+			return OptimizationRecipe{}, &RecipeValidationError{Rejected: rejected, LastErr: lastErr}
+		}
 		return OptimizationRecipe{}, fmt.Errorf("no valid optimization recipe evaluated: %w", lastErr)
 	}
 	if cfg.Store != nil {
