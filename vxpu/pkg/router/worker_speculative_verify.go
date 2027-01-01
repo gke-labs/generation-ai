@@ -490,6 +490,8 @@ func widenOpForVerify(
 		return widenBF16MatvecOp(op, remapped, symShapes, origOutMetas[0])
 	case fp4IndexedMatvecWorkerOp, fp4IndexedMatvecSwiGLUWorkerOp:
 		return widenFP4IndexedMatvecOp(op, remapped, symShapes, origOutMetas[0])
+	case fp4IndexedMatvecWeightedSumOp:
+		return widenFP4IndexedMatvecWeightedSumOp(op, remapped, symShapes, origOutMetas[0], batchSize)
 	case hcMixesWorkerOp, hcPreRMSNormWorkerOp, hcPostResidualWorkerOp, hcPostPreRMSNormWorkerOp, tpAllReduceHCPostPreRMSNormWorkerOp:
 		return widenHCOp(op, remapped, symShapes, origOutMetas)
 	case moeRouterTopKWorkerOp:
@@ -782,6 +784,69 @@ func widenFP4IndexedMatvecOp(op, remapped *pb.FunctionOp, symShapes map[uint32]s
 	}
 	out := symShape{xSym[0], idxSym[1], {kind: symConst, val: outN}}
 	if len(outMeta.GetShape()) != 3 || outMeta.GetShape()[1] != idxSym[1].val || outMeta.GetShape()[2] != outN {
+		return nil, nil, false
+	}
+	return remapped, []symShape{out}, true
+}
+
+func widenFP4IndexedMatvecWeightedSumOp(
+	op, remapped *pb.FunctionOp,
+	symShapes map[uint32]symShape,
+	outMeta *pb.SlotMeta,
+	batchSize int64,
+) (*pb.FunctionOp, []symShape, bool) {
+	b, ok := bindOp(op, fp4IndexedMatvecWeightedSumOp, 0, "x", "packed_weight", "scale", "expert_indices", "expert_weights", "residual")
+	if !ok {
+		return nil, nil, false
+	}
+	syms, ok := argSymShapes(b, 5, symShapes)
+	if !ok {
+		return nil, nil, false
+	}
+	xSym, wSym, scSym, idxSym, wtSym := syms[0], syms[1], syms[2], syms[3], syms[4]
+	if len(wSym) != 3 || wSym.hasDynamic() || wSym[0].val <= 0 || wSym[1].val <= 0 || wSym[2].val <= 0 ||
+		len(scSym) != 3 || scSym.hasDynamic() || scSym[0] != wSym[0] || scSym[1] != wSym[1] ||
+		scSym[2].val <= 0 || (wSym[2].val*2)%scSym[2].val != 0 ||
+		len(idxSym) != 2 || idxSym[1].kind != symConst || idxSym[1].val <= 0 ||
+		!slices.Equal(wtSym, idxSym) {
+		return nil, nil, false
+	}
+	kDim := symDim{kind: symConst, val: wSym[2].val * 2}
+	if len(xSym) < 2 || xSym[len(xSym)-2] != idxSym[1] || xSym[len(xSym)-1] != kDim {
+		return nil, nil, false
+	}
+	switch len(xSym) {
+	case 2:
+		if idxSym[0] != (symDim{symConst, 1}) {
+			return nil, nil, false
+		}
+	case 3:
+		if xSym[0] != idxSym[0] {
+			return nil, nil, false
+		}
+	case 4:
+		dynMatch := xSym[0] == (symDim{symConst, batchSize}) && xSym[1].kind == symM &&
+			(idxSym[0].kind == symBM || (batchSize == 1 && idxSym[0].kind == symM))
+		constMatch := xSym[0].kind == symConst && xSym[1].kind == symConst &&
+			idxSym[0].kind == symConst && xSym[0].val*xSym[1].val == idxSym[0].val
+		if !dynMatch && !constMatch {
+			return nil, nil, false
+		}
+	default:
+		return nil, nil, false
+	}
+	if b[5] != nil && !isNoneArg(b[5]) {
+		resSlot, okR := argSlot(b[5])
+		if !okR {
+			return nil, nil, false
+		}
+		resSym := symShapes[resSlot]
+		if len(resSym) != 2 || resSym[0] != idxSym[0] || resSym[1] != wSym[1] {
+			return nil, nil, false
+		}
+	}
+	out := symShape{idxSym[0], wSym[1]}
+	if !slices.Equal(out.concrete(batchSize, 1), outMeta.GetShape()) {
 		return nil, nil, false
 	}
 	return remapped, []symShape{out}, true

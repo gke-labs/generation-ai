@@ -29,6 +29,7 @@ const (
 	defaultSpeculativeMaxDepth     = 4
 	defaultSpeculativeInitialDepth = 3
 	defaultSpeculativeNgramOrder   = 4
+	fp4IndexedMatvecWeightedSumOp  = "vxpu.fp4_indexed_matvec_weighted_sum.default"
 )
 
 // attachSpeculativeWhileLoops recognizes single-token autoregressive
@@ -82,7 +83,7 @@ type condLoopInfo struct {
 	doneIdx  int
 }
 
-func analyzeSpeculativeCond(cond *pb.FunctionSubgraph, numCarried int) (condLoopInfo, bool) {
+func analyzeSpeculativeCond(outer *loopGraph, loopOpIdx int, cond *pb.FunctionSubgraph, numCarried int) (condLoopInfo, bool) {
 	var info condLoopInfo
 	if cond == nil || len(cond.GetOutputSlots()) != 1 || len(cond.GetSlotMeta()) == 0 {
 		return info, false
@@ -108,13 +109,8 @@ func analyzeSpeculativeCond(cond *pb.FunctionSubgraph, numCarried int) (condLoop
 		return info, false
 	}
 	used[cmpIdx] = true
-	b, ok := bindOp(cmpOp, "aten.lt.Scalar", 0, "self", "other")
-	if !ok {
-		return info, false
-	}
-	stepSlot, okS := argSlot(b[0])
-	maxSteps, okM := argInt(b[1])
-	if !okS || !okM || int(stepSlot) >= numCarried || maxSteps < 2 || !isScalarIntMeta(cIdx.meta[stepSlot]) {
+	stepSlot, maxSteps, ok := matchSpeculativeCondLimit(outer, loopOpIdx, cmpOp, cmpIdx, cIdx, used)
+	if !ok || int(stepSlot) >= numCarried || maxSteps < 2 || !isScalarIntMeta(cIdx.meta[stepSlot]) {
 		return info, false
 	}
 	if info.hasDone && info.doneIdx == int(stepSlot) {
@@ -128,6 +124,58 @@ func analyzeSpeculativeCond(cond *pb.FunctionSubgraph, numCarried int) (condLoop
 	info.stepIdx = int(stepSlot)
 	info.maxSteps = maxSteps
 	return info, true
+}
+
+func matchSpeculativeCondLimit(
+	outer *loopGraph,
+	loopOpIdx int,
+	cmpOp *pb.FunctionOp,
+	cmpIdx int,
+	cIdx *bodySlotIndex,
+	used []bool,
+) (uint32, int64, bool) {
+	opName := cmpOp.GetOp()
+	if opName != "aten.lt.Scalar" && opName != "aten.lt.Tensor" {
+		return 0, 0, false
+	}
+	b, ok := bindOp(cmpOp, opName, 0, "self", "other")
+	if !ok {
+		return 0, 0, false
+	}
+	stepSlot, okS := argSlot(b[0])
+	if !okS {
+		return 0, 0, false
+	}
+	if maxSteps, okM := argInt(b[1]); okM {
+		return stepSlot, maxSteps, true
+	}
+	if opName != "aten.lt.Tensor" || outer == nil || loopOpIdx < 0 || loopOpIdx >= len(outer.ops) || outer.ops[loopOpIdx].cond == nil {
+		return 0, 0, false
+	}
+	limSlot, okL := argSlot(b[1])
+	if !okL {
+		return 0, 0, false
+	}
+	maxSteps, _, okC := resolveLoopScalarConst(outer, loopOpIdx, outer.ops[loopOpIdx].cond, limSlot, cmpIdx, false)
+	if !okC {
+		return 0, 0, false
+	}
+	for cur := limSlot; ; {
+		op, opIdx, exists := cIdx.opFor(cur)
+		if !exists {
+			break
+		}
+		used[opIdx] = true
+		if op.GetOp() != "aten.alias.default" && op.GetOp() != "aten.detach.default" && op.GetOp() != "aten.clone.default" {
+			break
+		}
+		src, okSrc := opSlot(op, 0, "self")
+		if !okSrc {
+			break
+		}
+		cur = src
+	}
+	return stepSlot, maxSteps, true
 }
 
 func peelCondDoneGuard(outOp *pb.FunctionOp, outSlot uint32, numCarried int, cIdx *bodySlotIndex, used []bool, info *condLoopInfo) (uint32, bool) {
@@ -277,7 +325,7 @@ func planSpeculativeWhileLoop(
 	if numCarried < 3 {
 		return nil, false
 	}
-	condInfo, ok := analyzeSpeculativeCond(wl.GetCond(), numCarried)
+	condInfo, ok := analyzeSpeculativeCond(outer, loopOpIdx, wl.GetCond(), numCarried)
 	if !ok {
 		return nil, false
 	}
@@ -555,7 +603,8 @@ func verifyBodySideEffects(
 			kvWriteOps[opIdx] = true
 			causalAttnCount++
 		default:
-			if pureOps[name] || name == "aten.clone.default" || name == "aten.contiguous.default" || name == TPAllReduceSumOp || name == tpAllReduceHCPostPreRMSNormWorkerOp {
+			if pureOps[name] || name == "aten.clone.default" || name == "aten.contiguous.default" ||
+				name == TPAllReduceSumOp || name == fp4IndexedMatvecWeightedSumOp || name == tpAllReduceHCPostPreRMSNormWorkerOp {
 				continue
 			}
 			if samplingOps[opIdx] && name == "aten.rand_like.default" {
@@ -872,7 +921,8 @@ func collectSamplingBranchOps(sampledSlot uint32, samplingOps map[int]bool, idx 
 		case "aten.rand_like.default":
 			samplingOps[sIdx] = true
 		default:
-			if !pureOps[sop.GetOp()] && sop.GetOp() != TPAllReduceSumOp && sop.GetOp() != tpAllReduceHCPostPreRMSNormWorkerOp {
+			if !pureOps[sop.GetOp()] && sop.GetOp() != TPAllReduceSumOp &&
+				sop.GetOp() != fp4IndexedMatvecWeightedSumOp && sop.GetOp() != tpAllReduceHCPostPreRMSNormWorkerOp {
 				return false
 			}
 		}
