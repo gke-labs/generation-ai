@@ -26,7 +26,7 @@ import (
 const (
 	whileLoopSpeculationRuleName   = "while_loop_speculative_decode"
 	maxSpeculativeBatchSize        = 4
-	defaultSpeculativeMaxDepth     = 4
+	defaultSpeculativeMaxDepth     = 3
 	defaultSpeculativeInitialDepth = 3
 	defaultSpeculativeNgramOrder   = 4
 	fp4IndexedMatvecWeightedSumOp  = "vxpu.fp4_indexed_matvec_weighted_sum.default"
