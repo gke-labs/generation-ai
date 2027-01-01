@@ -268,6 +268,15 @@ func rewriteDefineFunctionWithPagedKV(req *pb.DefineFunctionRequest, device stri
 			summary = append(summary, fusedSummary...)
 		}
 	}
+	if kernelplan.NormalizeDeviceType(device) == "cuda" {
+		if overlapped, count := scheduleHCMixesSideStream(cur); count > 0 {
+			cur = overlapped
+			summary = append(summary, &pb.FunctionRewriteRuleInfo{
+				Rule:         hcMixesSideStreamRuleName,
+				AppliedCount: uint32(count),
+			})
+		}
+	}
 	if hasWhileLoop(cur.GetOps()) && len(cur.GetBoundInputHandles()) > 0 {
 		if hoisted, count := hoistWhileLoopBoundWeights(cur); count > 0 {
 			cur = hoisted
