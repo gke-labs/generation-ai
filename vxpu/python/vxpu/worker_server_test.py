@@ -10939,7 +10939,7 @@ class TestWorkerServicerGRPC(unittest.TestCase):
 
     def test_define_function_speculative_while_loop_compile_outcome_and_snapshots(self) -> None:
         # Verifies that (1) speculative WhileLoopOps report COMPILED once at least one
-        # executed subgraph compiles cleanly even when cond and verify_body stay uninvoked,
+        # executed subgraph compiles cleanly even when cond and body stay uninvoked,
         # and (2) deferred CUDA-graph snapshots populate both body and verify_body on Call 1
         # even when Call 1 runs zero steps of one of the two subgraphs.
         arg, op = worker_pb2.OpArg, worker_pb2.FunctionOp
@@ -11044,8 +11044,9 @@ class TestWorkerServicerGRPC(unittest.TestCase):
                 input_handles=[h_prompt, h_step, h_tok, h_out, h_done, h_sample, h_kv],
             )
         )
-        self.assertEqual(resp.speculation.verify_step_count, 0)
-        self.assertGreater(resp.speculation.base_step_count, 0)
+        self.assertEqual(resp.speculation.base_step_count, 0)
+        self.assertGreater(resp.speculation.verify_step_count, 0)
+        self.assertEqual(sum(resp.speculation.drafted_by_position), 0)
         self.assertEqual(resp.speculation.active_drafter, worker_pb2.SPECULATION_DRAFTER_NGRAM)
         st = _status(fn_handle)
         self.assertEqual(st.compile_status, worker_pb2.FUNCTION_COMPILE_STATUS_COMPILED)
@@ -11117,7 +11118,8 @@ class TestWorkerServicerGRPC(unittest.TestCase):
         )
         self.assertEqual(resp_ng.speculation.active_drafter, worker_pb2.SPECULATION_DRAFTER_NGRAM)
         self.assertEqual(sum(resp_ng.speculation.drafted_by_position), 0)
-        self.assertGreater(resp_ng.speculation.base_step_count, 0)
+        self.assertEqual(resp_ng.speculation.base_step_count, 0)
+        self.assertGreater(resp_ng.speculation.verify_step_count, 0)
 
         bad_req = worker_pb2.CallFunctionRequest(
             session_id=sid,

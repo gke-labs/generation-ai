@@ -531,7 +531,7 @@ def _run_verify_step(
     verify_width = spec.max_draft_depth + 1
     token_grid: list[list[int]] = []
     for b, cur_tok in enumerate(state.cur_tokens):
-        row = [cur_tok, *draft_rows[b][:max_proposed]]
+        row = [cur_tok, *(draft_rows[b][:max_proposed] if max_proposed > 0 else ())]
         fill_tok = spec.pad_token_id if spec.has_eos else cur_tok
         while len(row) < verify_width:
             row.append(fill_tok)
@@ -633,6 +633,7 @@ def execute_speculative_while_loop(
         markov=active_markov,
     )
 
+    verify_width = spec.max_draft_depth + 1
     while state.step_val < spec.max_steps:
         if (spec.has_eos and all(state.done_flags)) or (
             max_iterations > 0 and state.emitted_iters >= max_iterations
@@ -642,10 +643,8 @@ def execute_speculative_while_loop(
         if max_iterations > 0:
             remaining_steps = min(remaining_steps, max_iterations - state.emitted_iters)
         cur_pos = state.step_val + spec.position_offset
-        draft_rows, max_proposed = _propose_batch_drafts(
-            spec, state, batch_size, active_depth, remaining_steps, spec.max_cache_len - cur_pos
-        )
-        if max_proposed == 0:
+        remaining_cache = spec.max_cache_len - cur_pos
+        if cur_pos < 0 or remaining_cache < verify_width:
             _run_base_step(
                 spec,
                 body_fn,
@@ -656,23 +655,26 @@ def execute_speculative_while_loop(
                 compiled_flag,
                 deferred_snapshots,
             )
-        else:
-            _run_verify_step(
-                spec,
-                state,
-                invariants,
-                draft_rows,
-                max_proposed,
-                cur_pos,
-                eos_set,
-                max_iterations,
-                tok_t.device,
-                tok_t.dtype,
-                step_t.dtype,
-                out_t.dtype,
-                compiled_flag,
-                deferred_snapshots,
-            )
+            continue
+        draft_rows, max_proposed = _propose_batch_drafts(
+            spec, state, batch_size, active_depth, remaining_steps, remaining_cache
+        )
+        _run_verify_step(
+            spec,
+            state,
+            invariants,
+            draft_rows,
+            max_proposed,
+            cur_pos,
+            eos_set,
+            max_iterations,
+            tok_t.device,
+            tok_t.dtype,
+            step_t.dtype,
+            out_t.dtype,
+            compiled_flag,
+            deferred_snapshots,
+        )
 
     stats = worker_pb2.SpeculationRunStats(
         decode_steps=state.decode_steps,
