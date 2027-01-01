@@ -992,16 +992,16 @@ func TestSpeculativeWhileLoop_TPFP8MoEHC(t *testing.T) {
 			t.Fatalf("verify output 0 meta = %v, want [1 5] int64", outMeta)
 		}
 		verifyOpShapes(t, vb, map[string][][]int64{
-			hcMixesWorkerOp:                {{1, 5, 4}, {1, 5, 4}, {1, 5, 4, 4}},
-			hcPreRMSNormWorkerOp:           {{1, 5, 64}},
-			fp8BlockLinearWorkerOp:         {{1, 5, 64}, {1, 5, 64}},
-			bf16MatvecWorkerOp:             {{2, 5, 32}, {1, 5, 16}},
-			TPAllReduceSumOp:               {{1, 5, 64}, {5, 64}},
-			hcPostPreRMSNormWorkerOp:       {{1, 5, 4, 64}, {1, 5, 64}},
-			moeRouterTopKWorkerOp:          {{5, 2}, {5, 2}},
-			fp4IndexedMatvecSwiGLUWorkerOp: {{5, 2, 32}},
-			fp4IndexedMatvecWorkerOp:       {{5, 2, 64}},
-			hcPostResidualWorkerOp:         {{1, 5, 4, 64}},
+			hcMixesWorkerOp:                     {{1, 5, 4}, {1, 5, 4}, {1, 5, 4, 4}},
+			hcPreRMSNormWorkerOp:                {{1, 5, 64}},
+			fp8BlockLinearWorkerOp:              {{1, 5, 64}, {1, 5, 64}},
+			bf16MatvecWorkerOp:                  {{2, 5, 32}, {1, 5, 16}},
+			tpAllReduceHCPostPreRMSNormWorkerOp: {{1, 5, 4, 64}, {1, 5, 64}},
+			TPAllReduceSumOp:                    {{5, 64}},
+			moeRouterTopKWorkerOp:               {{5, 2}, {5, 2}},
+			fp4IndexedMatvecSwiGLUWorkerOp:      {{5, 2, 32}},
+			fp4IndexedMatvecWorkerOp:            {{5, 2, 64}},
+			hcPostResidualWorkerOp:              {{1, 5, 4, 64}},
 			// Distributed TP argmax gathers [1, 5, 4] max values and indices across 4 ranks instead of [1, 5, 64].
 			"aten.max.dim":        {{1, 5, 1}, {1, 5, 1}},
 			TPAllGatherOp:         {{1, 5, 4}, {1, 5, 4}},
@@ -1037,9 +1037,10 @@ func TestSpeculativeWhileLoop_TPFP8MoEHC(t *testing.T) {
 			t.Fatalf("verify output 0 meta = %v, want [1 5] int64", outMeta)
 		}
 		verifyOpShapes(t, vb, map[string][][]int64{
-			TPAllReduceSumOp:      {{1, 5, 64}, {5, 64}},
-			TPAllGatherOp:         {{1, 5, 64}},
-			"aten.argmax.default": {{1, 5}},
+			tpAllReduceHCPostPreRMSNormWorkerOp: {{1, 5, 4, 64}, {1, 5, 64}},
+			TPAllReduceSumOp:                    {{5, 64}},
+			TPAllGatherOp:                       {{1, 5, 64}},
+			"aten.argmax.default":               {{1, 5}},
 		})
 	})
 }
@@ -1442,13 +1443,13 @@ func TestSpeculativeWhileLoop_DeepSeekV41CSA2TP4(t *testing.T) {
 			cur += max(op.GetUnpackOutputs(), 1)
 		}
 		for opName, wantCount := range map[string]int{
-			csa2DecodeAttentionWorkerOp:    2,
-			fp8BlockLinearWorkerOp:         6,
-			fp4IndexedMatvecSwiGLUWorkerOp: 2,
-			hcPostPreRMSNormWorkerOp:       2,
-			moeRouterTopKWorkerOp:          2,
-			TPAllReduceSumOp:               4,
-			TPAllGatherOp:                  2,
+			csa2DecodeAttentionWorkerOp:         2,
+			fp8BlockLinearWorkerOp:              6,
+			fp4IndexedMatvecSwiGLUWorkerOp:      2,
+			tpAllReduceHCPostPreRMSNormWorkerOp: 2,
+			moeRouterTopKWorkerOp:               2,
+			TPAllReduceSumOp:                    2,
+			TPAllGatherOp:                       2,
 		} {
 			if gotCounts[opName] != wantCount {
 				t.Fatalf("verify_body %s count = %d, want %d", opName, gotCounts[opName], wantCount)

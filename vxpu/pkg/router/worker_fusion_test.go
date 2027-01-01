@@ -1023,6 +1023,7 @@ func TestRegisterRewriteRule(t *testing.T) {
 			tpAllGatherArgmaxRuleName,
 			fp4IndexedMatvecSwiGLURuleName,
 			hcPostPreRMSNormRuleName,
+			tpAllReduceHCPostPreRMSNormRuleName,
 			csa2DecodeAttentionRuleName,
 			horizontalFP8RuleName,
 			horizontalMMRuleName,
@@ -1036,8 +1037,10 @@ func TestRegisterRewriteRule(t *testing.T) {
 		if !slices.Equal(gotNames, wantNames) {
 			t.Fatalf("defaultRewriteRules = %v, want %v", gotNames, wantNames)
 		}
-		if isPureOp(&pb.FunctionOp{Op: csa2DecodeAttentionWorkerOp}) {
-			t.Fatalf("expected mutating op %q not to be marked pure", csa2DecodeAttentionWorkerOp)
+		for _, op := range []string{csa2DecodeAttentionWorkerOp, tpAllReduceHCPostPreRMSNormWorkerOp} {
+			if isPureOp(&pb.FunctionOp{Op: op}) {
+				t.Fatalf("expected impure op %q not to be marked pure", op)
+			}
 		}
 		for _, op := range []string{
 			bf16IndexedMatvecWorkerOp,

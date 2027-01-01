@@ -555,7 +555,7 @@ func verifyBodySideEffects(
 			kvWriteOps[opIdx] = true
 			causalAttnCount++
 		default:
-			if pureOps[name] || name == "aten.clone.default" || name == "aten.contiguous.default" || name == TPAllReduceSumOp {
+			if pureOps[name] || name == "aten.clone.default" || name == "aten.contiguous.default" || name == TPAllReduceSumOp || name == tpAllReduceHCPostPreRMSNormWorkerOp {
 				continue
 			}
 			if samplingOps[opIdx] && name == "aten.rand_like.default" {
@@ -872,7 +872,7 @@ func collectSamplingBranchOps(sampledSlot uint32, samplingOps map[int]bool, idx 
 		case "aten.rand_like.default":
 			samplingOps[sIdx] = true
 		default:
-			if !pureOps[sop.GetOp()] && sop.GetOp() != TPAllReduceSumOp {
+			if !pureOps[sop.GetOp()] && sop.GetOp() != TPAllReduceSumOp && sop.GetOp() != tpAllReduceHCPostPreRMSNormWorkerOp {
 				return false
 			}
 		}

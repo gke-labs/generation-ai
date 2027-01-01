@@ -138,7 +138,7 @@ func (m *csa2DecodeMatcher) slotUnmutatedAfter(p *ssaNode, src uint32) bool {
 		}
 		var mutDst uint32
 		switch {
-		case b.op.GetOp() == TPAllReduceSumOp || b.op.GetOp() == TPAllGatherOp:
+		case b.op.GetOp() == TPAllReduceSumOp || b.op.GetOp() == TPAllGatherOp || b.op.GetOp() == tpAllReduceHCPostPreRMSNormWorkerOp:
 			continue
 		case b.op.GetOp() == csa2DecodeAttentionWorkerOp && len(b.op.GetArgs()) >= 6:
 			var ok bool
