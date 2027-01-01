@@ -10,7 +10,7 @@
       "lowerable": true,
       "kind": "SITE_KIND_EXPERT_OP",
       "condition": {
-        "exact_rows": 1
+        "max_rows": 4
       }
     },
     {

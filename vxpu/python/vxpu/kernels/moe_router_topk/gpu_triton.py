@@ -31,7 +31,7 @@ from .._triton_util import (
 )
 from . import SCORING_FUNC_CODES, validate_moe_router_topk_args
 
-MOE_ROUTER_TOPK_EXACT_ROWS: int = 1
+MOE_ROUTER_TOPK_MAX_ROWS: int = 4
 MOE_ROUTER_TOPK_MAX_EXPERTS: int = 512
 MOE_ROUTER_TOPK_MAX_TOP_K: int = 16
 _SINGLE_LAUNCH_MAX_EXPERTS: int = 32
@@ -56,7 +56,7 @@ def _applies(
     top_k: int = 0,
     **kwargs: Any,
 ) -> bool:
-    if rows != MOE_ROUTER_TOPK_EXACT_ROWS:
+    if rows < 1 or rows > MOE_ROUTER_TOPK_MAX_ROWS:
         return False
     if num_experts > MOE_ROUTER_TOPK_MAX_EXPERTS:
         return False
@@ -96,7 +96,7 @@ def _run_moe_router_topk(
     *,
     traced: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Validates inputs and executes fused b=1 MoE routing eagerly or via wrap_triton."""
+    """Validates inputs and executes fused small-M MoE routing eagerly or via wrap_triton."""
     require_cuda_triton(x, _single_kernel, _stage1_kernel, _stage2_kernel)
     if scoring_mode not in (0, 1, 2):
         raise ValueError(f"moe_router_topk: invalid scoring_mode {scoring_mode}")
@@ -105,9 +105,9 @@ def _run_moe_router_topk(
         x, weight, e_score_correction_bias, top_k, scoring_func, gate_temp, norm_topk_prob, routed_scaling_factor
     )
     rows = x.numel() // hidden_size
-    if rows != MOE_ROUTER_TOPK_EXACT_ROWS:
+    if rows < 1 or rows > MOE_ROUTER_TOPK_MAX_ROWS:
         raise ValueError(
-            f"moe_router_topk gpu_triton requires M == {MOE_ROUTER_TOPK_EXACT_ROWS}, got {rows}"
+            f"moe_router_topk gpu_triton requires 1 <= M <= {MOE_ROUTER_TOPK_MAX_ROWS}, got {rows}"
         )
     if num_experts > MOE_ROUTER_TOPK_MAX_EXPERTS:
         raise ValueError(
@@ -118,13 +118,13 @@ def _run_moe_router_topk(
             f"moe_router_topk gpu_triton supports top_k <= {MOE_ROUTER_TOPK_MAX_TOP_K}, got {top_k}"
         )
 
-    x1 = x.contiguous().reshape(hidden_size)
+    x2 = x.contiguous().reshape(rows, hidden_size)
     w2 = weight if weight.is_contiguous() else weight.contiguous()
     b1 = e_score_correction_bias if e_score_correction_bias.is_contiguous() else e_score_correction_bias.contiguous()
 
     out_shape = (*x.shape[:-1], top_k)
-    ids = torch.empty((top_k,), dtype=torch.int64, device=x.device)
-    weights = torch.empty((top_k,), dtype=torch.float32, device=x.device)
+    ids = torch.empty((rows, top_k), dtype=torch.int64, device=x.device)
+    weights = torch.empty((rows, top_k), dtype=torch.float32, device=x.device)
 
     block_e_full = next_pow2(num_experts, minimum=16)
     k_pad = next_pow2(top_k, minimum=16)
@@ -136,8 +136,8 @@ def _run_moe_router_topk(
         ):
             block_h = 256 if hidden_size >= 256 else next_pow2(hidden_size, minimum=16)
             kern: Any = wrap_triton(_single_kernel, traced=traced)
-            kern[(1,)](
-                x1,
+            kern[(rows,)](
+                x2,
                 w2,
                 b1,
                 ids,
@@ -157,10 +157,10 @@ def _run_moe_router_topk(
             )
         else:
             block_h, split_k, num_warps_s1 = _select_stage1_config(num_experts, hidden_size)
-            partials = torch.empty((split_k, num_experts), dtype=torch.float32, device=x.device)
+            partials = torch.empty((rows, split_k, num_experts), dtype=torch.float32, device=x.device)
             s1: Any = wrap_triton(_stage1_kernel, traced=traced)
-            s1[(num_experts, split_k)](
-                x1,
+            s1[(rows, num_experts, split_k)](
+                x2,
                 w2,
                 partials,
                 num_experts,
@@ -173,7 +173,7 @@ def _run_moe_router_topk(
             )
             s2: Any = wrap_triton(_stage2_kernel, traced=traced)
             num_warps_s2 = 2 if block_e_full <= 64 else 4
-            s2[(1,)](
+            s2[(rows,)](
                 partials,
                 b1,
                 ids,
@@ -219,8 +219,8 @@ def _moe_router_topk_triton_op(
 
 @variant(
     when=(
-        "fused Triton CUDA b=1 MoE gate projection, scoring, biased top-k selection, "
-        f"and scaling (M == {MOE_ROUTER_TOPK_EXACT_ROWS}, E <= {MOE_ROUTER_TOPK_MAX_EXPERTS}, "
+        "fused Triton CUDA small-M MoE gate projection, scoring, biased top-k selection, "
+        f"and scaling (1 <= M <= {MOE_ROUTER_TOPK_MAX_ROWS}, E <= {MOE_ROUTER_TOPK_MAX_EXPERTS}, "
         f"top_k <= {MOE_ROUTER_TOPK_MAX_TOP_K})"
     ),
     applies=_applies,
@@ -237,7 +237,7 @@ def gpu_triton(
     *,
     tk: Any = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Computes fused b=1 MoE gate projection, scoring, biased top-k selection, and scaling on CUDA."""
+    """Computes fused small-M MoE gate projection, scoring, biased top-k selection, and scaling on CUDA."""
     if scoring_func not in SCORING_FUNC_CODES:
         supported = ", ".join(sorted(SCORING_FUNC_CODES))
         raise ValueError(
