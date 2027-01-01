@@ -295,6 +295,15 @@ func rewriteDefineFunctionWithPagedKV(req *pb.DefineFunctionRequest, device stri
 			})
 		}
 	}
+	if kernelplan.NormalizeDeviceType(device) == "cuda" {
+		if prefetched, count := populateTPAllReducePrefetch(cur); count > 0 {
+			cur = prefetched
+			summary = append(summary, &pb.FunctionRewriteRuleInfo{
+				Rule:         tpAllReducePrefetchRuleName,
+				AppliedCount: uint32(count),
+			})
+		}
+	}
 	if hasWhileLoop(cur.GetOps()) {
 		if lowered, lowerSummary := lowerWhileLoopsForDevice(cur, device); len(lowerSummary) > 0 {
 			cur = lowered
