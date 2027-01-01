@@ -199,6 +199,21 @@ func TestLatencyCostModel_OnlineCalibrationAndBounds(t *testing.T) {
 	if model.Stats().ObservationCount != beforeCount {
 		t.Fatalf("invalid measurements mutated ObservationCount: got %d, want %d", model.Stats().ObservationCount, beforeCount)
 	}
+	// Non-finite ComputeTimeUs must not propagate NaN or Inf into Predict.
+	basePred := model.Predict(CostFeatures{KernelCount: 2})
+	for _, badCompute := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -10} {
+		got := model.Predict(CostFeatures{ComputeTimeUs: badCompute, KernelCount: 2})
+		if math.IsNaN(got) || math.IsInf(got, 0) || got != basePred {
+			t.Fatalf("Predict(ComputeTimeUs=%v) = %v, want %v", badCompute, got, basePred)
+		}
+	}
+	// Overflowing step in Observe must leave absent feature parameters unchanged.
+	overflowModel := NewLatencyCostModel(hw)
+	beforeOverflow := overflowModel.Stats().Params
+	overflowModel.Observe(CostFeatures{HBMBytes: 10}, 1e305)
+	if after := overflowModel.Stats().Params; after != beforeOverflow {
+		t.Fatalf("overflowing Observe mutated params: got %+v, want %+v", after, beforeOverflow)
+	}
 	for range 40 {
 		model.Observe(samples[2], 1e9)
 		model.Observe(samples[3], 1e-4)

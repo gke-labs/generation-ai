@@ -249,13 +249,19 @@ func (m *LatencyCostModel) Observe(features CostFeatures, measuredUs float64) {
 	cAG := float64(max(features.AllGatherCount, 0)) * p.AllGatherUs
 	cOverlap := -float64(max(features.OverlapCount, 0)) * sOverlap
 	denom := cMem*cMem + cKernel*cKernel + cAR*cAR + cAG*cAG + cOverlap*cOverlap
-	if denom <= 1e-12 {
+	if denom <= 1e-12 || math.IsNaN(denom) || math.IsInf(denom, 0) {
 		return
 	}
 	// Precondition each parameter by its current latency contribution so features
 	// with disparate scales converge together without destabilizing.
 	step := costModelLearnRate * (measuredUs - predUs) / denom
+	if math.IsNaN(step) || math.IsInf(step, 0) {
+		return
+	}
 	rel := func(c float64) float64 {
+		if c == 0 {
+			return 0
+		}
 		return clampFloat(step*c, -costModelMaxRelativeStep, costModelMaxRelativeStep)
 	}
 	if cMem > 0 {
@@ -330,11 +336,14 @@ func (c *CostModelCalibrator) Stats(hardwareKey string) (CostModelStats, bool) {
 }
 
 func predictLatencyUs(f CostFeatures, p CostModelParams) float64 {
-	var memUs float64
+	var memUs, computeUs float64
 	if f.HBMBytes > 0 && p.EffectiveHBMGBps > 0 {
 		memUs = float64(f.HBMBytes) / (p.EffectiveHBMGBps * 1e3)
 	}
-	baseUs := max(memUs, max(f.ComputeTimeUs, 0))
+	if isFiniteNonNeg(f.ComputeTimeUs) {
+		computeUs = f.ComputeTimeUs
+	}
+	baseUs := max(memUs, computeUs)
 	overheadUs := float64(max(f.KernelCount, 0))*p.KernelGapUs +
 		float64(max(f.AllReduceCount, 0))*p.AllReduceUs +
 		float64(max(f.AllGatherCount, 0))*p.AllGatherUs -
