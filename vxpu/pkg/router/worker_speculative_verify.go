@@ -163,6 +163,12 @@ func synthesizeVerifyBody(
 	)
 	numVerifyInputs := nextSlot
 
+	type posSliceKey struct {
+		slot uint32
+		dim  int64
+	}
+	posStartSlots := make(map[posSliceKey]uint32)
+
 	var outOps []*pb.FunctionOp
 	for opIdx, op := range idx.ops {
 		if !fwdOps[opIdx] {
@@ -173,7 +179,39 @@ func synthesizeVerifyBody(
 		for k := range cnt {
 			origOutMetas[k] = idx.meta[idx.opStarts[opIdx]+k]
 		}
-		newOp, outSyms, ok := widenOpForVerify(op, slotMap, symShapes, idx.meta, origOutMetas, batchSize, verifyWidth)
+		var (
+			newOp   *pb.FunctionOp
+			outSyms []symShape
+			ok      bool
+		)
+		if op.GetOp() == csa2DecodeAttentionWorkerOp {
+			newOp, outSyms, ok = widenCSA2DecodeAttentionOp(
+				op, slotMap, symShapes, idx.meta, batchSize, verifyWidth,
+				func(mappedPos uint32, sliceDim int64, slicedShape []int64, dtype string) uint32 {
+					key := posSliceKey{slot: mappedPos, dim: sliceDim}
+					if s, exists := posStartSlots[key]; exists {
+						return s
+					}
+					s := nextSlot
+					outOps = append(outOps, &pb.FunctionOp{
+						Op: "aten.slice.Tensor",
+						Args: []*pb.OpArg{
+							opSlotArg(mappedPos),
+							intOpArg(sliceDim),
+							intOpArg(0),
+							intOpArg(1),
+							intOpArg(1),
+						},
+					})
+					slotMeta = append(slotMeta, &pb.SlotMeta{Shape: slicedShape, Dtype: dtype})
+					nextSlot++
+					posStartSlots[key] = s
+					return s
+				},
+			)
+		} else {
+			newOp, outSyms, ok = widenOpForVerify(op, slotMap, symShapes, idx.meta, origOutMetas, batchSize, verifyWidth)
+		}
 		if !ok {
 			return nil, nil, false
 		}
@@ -1018,6 +1056,96 @@ func widenAttentionOrKVOp(op, remapped *pb.FunctionOp, symShapes map[uint32]symS
 	}
 }
 
+func widenCSA2DecodeAttentionOp(
+	op *pb.FunctionOp,
+	slotMap map[uint32]uint32,
+	symShapes map[uint32]symShape,
+	origMeta []*pb.SlotMeta,
+	batchSize, verifyWidth int64,
+	emitStartPos func(mappedPos uint32, sliceDim int64, slicedShape []int64, dtype string) uint32,
+) (*pb.FunctionOp, []symShape, bool) {
+	remapped, ok := remapFunctionOp(op, slotMap)
+	if !ok {
+		return nil, nil, false
+	}
+	b, ok := bindOp(op, csa2DecodeAttentionWorkerOp, 0,
+		"q", "k", "kv_norm_weight", "cos", "sin", "kv_cache", "cache_pos", "attn_sink", "scale", "window_size", "eps")
+	if !ok {
+		return nil, nil, false
+	}
+	syms, ok := argSymShapes(b, 8, symShapes)
+	if !ok {
+		return nil, nil, false
+	}
+	qSym, kSym, kwSym, cosSym, sinSym, kvSym, posSym, sinkSym := syms[0], syms[1], syms[2], syms[3], syms[4], syms[5], syms[6], syms[7]
+	if len(qSym) != 4 || qSym[0] != (symDim{symConst, batchSize}) || qSym[1].kind != symM || qSym[2].kind != symConst || qSym[3].kind != symConst ||
+		len(kSym) != 3 || kSym[0] != qSym[0] || kSym[1].kind != symM || kSym[2] != qSym[3] ||
+		len(kwSym) != 1 || kwSym[0] != qSym[3] ||
+		len(kvSym) != 3 || kvSym.hasDynamic() || kvSym[0] != qSym[0] || kvSym[1].val < verifyWidth || kvSym[2] != qSym[3] ||
+		len(sinkSym) != 1 || sinkSym[0] != qSym[2] {
+		return nil, nil, false
+	}
+
+	if !slices.Equal(cosSym, sinSym) || (len(cosSym) != 2 && len(cosSym) != 3) {
+		return nil, nil, false
+	}
+	if len(cosSym) == 3 && (cosSym[0].kind != symConst || (cosSym[0].val != 1 && cosSym[0].val != batchSize)) {
+		return nil, nil, false
+	}
+	halfRopeDim := cosSym[len(cosSym)-1]
+	if halfRopeDim.kind != symConst || halfRopeDim.val <= 0 || 2*halfRopeDim.val > qSym[3].val {
+		return nil, nil, false
+	}
+	seqDim := cosSym[len(cosSym)-2]
+	// Pre-sliced cos and sin widen along the sequence dimension to S_q = verifyWidth.
+	// Static RoPE tables stay strictly longer than verifyWidth so the kernel does
+	// not misclassify them as pre-sliced.
+	cosValid := seqDim.kind == symM || (seqDim.kind == symConst && seqDim.val > verifyWidth)
+	if !cosValid {
+		return nil, nil, false
+	}
+
+	var posSliceDim int64
+	var posSlicedShape []int64
+	switch {
+	case len(posSym) == 1 && posSym[0].kind == symM:
+		posSliceDim, posSlicedShape = 0, []int64{1}
+	case len(posSym) == 2 && posSym[0] == (symDim{symConst, 1}) && posSym[1].kind == symM:
+		posSliceDim, posSlicedShape = 1, []int64{1, 1}
+	case len(posSym) == 2 && posSym[0].kind == symM && posSym[1] == (symDim{symConst, 1}):
+		posSliceDim, posSlicedShape = 0, []int64{1, 1}
+	default:
+		return nil, nil, false
+	}
+	origPosSlot, ok := argSlot(b[6])
+	if !ok {
+		return nil, nil, false
+	}
+	mappedPosSlot, ok := slotMap[origPosSlot]
+	if !ok {
+		return nil, nil, false
+	}
+	startPosSlot := emitStartPos(mappedPosSlot, posSliceDim, posSlicedShape, origMeta[origPosSlot].GetDtype())
+	if !setCSA2CachePosArg(remapped, startPosSlot) {
+		return nil, nil, false
+	}
+	return remapped, []symShape{slices.Clone(qSym)}, true
+}
+
+func setCSA2CachePosArg(op *pb.FunctionOp, slot uint32) bool {
+	if len(op.Args) > 6 {
+		op.Args[6] = opSlotArg(slot)
+		return true
+	}
+	for _, kw := range op.Kwargs {
+		if kw.GetName() == "cache_pos" {
+			kw.Value = opSlotArg(slot)
+			return true
+		}
+	}
+	return false
+}
+
 func verifySDPAMaskSymShape(maskSym, qSym, kSym symShape) bool {
 	if len(maskSym) < 2 || len(maskSym) > 4 || len(kSym) != 4 {
 		return false
@@ -1399,6 +1527,10 @@ func inferWidenedViewShape(inSym symShape, outConcrete []int64, batchSize int64)
 			p *= d
 		}
 		return p
+	}
+	// Preserve 1D [M] when a single-token [1] view is a no-op.
+	if len(inSym) == 1 && inSym[0].kind == symM && len(outConcrete) == 1 && outConcrete[0] == 1 {
+		return symShape{{symM, 1}}
 	}
 	// Flatten [B, M, rest...] -> [B*M, prod(rest)] before mm/addmm.
 	if len(inSym) >= 3 && inSym[0] == (symDim{symConst, batchSize}) && inSym[1].kind == symM &&

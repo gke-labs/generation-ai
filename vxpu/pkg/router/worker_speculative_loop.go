@@ -310,7 +310,7 @@ func planSpeculativeWhileLoop(
 	if !ok {
 		return nil, false
 	}
-	kvWriteOps, maxCacheLen, hasGQA, ok := verifyBodySideEffects(roles, pos1dSlot, carriedKVSlots, samplingOps, maxCacheLen, idx)
+	kvWriteOps, maxCacheLen, minCosTableLen, hasGQA, ok := verifyBodySideEffects(roles, pos1dSlot, numCarried, carriedKVSlots, samplingOps, maxCacheLen, idx)
 	if !ok {
 		return nil, false
 	}
@@ -327,7 +327,7 @@ func planSpeculativeWhileLoop(
 		return nil, false
 	}
 
-	maxDepth := chooseMaxDraftDepth(roles.batchSize, condInfo.maxSteps, maxCacheLen, hasGQA)
+	maxDepth := chooseMaxDraftDepth(roles.batchSize, condInfo.maxSteps, maxCacheLen, minCosTableLen, hasGQA)
 	if maxDepth < 1 {
 		return nil, false
 	}
@@ -495,13 +495,15 @@ func identifyCarriedKVCaches(
 func verifyBodySideEffects(
 	r loopCarriedRoles,
 	pos1dSlot uint32,
+	numCarried int,
 	carriedKVSlots map[uint32]bool,
 	samplingOps map[int]bool,
 	maxCacheLen int64,
 	idx *bodySlotIndex,
-) (map[int]bool, int64, bool, bool) {
+) (map[int]bool, int64, int64, bool, bool) {
 	kvWriteOps := make(map[int]bool)
 	var causalAttnCount int
+	var minCosTableLen int64
 	var hasGQA bool
 	for opIdx, op := range idx.ops {
 		name := op.GetOp()
@@ -512,31 +514,46 @@ func verifyBodySideEffects(
 		case "aten.index_copy_.default":
 			kvSlot, ok := matchAnyKVIndexCopy(op, pos1dSlot, r.batchSize, idx)
 			if !ok {
-				return nil, 0, false, false
+				return nil, 0, 0, false, false
 			}
 			if sMax := idx.meta[kvSlot].GetShape()[2]; maxCacheLen == 0 {
 				maxCacheLen = sMax
 			} else if maxCacheLen != sMax {
-				return nil, 0, false, false
+				return nil, 0, 0, false, false
 			}
 			kvWriteOps[opIdx] = true
 		case "aten.index_copy.default":
 			if kvSlot, ok := matchAnyKVIndexCopy(op, pos1dSlot, r.batchSize, idx); ok && carriedKVSlots[kvSlot] {
 				kvWriteOps[opIdx] = true
 			} else if opIdx != r.outTokensOpIdx && !pureOps[name] {
-				return nil, 0, false, false
+				return nil, 0, 0, false, false
 			}
 		case "aten.scaled_dot_product_attention.default":
 			if !verifyCausalSDPA(op, idx.opStarts[opIdx], pos1dSlot, maxCacheLen, idx) {
-				return nil, 0, false, false
+				return nil, 0, 0, false, false
 			}
 			causalAttnCount++
 		case "vxpu.gqa_attention.default":
 			if !verifyGQAAttention(op, pos1dSlot, maxCacheLen, idx) {
-				return nil, 0, false, false
+				return nil, 0, 0, false, false
 			}
 			causalAttnCount++
 			hasGQA = true
+		case csa2DecodeAttentionWorkerOp:
+			kvSlot, cosTableLen, ok := verifyCSA2DecodeAttention(op, idx.opStarts[opIdx], pos1dSlot, r.batchSize, maxCacheLen, numCarried, idx)
+			if !ok {
+				return nil, 0, 0, false, false
+			}
+			if sMax := idx.meta[kvSlot].GetShape()[1]; maxCacheLen == 0 {
+				maxCacheLen = sMax
+			} else if maxCacheLen != sMax {
+				return nil, 0, 0, false, false
+			}
+			if cosTableLen > 1 && (minCosTableLen == 0 || cosTableLen < minCosTableLen) {
+				minCosTableLen = cosTableLen
+			}
+			kvWriteOps[opIdx] = true
+			causalAttnCount++
 		default:
 			if pureOps[name] || name == "aten.clone.default" || name == "aten.contiguous.default" || name == TPAllReduceSumOp {
 				continue
@@ -544,16 +561,16 @@ func verifyBodySideEffects(
 			if samplingOps[opIdx] && name == "aten.rand_like.default" {
 				continue
 			}
-			return nil, 0, false, false
+			return nil, 0, 0, false, false
 		}
 	}
 	if len(kvWriteOps) == 0 || causalAttnCount == 0 || maxCacheLen < 2 {
-		return nil, 0, false, false
+		return nil, 0, 0, false, false
 	}
-	return kvWriteOps, maxCacheLen, hasGQA, true
+	return kvWriteOps, maxCacheLen, minCosTableLen, hasGQA, true
 }
 
-func chooseMaxDraftDepth(batchSize, maxSteps, maxCacheLen int64, hasGQAAttention bool) int32 {
+func chooseMaxDraftDepth(batchSize, maxSteps, maxCacheLen, minCosTableLen int64, hasGQAAttention bool) int32 {
 	if batchSize < 1 || batchSize > maxSpeculativeBatchSize {
 		return 0
 	}
@@ -568,6 +585,11 @@ func chooseMaxDraftDepth(batchSize, maxSteps, maxCacheLen int64, hasGQAAttention
 		maxWidth = min(maxWidth, gqaAttentionMaxRows/batchSize)
 	}
 	maxWidth = min(maxWidth, min(maxSteps, maxCacheLen))
+	// Keep static RoPE tables strictly longer than verifyWidth so the kernel
+	// does not treat cos.shape[-2] == S_q as pre-sliced per-token RoPE.
+	if minCosTableLen > 0 {
+		maxWidth = min(maxWidth, minCosTableLen-1)
+	}
 	if maxWidth < 2 {
 		return 0
 	}
@@ -1507,6 +1529,96 @@ func verifyGQAAttention(op *pb.FunctionOp, pos1dSlot uint32, maxCacheLen int64, 
 	}
 	km := idx.meta[kSlot]
 	return km != nil && len(km.GetShape()) == 4 && (maxCacheLen == 0 || km.GetShape()[2] == maxCacheLen)
+}
+
+func verifyCSA2DecodeAttention(
+	op *pb.FunctionOp,
+	outSlot, pos1dSlot uint32,
+	batchSize, maxCacheLen int64,
+	numCarried int,
+	idx *bodySlotIndex,
+) (uint32, int64, bool) {
+	b, ok := bindOp(op, csa2DecodeAttentionWorkerOp, 0,
+		"q", "k", "kv_norm_weight", "cos", "sin", "kv_cache", "cache_pos", "attn_sink", "scale", "window_size", "eps")
+	if !ok {
+		return 0, 0, false
+	}
+	var slots [8]uint32
+	var metas [8]*pb.SlotMeta
+	for i := range 8 {
+		s, okS := argSlot(b[i])
+		if !okS || int(s) >= len(idx.meta) || idx.meta[s] == nil {
+			return 0, 0, false
+		}
+		slots[i], metas[i] = s, idx.meta[s]
+	}
+	qM, kM, kwM, cosM, sinM, kvM, posM, sinkM := metas[0], metas[1], metas[2], metas[3], metas[4], metas[5], metas[6], metas[7]
+	kvSlot, posSlot := slots[5], slots[6]
+
+	scale, okSc := argFiniteFloat(b[8])
+	winSize, okW := argInt(b[9])
+	if !okSc || scale <= 0 || !okW || winSize <= 0 {
+		return 0, 0, false
+	}
+	if b[10] != nil && !isNoneArg(b[10]) {
+		if eps, okE := argFiniteFloat(b[10]); !okE || eps < 0 {
+			return 0, 0, false
+		}
+	}
+
+	qs, ks, kws, sinks := qM.GetShape(), kM.GetShape(), kwM.GetShape(), sinkM.GetShape()
+	outM := idx.meta[outSlot]
+	if outM == nil || !slices.Equal(outM.GetShape(), qs) || canonicalDtype(outM.GetDtype()) != canonicalDtype(qM.GetDtype()) ||
+		len(qs) != 4 || qs[0] != batchSize || qs[1] != 1 || qs[2] < 1 || qs[3] < 1 ||
+		len(ks) != 3 || ks[0] != batchSize || ks[1] != 1 || ks[2] != qs[3] ||
+		len(kws) != 1 || kws[0] != qs[3] ||
+		len(sinks) != 1 || sinks[0] != qs[2] {
+		return 0, 0, false
+	}
+	headDim := qs[3]
+	for _, m := range []*pb.SlotMeta{qM, kM, kwM, cosM, sinM, kvM, sinkM} {
+		if !fusedAddRMSNormDtypes[canonicalDtype(m.GetDtype())] {
+			return 0, 0, false
+		}
+	}
+
+	// Require an invariant 3D kv_cache buffer that only this op mutates.
+	// Subsequent decode steps then overwrite any rejected speculative tail cleanly.
+	kvs := kvM.GetShape()
+	if int(kvSlot) < numCarried || int(kvSlot) >= idx.numInputs || len(idx.uses[kvSlot]) != 1 ||
+		len(kvs) != 3 || kvs[0] != batchSize || kvs[1] < 2 || kvs[2] != headDim ||
+		(maxCacheLen != 0 && kvs[1] != maxCacheLen) {
+		return 0, 0, false
+	}
+	for i, s := range slots {
+		if i != 5 && s == kvSlot {
+			return 0, 0, false
+		}
+	}
+
+	posShape := posM.GetShape()
+	posValidShape := (len(posShape) == 1 && posShape[0] == 1) ||
+		(len(posShape) == 2 && posShape[0] == 1 && posShape[1] == 1)
+	if !isIntDtype(posM.GetDtype()) || !posValidShape || !tracesToSlotThroughShapes(posSlot, pos1dSlot, idx) {
+		return 0, 0, false
+	}
+
+	// Accept 2D [T, half_rope] or 3D [1|B, T, half_rope] cos and sin tensors.
+	// T == 1 represents pre-sliced per-step RoPE, and T > 1 represents a static table indexed at pos + i.
+	cosShape := cosM.GetShape()
+	if canonicalDtype(cosM.GetDtype()) != canonicalDtype(sinM.GetDtype()) ||
+		!slices.Equal(cosShape, sinM.GetShape()) || (len(cosShape) != 2 && len(cosShape) != 3) {
+		return 0, 0, false
+	}
+	if len(cosShape) == 3 && cosShape[0] != 1 && cosShape[0] != batchSize {
+		return 0, 0, false
+	}
+	halfRope := cosShape[len(cosShape)-1]
+	cosTableLen := cosShape[len(cosShape)-2]
+	if halfRope <= 0 || 2*halfRope > headDim || cosTableLen < 1 {
+		return 0, 0, false
+	}
+	return kvSlot, cosTableLen, true
 }
 
 func collectForwardSlice(
