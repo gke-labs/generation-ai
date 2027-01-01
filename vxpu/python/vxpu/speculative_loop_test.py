@@ -66,6 +66,43 @@ class SpeculativeLoopTest(unittest.TestCase):
         hist_recent = [1, 2, 10, 11, 1, 2, 20, 21, 1, 2]
         self.assertEqual(speculative_loop.propose_ngram_drafts(hist_recent, 2, 4), [20, 21])
 
+    def test_propose_ngram_drafts_repeated_and_periodic_spans(self) -> None:
+        # Repeated single-token spans draft full max_drafts tokens instead of 1.
+        self.assertEqual(speculative_loop.propose_ngram_drafts([7, 7], 3, 4), [7, 7, 7])
+        self.assertEqual(speculative_loop.propose_ngram_drafts([7, 7, 7, 7, 7], 3, 4), [7, 7, 7])
+        self.assertEqual(
+            speculative_loop.propose_ngram_drafts([1, 2, 7, 7, 7, 7, 7, 7, 7, 7], 3, 4),
+            [7, 7, 7],
+        )
+
+        # Periodic multi-token spans repeat the period up to max_drafts.
+        self.assertEqual(speculative_loop.propose_ngram_drafts([1, 2, 1, 2], 3, 4), [1, 2, 1])
+        self.assertEqual(
+            speculative_loop.propose_ngram_drafts([1, 2, 1, 2, 1, 2], 3, 4), [1, 2, 1]
+        )
+        self.assertEqual(
+            speculative_loop.propose_ngram_drafts([9, 1, 2, 3, 1, 2, 3, 1], 4, 4),
+            [2, 3, 1, 2],
+        )
+
+        # Non-periodic short match prefers an earlier full max_drafts match at the same order,
+        # and falls back to the longest available continuation without periodic extension.
+        self.assertEqual(
+            speculative_loop.propose_ngram_drafts([10, 20, 30, 40, 10, 50, 10], 3, 4),
+            [20, 30, 40],
+        )
+        self.assertEqual(speculative_loop.propose_ngram_drafts([5, 1, 6, 1], 3, 4), [6, 1])
+
+        # Exact longer suffix still predicts the recorded exit token until the repeat exceeds it.
+        self.assertEqual(
+            speculative_loop.propose_ngram_drafts([7, 7, 7, 7, 9, 7, 7, 7, 7], 3, 4),
+            [9, 7, 7],
+        )
+        self.assertEqual(
+            speculative_loop.propose_ngram_drafts([7, 7, 7, 7, 9, 7, 7, 7, 7, 7], 3, 4),
+            [7, 7, 7],
+        )
+
     def test_exact_acceptance_early_eos_and_rejection_rewind(self) -> None:
         # Target sequence for row 0 at positions 4..11: [7, 8, 9, 10, 2, 99, 99, 99] (EOS=2).
         # Prompt [7, 8, 9, 5] seeds history so after first_tok=7, n-gram proposes [8, 9, 5]:

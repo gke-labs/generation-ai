@@ -308,5 +308,5 @@ func TestRewriteDefineFunction_HCMixesSideStream_SpeculativeWhileLoop(t *testing
 		}
 	}
 	checkSub("body", got.GetOps()[wlIdx].GetWhileLoop().GetBody(), 1)
-	checkSub("verify_body", firstSpeculativePlan(got.GetOps()).GetVerifyBody(), 5)
+	checkSub("verify_body", firstSpeculativePlan(got.GetOps()).GetVerifyBody(), 4)
 }

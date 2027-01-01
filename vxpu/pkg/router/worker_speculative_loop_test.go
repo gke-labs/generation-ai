@@ -292,8 +292,8 @@ func TestSpeculativeWhileLoop_RecognizesAndSynthesizesVerifyBody(t *testing.T) {
 		if plan == nil {
 			t.Fatalf("expected WhileLoopSpeculationPlan, summary=%v", summary)
 		}
-		if plan.GetMaxDraftDepth() != 4 || plan.GetInitialDraftDepth() != 3 {
-			t.Fatalf("depths = (%d, %d), want (4, 3)", plan.GetMaxDraftDepth(), plan.GetInitialDraftDepth())
+		if plan.GetMaxDraftDepth() != 3 || plan.GetInitialDraftDepth() != 3 {
+			t.Fatalf("depths = (%d, %d), want (3, 3)", plan.GetMaxDraftDepth(), plan.GetInitialDraftDepth())
 		}
 		if !plan.GetHasPromptSlot() || plan.GetPromptOuterSlot() != 0 {
 			t.Fatalf("prompt slot = (%v, %d), want (true, 0)", plan.GetHasPromptSlot(), plan.GetPromptOuterSlot())
@@ -309,16 +309,16 @@ func TestSpeculativeWhileLoop_RecognizesAndSynthesizesVerifyBody(t *testing.T) {
 		if vb == nil || len(vb.GetOutputSlots()) != 1 {
 			t.Fatalf("unexpected verify_body outputs: %v", vb.GetOutputSlots())
 		}
-		// Verify input 0 is [1, 5], input 1 is [5], and output 0 is [1, 5] int64.
-		if got := vb.GetSlotMeta()[0].GetShape(); len(got) != 2 || got[0] != 1 || got[1] != 5 {
-			t.Fatalf("verify input 0 shape = %v, want [1 5]", got)
+		// Verify input 0 is [1, 4], input 1 is [4], and output 0 is [1, 4] int64.
+		if got := vb.GetSlotMeta()[0].GetShape(); len(got) != 2 || got[0] != 1 || got[1] != 4 {
+			t.Fatalf("verify input 0 shape = %v, want [1 4]", got)
 		}
-		if got := vb.GetSlotMeta()[1].GetShape(); len(got) != 1 || got[0] != 5 {
-			t.Fatalf("verify input 1 shape = %v, want [5]", got)
+		if got := vb.GetSlotMeta()[1].GetShape(); len(got) != 1 || got[0] != 4 {
+			t.Fatalf("verify input 1 shape = %v, want [4]", got)
 		}
 		outMeta := vb.GetSlotMeta()[vb.GetOutputSlots()[0]]
-		if got := outMeta.GetShape(); len(got) != 2 || got[0] != 1 || got[1] != 5 || outMeta.GetDtype() != "int64" {
-			t.Fatalf("verify output 0 meta = %v, want [1 5] int64", outMeta)
+		if got := outMeta.GetShape(); len(got) != 2 || got[0] != 1 || got[1] != 4 || outMeta.GetDtype() != "int64" {
+			t.Fatalf("verify output 0 meta = %v, want [1 4] int64", outMeta)
 		}
 	})
 
@@ -368,7 +368,7 @@ func TestSpeculativeWhileLoop_RecognizesAndSynthesizesVerifyBody(t *testing.T) {
 			maxCacheLen int64
 			wantWidth   int64
 		}{
-			{"batch1_constant_pad_nd_cuda", "cuda:0", 1, 11, 32, 5},
+			{"batch1_constant_pad_nd_cuda", "cuda:0", 1, 11, 32, 4},
 			{"batch2_alias_exact_len_cpu", "cpu", 2, 11, 11, 4},
 		}
 		for _, tc := range cases {
@@ -983,30 +983,30 @@ func TestSpeculativeWhileLoop_TPFP8MoEHC(t *testing.T) {
 		if plan == nil {
 			t.Fatalf("expected speculative plan for TP=4 FP8/MoE/HC graph with distributed argmax, summary=%v", summary)
 		}
-		if plan.GetMaxDraftDepth() != 4 {
-			t.Fatalf("max_draft_depth = %d, want 4", plan.GetMaxDraftDepth())
+		if plan.GetMaxDraftDepth() != 3 {
+			t.Fatalf("max_draft_depth = %d, want 3", plan.GetMaxDraftDepth())
 		}
 		vb := plan.GetVerifyBody()
 		outMeta := vb.GetSlotMeta()[vb.GetOutputSlots()[0]]
-		if !slices.Equal(outMeta.GetShape(), []int64{1, 5}) || outMeta.GetDtype() != "int64" {
-			t.Fatalf("verify output 0 meta = %v, want [1 5] int64", outMeta)
+		if !slices.Equal(outMeta.GetShape(), []int64{1, 4}) || outMeta.GetDtype() != "int64" {
+			t.Fatalf("verify output 0 meta = %v, want [1 4] int64", outMeta)
 		}
 		verifyOpShapes(t, vb, map[string][][]int64{
-			hcMixesWorkerOp:                     {{1, 5, 4}, {1, 5, 4}, {1, 5, 4, 4}},
-			hcPreRMSNormWorkerOp:                {{1, 5, 64}},
-			fp8BlockLinearWorkerOp:              {{1, 5, 64}, {1, 5, 64}},
-			bf16MatvecWorkerOp:                  {{2, 5, 32}, {1, 5, 16}},
-			tpAllReduceHCPostPreRMSNormWorkerOp: {{1, 5, 4, 64}, {1, 5, 64}},
-			TPAllReduceSumOp:                    {{5, 64}},
-			moeRouterTopKWorkerOp:               {{5, 2}, {5, 2}},
-			fp4IndexedMatvecSwiGLUWorkerOp:      {{5, 2, 32}},
-			fp4IndexedMatvecWeightedSumWorkerOp: {{5, 64}},
-			hcPostResidualWorkerOp:              {{1, 5, 4, 64}},
-			// Distributed TP argmax gathers [1, 5, 4] max values and indices across 4 ranks instead of [1, 5, 64].
-			"aten.max.dim":        {{1, 5, 1}, {1, 5, 1}},
-			TPAllGatherOp:         {{1, 5, 4}, {1, 5, 4}},
-			"aten.argmax.default": {{1, 5, 1}},
-			"aten.gather.default": {{1, 5, 1}},
+			hcMixesWorkerOp:                     {{1, 4, 4}, {1, 4, 4}, {1, 4, 4, 4}},
+			hcPreRMSNormWorkerOp:                {{1, 4, 64}},
+			fp8BlockLinearWorkerOp:              {{1, 4, 64}, {1, 4, 64}},
+			bf16MatvecWorkerOp:                  {{2, 4, 32}, {1, 4, 16}},
+			tpAllReduceHCPostPreRMSNormWorkerOp: {{1, 4, 4, 64}, {1, 4, 64}},
+			TPAllReduceSumOp:                    {{4, 64}},
+			moeRouterTopKWorkerOp:               {{4, 2}, {4, 2}},
+			fp4IndexedMatvecSwiGLUWorkerOp:      {{4, 2, 32}},
+			fp4IndexedMatvecWeightedSumWorkerOp: {{4, 64}},
+			hcPostResidualWorkerOp:              {{1, 4, 4, 64}},
+			// Distributed TP argmax gathers [1, 4, 4] max values and indices across 4 ranks instead of [1, 4, 64].
+			"aten.max.dim":        {{1, 4, 1}, {1, 4, 1}},
+			TPAllGatherOp:         {{1, 4, 4}, {1, 4, 4}},
+			"aten.argmax.default": {{1, 4, 1}},
+			"aten.gather.default": {{1, 4, 1}},
 		})
 		var sawRankMul bool
 		for _, op := range vb.GetOps() {
@@ -1033,14 +1033,14 @@ func TestSpeculativeWhileLoop_TPFP8MoEHC(t *testing.T) {
 		}
 		vb := plan.GetVerifyBody()
 		outMeta := vb.GetSlotMeta()[vb.GetOutputSlots()[0]]
-		if !slices.Equal(outMeta.GetShape(), []int64{1, 5}) || outMeta.GetDtype() != "int64" {
-			t.Fatalf("verify output 0 meta = %v, want [1 5] int64", outMeta)
+		if !slices.Equal(outMeta.GetShape(), []int64{1, 4}) || outMeta.GetDtype() != "int64" {
+			t.Fatalf("verify output 0 meta = %v, want [1 4] int64", outMeta)
 		}
 		verifyOpShapes(t, vb, map[string][][]int64{
-			tpAllReduceHCPostPreRMSNormWorkerOp: {{1, 5, 4, 64}, {1, 5, 64}},
-			TPAllReduceSumOp:                    {{5, 64}},
-			TPAllGatherOp:                       {{1, 5, 64}},
-			"aten.argmax.default":               {{1, 5}},
+			tpAllReduceHCPostPreRMSNormWorkerOp: {{1, 4, 4, 64}, {1, 4, 64}},
+			TPAllReduceSumOp:                    {{4, 64}},
+			TPAllGatherOp:                       {{1, 4, 64}},
+			"aten.argmax.default":               {{1, 4}},
 		})
 	})
 }
@@ -1498,19 +1498,19 @@ func TestSpeculativeWhileLoop_DeepSeekV41CSA2TP4(t *testing.T) {
 		if plan == nil {
 			t.Fatalf("expected speculative plan for DeepSeek-V4.1 TP=4 CSA2 loop, summary=%v", summary)
 		}
-		if plan.GetMaxDraftDepth() != 4 || plan.GetMaxCacheLen() != 32 {
-			t.Fatalf("plan depth=%d cache_len=%d, want 4, 32", plan.GetMaxDraftDepth(), plan.GetMaxCacheLen())
+		if plan.GetMaxDraftDepth() != 3 || plan.GetMaxCacheLen() != 32 {
+			t.Fatalf("plan depth=%d cache_len=%d, want 3, 32", plan.GetMaxDraftDepth(), plan.GetMaxCacheLen())
 		}
 		if len(plan.GetVerifyCarriedIndices()) != 0 {
 			t.Fatalf("expected no carried KV caches for invariant CSA2 buffers, got %v", plan.GetVerifyCarriedIndices())
 		}
 		vb := plan.GetVerifyBody()
-		if outMeta := vb.GetSlotMeta()[vb.GetOutputSlots()[0]]; !slices.Equal(outMeta.GetShape(), []int64{1, 5}) || outMeta.GetDtype() != "int64" {
-			t.Fatalf("verify output 0 meta = %v, want [1 5] int64", outMeta)
+		if outMeta := vb.GetSlotMeta()[vb.GetOutputSlots()[0]]; !slices.Equal(outMeta.GetShape(), []int64{1, 4}) || outMeta.GetDtype() != "int64" {
+			t.Fatalf("verify output 0 meta = %v, want [1 4] int64", outMeta)
 		}
-		inspectCSA2Verify(t, vb, 2, []int64{1, 5, 2, 32}, []int64{32, 8}, []int64{1})
+		inspectCSA2Verify(t, vb, 2, []int64{1, 4, 2, 32}, []int64{32, 8}, []int64{1})
 
-		// Verify all DeepSeek-V4.1 FP8/MoE/HC/TP ops widened cleanly to M=5.
+		// Verify all DeepSeek-V4.1 FP8/MoE/HC/TP ops widened cleanly to M=4.
 		gotCounts := make(map[string]int)
 		cur := vb.GetNumInputs()
 		for _, op := range vb.GetOps() {
@@ -1540,7 +1540,7 @@ func TestSpeculativeWhileLoop_DeepSeekV41CSA2TP4(t *testing.T) {
 		if plan == nil {
 			t.Fatalf("expected speculative plan with pre-sliced RoPE and 2D cache_pos, summary=%v", summary)
 		}
-		inspectCSA2Verify(t, plan.GetVerifyBody(), 2, []int64{1, 5, 2, 32}, []int64{1, 5, 8}, []int64{1, 1})
+		inspectCSA2Verify(t, plan.GetVerifyBody(), 2, []int64{1, 4, 2, 32}, []int64{1, 4, 8}, []int64{1, 1})
 	})
 
 	t.Run("cuda_short_rope_table_caps_draft_depth", func(t *testing.T) {
@@ -1564,10 +1564,10 @@ func TestSpeculativeWhileLoop_DeepSeekV41CSA2TP4(t *testing.T) {
 		if plan == nil {
 			t.Fatalf("expected CPU speculative plan for CSA2 decode loop, summary=%v", summary)
 		}
-		if plan.GetMaxDraftDepth() != 4 {
-			t.Fatalf("max_draft_depth = %d, want 4", plan.GetMaxDraftDepth())
+		if plan.GetMaxDraftDepth() != 3 {
+			t.Fatalf("max_draft_depth = %d, want 3", plan.GetMaxDraftDepth())
 		}
-		inspectCSA2Verify(t, plan.GetVerifyBody(), 1, []int64{1, 5, 2, 32}, []int64{32, 8}, []int64{1})
+		inspectCSA2Verify(t, plan.GetVerifyBody(), 1, []int64{1, 4, 2, 32}, []int64{32, 8}, []int64{1})
 	})
 
 	t.Run("cuda_newly_fused_ops_and_lt_tensor_cond", func(t *testing.T) {
@@ -1582,11 +1582,11 @@ func TestSpeculativeWhileLoop_DeepSeekV41CSA2TP4(t *testing.T) {
 		if plan == nil {
 			t.Fatalf("expected speculative plan for TP=4 DeepSeek-V4.1 with newly fused ops and aten.lt.Tensor cond, summary=%v", summary)
 		}
-		if plan.GetMaxDraftDepth() != 4 || plan.GetMaxCacheLen() != 32 {
-			t.Fatalf("plan depth=%d cache_len=%d, want 4, 32", plan.GetMaxDraftDepth(), plan.GetMaxCacheLen())
+		if plan.GetMaxDraftDepth() != 3 || plan.GetMaxCacheLen() != 32 {
+			t.Fatalf("plan depth=%d cache_len=%d, want 3, 32", plan.GetMaxDraftDepth(), plan.GetMaxCacheLen())
 		}
 		vb := plan.GetVerifyBody()
-		inspectCSA2Verify(t, vb, 2, []int64{1, 5, 2, 32}, []int64{32, 8}, []int64{1})
+		inspectCSA2Verify(t, vb, 2, []int64{1, 4, 2, 32}, []int64{32, 8}, []int64{1})
 
 		gotShapes := make(map[string][][]int64)
 		cur := vb.GetNumInputs()
@@ -1598,9 +1598,9 @@ func TestSpeculativeWhileLoop_DeepSeekV41CSA2TP4(t *testing.T) {
 			cur += cnt
 		}
 		for opName, want := range map[string][][]int64{
-			tpAllReduceHCPostPreRMSNormWorkerOp: {{1, 5, 4, 64}, {1, 5, 64}, {1, 5, 4, 64}, {1, 5, 64}},
-			fp8BlockLinearSwiGLUWorkerOp:        {{5, 32}, {5, 32}},
-			fp4IndexedMatvecWeightedSumOp:       {{5, 64}, {5, 64}},
+			tpAllReduceHCPostPreRMSNormWorkerOp: {{1, 4, 4, 64}, {1, 4, 64}, {1, 4, 4, 64}, {1, 4, 64}},
+			fp8BlockLinearSwiGLUWorkerOp:        {{4, 32}, {4, 32}},
+			fp4IndexedMatvecWeightedSumOp:       {{4, 64}, {4, 64}},
 		} {
 			if !slices.EqualFunc(gotShapes[opName], want, slices.Equal) {
 				t.Fatalf("verify_body %s shapes = %v, want %v", opName, gotShapes[opName], want)
@@ -1621,7 +1621,7 @@ func TestSpeculativeWhileLoop_DeepSeekV41CSA2TP4(t *testing.T) {
 		if plan == nil {
 			t.Fatalf("expected speculative plan for fp4_indexed_matvec_weighted_sum without residual, summary=%v", summary)
 		}
-		inspectCSA2Verify(t, plan.GetVerifyBody(), 1, []int64{1, 5, 2, 32}, []int64{32, 8}, []int64{1})
+		inspectCSA2Verify(t, plan.GetVerifyBody(), 1, []int64{1, 4, 2, 32}, []int64{32, 8}, []int64{1})
 	})
 }
 
@@ -1638,7 +1638,7 @@ func TestSpeculativeWhileLoop_CondLtTensor(t *testing.T) {
 		req, wl := baseCond(true)
 		wl.Cond.Ops[0].Op = "aten.lt.Tensor"
 		out, _ := rewriteDefineFunctionForDevice(req, "cuda:0")
-		if plan := firstSpeculativePlan(out.GetOps()); plan == nil || plan.GetMaxDraftDepth() != 4 {
+		if plan := firstSpeculativePlan(out.GetOps()); plan == nil || plan.GetMaxDraftDepth() != 3 {
 			t.Fatalf("expected speculative plan for inline-int aten.lt.Tensor cond, got %v", plan)
 		}
 	})
@@ -1669,7 +1669,7 @@ func TestSpeculativeWhileLoop_CondLtTensor(t *testing.T) {
 		wl.Cond.SlotMeta = meta
 
 		out, _ := rewriteDefineFunctionForDevice(req, "cuda:0")
-		if plan := firstSpeculativePlan(out.GetOps()); plan == nil || plan.GetMaxDraftDepth() != 4 {
+		if plan := firstSpeculativePlan(out.GetOps()); plan == nil || plan.GetMaxDraftDepth() != 3 {
 			t.Fatalf("expected speculative plan for scalar_tensor aten.lt.Tensor cond, got %v", plan)
 		}
 	})
@@ -1723,7 +1723,7 @@ func TestSpeculativeWhileLoop_CondLtTensor(t *testing.T) {
 		wl.Body.SlotMeta = slices.Insert(wl.Body.SlotMeta, int(invBodySlot), &pb.SlotMeta{Dtype: "int64"})
 
 		out, _ := rewriteDefineFunctionForDevice(req, "cuda:0")
-		if plan := firstSpeculativePlan(out.GetOps()); plan == nil || plan.GetMaxDraftDepth() != 4 {
+		if plan := firstSpeculativePlan(out.GetOps()); plan == nil || plan.GetMaxDraftDepth() != 3 {
 			t.Fatalf("expected speculative plan for outer invariant scalar_tensor aten.lt.Tensor cond, got %v", plan)
 		}
 	})
