@@ -1000,7 +1000,7 @@ func TestSpeculativeWhileLoop_TPFP8MoEHC(t *testing.T) {
 			TPAllReduceSumOp:                    {{5, 64}},
 			moeRouterTopKWorkerOp:               {{5, 2}, {5, 2}},
 			fp4IndexedMatvecSwiGLUWorkerOp:      {{5, 2, 32}},
-			fp4IndexedMatvecWorkerOp:            {{5, 2, 64}},
+			fp4IndexedMatvecWeightedSumWorkerOp: {{5, 64}},
 			hcPostResidualWorkerOp:              {{1, 5, 4, 64}},
 			// Distributed TP argmax gathers [1, 5, 4] max values and indices across 4 ranks instead of [1, 5, 64].
 			"aten.max.dim":        {{1, 5, 1}, {1, 5, 1}},
@@ -1446,6 +1446,7 @@ func TestSpeculativeWhileLoop_DeepSeekV41CSA2TP4(t *testing.T) {
 			csa2DecodeAttentionWorkerOp:         2,
 			fp8BlockLinearWorkerOp:              6,
 			fp4IndexedMatvecSwiGLUWorkerOp:      2,
+			fp4IndexedMatvecWeightedSumWorkerOp: 2,
 			tpAllReduceHCPostPreRMSNormWorkerOp: 2,
 			moeRouterTopKWorkerOp:               2,
 			TPAllReduceSumOp:                    2,
