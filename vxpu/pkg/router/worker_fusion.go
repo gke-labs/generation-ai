@@ -204,12 +204,13 @@ func rewriteDefineFunctionForDeviceWithRules(req *pb.DefineFunctionRequest, devi
 	return out, summary
 }
 
-// splitPostHostOffloadRules defers fp4_indexed_matvec_swiglu until after
-// rewriteHostOffloads so FP4 gate_up_proj banks remain eligible for host-RAM
-// offload while resident banks still fuse.
+// splitPostHostOffloadRules defers fp4_indexed_matvec_swiglu and
+// fp4_indexed_matvec_weighted_sum until after rewriteHostOffloads so FP4
+// expert banks remain eligible for host-RAM offload while resident banks still
+// fuse.
 func splitPostHostOffloadRules(rules []ssaRewriteRule) (pre, post []ssaRewriteRule) {
 	for i, r := range rules {
-		if r.name == fp4IndexedMatvecSwiGLURuleName &&
+		if (r.name == fp4IndexedMatvecSwiGLURuleName || r.name == fp4IndexedMatvecWeightedSumRuleName) &&
 			!slices.ContainsFunc(rules[i+1:], func(next ssaRewriteRule) bool { return next.name == fp4IndexedMatvecRuleName }) {
 			post = append(post, r)
 		} else {

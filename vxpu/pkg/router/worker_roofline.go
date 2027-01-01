@@ -305,6 +305,10 @@ func indexedBoundSlices(op *pb.FunctionOp, slotMeta []*pb.SlotMeta, bound map[ui
 		if a, ok := bindOp(op, name, 0, "x", "packed_weight", "scale", "expert_indices", "swiglu_limit"); ok {
 			wArgs, idxArg = a[1:3], a[3]
 		}
+	case fp4IndexedMatvecWeightedSumWorkerOp:
+		if a, ok := bindOp(op, name, 0, "x", "packed_weight", "scale", "expert_indices", "expert_weights", "residual"); ok {
+			wArgs, idxArg = a[1:3], a[3]
+		}
 	case bf16IndexedMatvecWorkerOp, hostBF16IndexedMatvecWorkerOp:
 		if a, ok := bindOp(op, name, 0, "x", "weight", "expert_indices"); ok {
 			wArgs, idxArg = a[1:2], a[2]
@@ -384,6 +388,12 @@ func opRooflineCost(op *pb.FunctionOp, outSlot uint32, slotMeta []*pb.SlotMeta, 
 			return 0, false, 0
 		}
 		aArg, bArg = a[0], a[1]
+	} else if name == fp4IndexedMatvecWeightedSumWorkerOp {
+		a, okB := bindOp(op, name, 0, "x", "packed_weight", "scale", "expert_indices", "expert_weights", "residual")
+		if !okB {
+			return 0, false, 0
+		}
+		aArg, bArg = a[0], a[1]
 	} else {
 		return 0, false, 0
 	}
@@ -421,6 +431,8 @@ func gemmFLOPs(opName string, a, b, out []int64) float64 {
 		return mulFLOPs(out[0], out[1], out[2], b[2]*2)
 	case opName == fp4IndexedMatvecSwiGLUWorkerOp && len(b) == 3 && len(out) == 3:
 		return mulFLOPs(out[0], out[1], b[1], b[2]*2)
+	case opName == fp4IndexedMatvecWeightedSumWorkerOp && len(a) >= 2 && len(a) <= 4 && len(b) == 3 && len(out) == 2:
+		return mulFLOPs(out[0], a[len(a)-2], b[1], b[2]*2)
 	case (opName == fp8BlockGroupedMMWorkerOp || opName == fp4GroupedMMWorkerOp) && len(a) == 2 && len(out) == 2:
 		return mulFLOPs(a[0], out[1], a[1])
 	case opName == "aten.matmul.default":

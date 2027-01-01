@@ -243,6 +243,38 @@ func TestEstimateFunctionRoofline_FP4IndexedMatvecSwiGLU(t *testing.T) {
 	assertNear(t, "FLOPs", est.FLOPs, wantFLOPs, 1e-12)
 }
 
+func TestEstimateFunctionRoofline_FP4IndexedMatvecWeightedSum(t *testing.T) {
+	blackwell := mustRooflineHardware(t, "g4-standard-48")
+	const m, topK, e, n, k = 1, 6, 384, 5120, 1152
+	req := &pb.DefineFunctionRequest{
+		Name:              "moe_fp4_indexed_matvec_weighted_sum",
+		NumInputs:         4,
+		BoundInputHandles: []uint64{821, 822},
+		Ops: []*pb.FunctionOp{
+			{Op: fp4IndexedMatvecWeightedSumWorkerOp, Args: []*pb.OpArg{
+				slotArg(0), slotArg(4), slotArg(5), slotArg(1), slotArg(2), slotArg(3),
+			}},
+		},
+		OutputSlots: []uint32{6},
+		SlotMeta: []*pb.SlotMeta{
+			testSlotMeta("bfloat16", m, topK, k),
+			testSlotMeta("int64", m, topK),
+			testSlotMeta("float32", m, topK),
+			testSlotMeta("bfloat16", m, n),
+			testSlotMeta("int8", e, n, k/2),
+			testSlotMeta("float8_e8m0fnu", e, n, k/32),
+			testSlotMeta("bfloat16", m, n),
+		},
+	}
+	wantWeightBytes := int64(m * topK * (n*(k/2) + n*(k/32)))
+	wantFLOPs := 2.0 * m * topK * n * k
+	est := EstimateFunctionRoofline(req, blackwell)
+	if est.WeightBytes != wantWeightBytes {
+		t.Fatalf("WeightBytes = %d, want %d (active %d/%d experts)", est.WeightBytes, wantWeightBytes, m*topK, e)
+	}
+	assertNear(t, "FLOPs", est.FLOPs, wantFLOPs, 1e-12)
+}
+
 func TestEstimateFunctionRoofline_FP8BlockLinearSwiGLU(t *testing.T) {
 	blackwell := mustRooflineHardware(t, "g4-standard-48")
 	const m, n2, k, bn, bk = 1, 1152, 5120, 32, 32
