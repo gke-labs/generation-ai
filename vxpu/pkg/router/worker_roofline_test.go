@@ -243,6 +243,38 @@ func TestEstimateFunctionRoofline_FP4IndexedMatvecSwiGLU(t *testing.T) {
 	assertNear(t, "FLOPs", est.FLOPs, wantFLOPs, 1e-12)
 }
 
+func TestEstimateFunctionRoofline_FP8BlockLinearSwiGLU(t *testing.T) {
+	blackwell := mustRooflineHardware(t, "g4-standard-48")
+	const m, n2, k, bn, bk = 1, 1152, 5120, 32, 32
+	req := parseATenGraph(t, `
+%x: bf16[1, 5120]
+bound %w: fp8[1152, 5120]
+bound %s: f32[36, 160]
+%gu: bf16[1, 1152] = vxpu.fp8_block_linear.default(%x, %w, %s, none, 32, 32)
+%gate: bf16[1, 576], %up: bf16[1, 576] = aten.chunk.default(%gu, 2, -1)
+%gf0: f32[1, 576] = aten.to.dtype(%gate, f32)
+%uf0: f32[1, 576] = aten.to.dtype(%up, f32)
+%uf: f32[1, 576] = aten.clamp.default(%uf0, -10.0, 10.0)
+%gf: f32[1, 576] = aten.clamp.default(%gf0, none, 10.0)
+%act: f32[1, 576] = aten.silu.default(%gf)
+%sw: f32[1, 576] = aten.mul.Tensor(%act, %uf)
+%out: bf16[1, 576] = aten.to.dtype(%sw, bf16)
+return %out`)
+	rewritten, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
+	if len(summary) != 1 || summary[0].GetRule() != fp8BlockLinearSwiGLURuleName {
+		t.Fatalf("summary = %v, want [{%s 1}]", summary, fp8BlockLinearSwiGLURuleName)
+	}
+	wantWeightBytes := int64(n2*k + (n2/bn)*(k/bk)*4)
+	wantFLOPs := 2.0 * m * n2 * k
+	est := EstimateFunctionRoofline(rewritten, blackwell)
+	if est.WeightBytes != wantWeightBytes {
+		t.Fatalf("WeightBytes = %d, want %d", est.WeightBytes, wantWeightBytes)
+	}
+	assertNear(t, "FLOPs", est.FLOPs, wantFLOPs, 1e-12)
+	assertNear(t, "FP8FLOPs", est.FP8FLOPs, wantFLOPs, 1e-12)
+	assertNear(t, "pre-rewrite FLOPs", EstimateFunctionRoofline(req, blackwell).FLOPs, wantFLOPs, 1e-12)
+}
+
 func TestEstimateFunctionRoofline_WhileLoopFixedAndDynamic(t *testing.T) {
 	blackwell := mustRooflineHardware(t, "g4-standard-48")
 	buildLoop := func(fixedIters uint32) *pb.DefineFunctionRequest {

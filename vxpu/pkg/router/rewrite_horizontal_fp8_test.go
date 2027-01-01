@@ -39,10 +39,12 @@ func TestRewriteHorizontalFP8_EqualAndUnequalPairs(t *testing.T) {
 		orig := proto.CloneOf(req)
 
 		got, summary := rewriteDefineFunctionForDevice(req, "cuda:0")
-		if !proto.Equal(req, orig) || ruleCount(summary, horizontalFP8RuleName) != 1 || len(summary) != 1 {
-			t.Fatalf("summary = %v (mutated=%v), want [{%s 1}]", summary, !proto.Equal(req, orig), horizontalFP8RuleName)
+		if !proto.Equal(req, orig) ||
+			ruleCount(summary, horizontalFP8RuleName) != 1 ||
+			ruleCount(summary, fp8BlockLinearSwiGLURuleName) != 1 || len(summary) != 2 {
+			t.Fatalf("summary = %v (mutated=%v), want [{%s 1}, {%s 1}]", summary, !proto.Equal(req, orig), horizontalFP8RuleName, fp8BlockLinearSwiGLURuleName)
 		}
-		wantOps := []string{"aten.cat.default", "aten.cat.default", fp8BlockLinearWorkerOp, "aten.split_with_sizes.default", "aten.silu.default", "aten.mul.Tensor"}
+		wantOps := []string{"aten.cat.default", "aten.cat.default", fp8BlockLinearSwiGLUWorkerOp}
 		if ops := opNamesOf(got); !slices.Equal(ops, wantOps) {
 			t.Fatalf("ops = %v, want %v", ops, wantOps)
 		}

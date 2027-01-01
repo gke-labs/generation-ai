@@ -39,11 +39,13 @@ func init() {
 	})
 }
 
-type fp4SwiGLUMatcher struct {
+type swigluTailMatcher struct {
 	// g is the SSA graph for the current rewrite pass.
 	g *ssaGraph
-	// mv is the root fp4_indexed_matvec node anchoring the rewrite.
-	mv *ssaNode
+	// root is the root projection node anchoring the rewrite.
+	root *ssaNode
+	// baseDtype is the native activation and output dtype of root.
+	baseDtype string
 	// matched accumulates every pure node consumed by the fused op.
 	matched []*ssaNode
 }
@@ -53,36 +55,9 @@ func matchFP4IndexedMatvecSwiGLU(g *ssaGraph, mv *ssaNode) *ssaRewrite {
 	if !ok {
 		return nil
 	}
-	nHalf := n2 / 2
-	totalElems, okProd := shapeProduct([]int64{mTokens, topK, n2})
-	if !okProd {
-		return nil
-	}
-
-	m := &fp4SwiGLUMatcher{g: g, mv: mv, matched: []*ssaNode{mv}}
-	guSlot := m.walkForward(mv.outputs[0], true, n2, totalElems)
-	guMeta := g.meta(guSlot)
-	guShape := guMeta.GetShape()
-	halfShape := append(slices.Clone(guShape[:len(guShape)-1]), nHalf)
-
-	gateSlot, upSlot, ok := m.matchSplit(guSlot, halfShape, guMeta.GetDtype(), n2, nHalf)
-	if !ok {
-		return nil
-	}
-	actCur, hasGateClamp, gateLimit, ok := m.matchGateBranch(gateSlot)
-	if !ok {
-		return nil
-	}
-	upCur, hasUpClamp, upLimit, ok := m.matchUpBranch(upSlot)
-	if !ok || hasGateClamp != hasUpClamp || (hasGateClamp && gateLimit != upLimit) || actCur == upCur {
-		return nil
-	}
-	swigluLimit := 0.0
-	if hasGateClamp {
-		swigluLimit = gateLimit
-	}
-	want3D := []int64{mTokens, topK, nHalf}
-	outSlot, ok := m.matchMulAndOutput(actCur, upCur, halfShape, want3D)
+	want3D := []int64{mTokens, topK, n2 / 2}
+	m := &swigluTailMatcher{g: g, root: mv, baseDtype: "bfloat16", matched: []*ssaNode{mv}}
+	outSlot, swigluLimit, ok := m.matchTail(mv.outputs[0], want3D, n2)
 	if !ok {
 		return nil
 	}
@@ -108,12 +83,46 @@ func matchFP4IndexedMatvecSwiGLU(g *ssaGraph, mv *ssaNode) *ssaRewrite {
 	return rw
 }
 
-func (m *fp4SwiGLUMatcher) soleConsumer(slot uint32) *ssaNode {
+func (m *swigluTailMatcher) matchTail(rootOut uint32, wantShape []int64, n2 int64) (uint32, float64, bool) {
+	totalElems, okProd := shapeProduct(m.g.meta(rootOut).GetShape())
+	if !okProd {
+		return 0, 0, false
+	}
+	nHalf := n2 / 2
+	guSlot := m.walkForward(rootOut, true, n2, totalElems)
+	guMeta := m.g.meta(guSlot)
+	guShape := guMeta.GetShape()
+	halfShape := append(slices.Clone(guShape[:len(guShape)-1]), nHalf)
+
+	gateSlot, upSlot, ok := m.matchSplit(guSlot, halfShape, guMeta.GetDtype(), n2, nHalf)
+	if !ok {
+		return 0, 0, false
+	}
+	actCur, hasGateClamp, gateLimit, ok := m.matchGateBranch(gateSlot)
+	if !ok {
+		return 0, 0, false
+	}
+	upCur, hasUpClamp, upLimit, ok := m.matchUpBranch(upSlot)
+	if !ok || hasGateClamp != hasUpClamp || (hasGateClamp && gateLimit != upLimit) || actCur == upCur {
+		return 0, 0, false
+	}
+	swigluLimit := 0.0
+	if hasGateClamp {
+		swigluLimit = gateLimit
+	}
+	outSlot, ok := m.matchMulAndOutput(actCur, upCur, halfShape, wantShape)
+	if !ok {
+		return 0, 0, false
+	}
+	return outSlot, swigluLimit, true
+}
+
+func (m *swigluTailMatcher) soleConsumer(slot uint32) *ssaNode {
 	if !slotPrivate(m.g, slot) {
 		return nil
 	}
 	u := m.g.uses(slot)[0]
-	if !m.g.noBarrierBetween(u, m.mv) || !u.pure || u.op.GetUnpackOutputs() != 0 || len(u.outputs) != 1 {
+	if !m.g.noBarrierBetween(u, m.root) || !u.pure || u.op.GetUnpackOutputs() != 0 || len(u.outputs) != 1 {
 		return nil
 	}
 	return u
@@ -156,7 +165,7 @@ func parseFP4IndexedMatvecRoot(g *ssaGraph, mv *ssaNode) (slots [4]uint32, mToke
 	return slots, mTokens, topK, n2, true
 }
 
-func (m *fp4SwiGLUMatcher) walkForward(start uint32, allowReshape bool, lastDim, totalElems int64) uint32 {
+func (m *swigluTailMatcher) walkForward(start uint32, allowReshape bool, lastDim, totalElems int64) uint32 {
 	cur := start
 	for u := m.soleConsumer(cur); u != nil; u = m.soleConsumer(cur) {
 		out := u.outputs[0]
@@ -169,7 +178,7 @@ func (m *fp4SwiGLUMatcher) walkForward(start uint32, allowReshape bool, lastDim,
 			continue
 		}
 		if src, ok := parsePureCast(u.op); ok && src == cur &&
-			sameValidShape(curMeta, outMeta, false) && isBF16OrWideningF32(curMeta.GetDtype(), outMeta.GetDtype()) {
+			sameValidShape(curMeta, outMeta, false) && isSameOrWideningF32(m.baseDtype, curMeta.GetDtype(), outMeta.GetDtype()) {
 			cur, m.matched = out, append(m.matched, u)
 			continue
 		}
@@ -205,15 +214,15 @@ func isRowMajorSameLastDimReshape(g *ssaGraph, u *ssaNode, cur, out uint32, last
 	return false
 }
 
-func (m *fp4SwiGLUMatcher) matchSplit(guSlot uint32, halfShape []int64, guDtype string, n2, nHalf int64) (uint32, uint32, bool) {
-	if m.g.isGraphOutput(guSlot) || (guDtype != "bfloat16" && guDtype != "float32") {
+func (m *swigluTailMatcher) matchSplit(guSlot uint32, halfShape []int64, guDtype string, n2, nHalf int64) (uint32, uint32, bool) {
+	if m.g.isGraphOutput(guSlot) || (guDtype != m.baseDtype && guDtype != "float32") {
 		return 0, 0, false
 	}
 	rank, uses := len(halfShape), m.g.uses(guSlot)
 	switch len(uses) {
 	case 1:
 		u := uses[0]
-		if !m.g.noBarrierBetween(u, m.mv) || !u.pure || u.op.GetUnpackOutputs() != 2 || len(u.outputs) != 2 {
+		if !m.g.noBarrierBetween(u, m.root) || !u.pure || u.op.GetUnpackOutputs() != 2 || len(u.outputs) != 2 {
 			return 0, 0, false
 		}
 		var b []*pb.OpArg
@@ -247,7 +256,7 @@ func (m *fp4SwiGLUMatcher) matchSplit(guSlot uint32, halfShape []int64, guDtype 
 
 	case 2:
 		u0, u1 := uses[0], uses[1]
-		if u0 == u1 || !m.g.noBarrierBetween(u0, m.mv) || !m.g.noBarrierBetween(u1, m.mv) ||
+		if u0 == u1 || !m.g.noBarrierBetween(u0, m.root) || !m.g.noBarrierBetween(u1, m.root) ||
 			!u0.pure || !u1.pure || u0.op.GetUnpackOutputs() != 0 || u1.op.GetUnpackOutputs() != 0 ||
 			len(u0.outputs) != 1 || len(u1.outputs) != 1 {
 			return 0, 0, false
@@ -267,7 +276,7 @@ func (m *fp4SwiGLUMatcher) matchSplit(guSlot uint32, halfShape []int64, guDtype 
 	return 0, 0, false
 }
 
-func (m *fp4SwiGLUMatcher) matchGateBranch(gateSlot uint32) (uint32, bool, float64, bool) {
+func (m *swigluTailMatcher) matchGateBranch(gateSlot uint32) (uint32, bool, float64, bool) {
 	cur := m.walkForward(gateSlot, false, 0, 0)
 	hasClamp, limit := false, 0.0
 	if u := m.soleConsumer(cur); u != nil && sameValidShape(m.g.meta(cur), m.g.meta(u.outputs[0]), true) {
@@ -295,7 +304,7 @@ func (m *fp4SwiGLUMatcher) matchGateBranch(gateSlot uint32) (uint32, bool, float
 	return m.walkForward(silu.outputs[0], false, 0, 0), hasClamp, limit, true
 }
 
-func (m *fp4SwiGLUMatcher) matchUpBranch(upSlot uint32) (uint32, bool, float64, bool) {
+func (m *swigluTailMatcher) matchUpBranch(upSlot uint32) (uint32, bool, float64, bool) {
 	cur := m.walkForward(upSlot, false, 0, 0)
 	u := m.soleConsumer(cur)
 	if u == nil || !sameValidShape(m.g.meta(cur), m.g.meta(u.outputs[0]), true) {
@@ -330,7 +339,7 @@ func (m *fp4SwiGLUMatcher) matchUpBranch(upSlot uint32) (uint32, bool, float64, 
 	return m.walkForward(cur, false, 0, 0), true, maxVal, true
 }
 
-func (m *fp4SwiGLUMatcher) matchMulAndOutput(actCur, upCur uint32, halfShape, want3D []int64) (uint32, bool) {
+func (m *swigluTailMatcher) matchMulAndOutput(actCur, upCur uint32, halfShape, wantShape []int64) (uint32, bool) {
 	mulNode := m.soleConsumer(actCur)
 	if mulNode == nil || mulNode != m.soleConsumer(upCur) {
 		return 0, false
@@ -344,7 +353,7 @@ func (m *fp4SwiGLUMatcher) matchMulAndOutput(actCur, upCur uint32, halfShape, wa
 	if !okL || !okR || !((lhs == actCur && rhs == upCur) || (lhs == upCur && rhs == actCur)) {
 		return 0, false
 	}
-	wantDtype := "bfloat16"
+	wantDtype := m.baseDtype
 	if m.g.meta(actCur).GetDtype() == "float32" || m.g.meta(upCur).GetDtype() == "float32" {
 		wantDtype = "float32"
 	}
@@ -353,21 +362,21 @@ func (m *fp4SwiGLUMatcher) matchMulAndOutput(actCur, upCur uint32, halfShape, wa
 		return 0, false
 	}
 	m.matched = append(m.matched, mulNode)
-	if wantDtype == "float32" {
+	if wantDtype != m.baseDtype {
 		outSlot = m.walkForward(outSlot, false, 0, 0)
 		c := m.soleConsumer(outSlot)
 		if c == nil {
 			return 0, false
 		}
-		if src, okC := parsePureCast(c.op); !okC || src != outSlot || !metaMatches(m.g.meta(c.outputs[0]), halfShape, "bfloat16") {
+		if src, okC := parsePureCast(c.op); !okC || src != outSlot || !metaMatches(m.g.meta(c.outputs[0]), halfShape, m.baseDtype) {
 			return 0, false
 		}
 		outSlot, m.matched = c.outputs[0], append(m.matched, c)
 	}
-	if !slices.Equal(m.g.meta(outSlot).GetShape(), want3D) {
+	if !slices.Equal(m.g.meta(outSlot).GetShape(), wantShape) {
 		if v := m.soleConsumer(outSlot); v != nil && v.op.GetOp() != "aten.expand.default" {
 			if src, okV := m.g.matchTransparentStep(v.op, v.outputs[0], peelShapeOps); okV && src == outSlot &&
-				metaMatches(m.g.meta(v.outputs[0]), want3D, "bfloat16") {
+				metaMatches(m.g.meta(v.outputs[0]), wantShape, m.baseDtype) {
 				outSlot, m.matched = v.outputs[0], append(m.matched, v)
 			}
 		}
@@ -375,8 +384,8 @@ func (m *fp4SwiGLUMatcher) matchMulAndOutput(actCur, upCur uint32, halfShape, wa
 	return outSlot, true
 }
 
-func isBF16OrWideningF32(src, dst string) bool {
-	return (src == "bfloat16" && (dst == "bfloat16" || dst == "float32")) || (src == "float32" && dst == "float32")
+func isSameOrWideningF32(baseDtype, src, dst string) bool {
+	return (src == baseDtype && (dst == baseDtype || dst == "float32")) || (src == "float32" && dst == "float32")
 }
 
 func parseClampBounds(op *pb.FunctionOp, inSlot uint32) (hasMin bool, minVal float64, hasMax bool, maxVal float64, ok bool) {
