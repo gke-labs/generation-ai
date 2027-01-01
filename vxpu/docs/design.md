@@ -1261,10 +1261,14 @@ default, the worker uses the zero-weight prompt and output history n-gram
 drafter. When the planner selects `SPECULATION_DRAFTER_MARKOV`, the worker
 checks exact n-gram suffixes first and falls back to a bounded online
 variable-order Markov table updated from accepted tokens across invocations of
-the function. The worker verifies `K + 1` tokens in one forward pass, commits
-the longest exact greedy match while stopping cleanly on early EOS, and falls
-back to the original single-token body when `sample_guard` reports active
-sampling, when the drafter finds no match, or when `speculation_depth` is `0`.
+the function. The worker verifies `K + 1` tokens in one forward pass and commits
+the longest exact greedy match while stopping cleanly on early EOS. When the
+drafter proposes no tokens and at least `K + 1` cache positions remain, the
+worker still runs `verify_body` with dummy padding and commits only the first
+token so it avoids compiling and capturing a second decode body graph. It falls
+back to the original single-token body only when `sample_guard` reports active
+sampling, when `speculation_depth` is `0`, or when fewer than `K + 1` cache
+positions remain.
 The worker reports only raw per-position draft counts, acceptance counts,
 active depth and drafter, and step timings in `CallFunctionResponse`,
 `GetSessionStats`, and `TensorStream` reply frames.

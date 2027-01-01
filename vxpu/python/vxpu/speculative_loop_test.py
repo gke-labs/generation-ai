@@ -378,7 +378,7 @@ class SpeculativeLoopTest(unittest.TestCase):
                 done_idx=3,
                 position_offset=0,
                 max_steps=5,
-                max_cache_len=16,
+                max_cache_len=6,
                 pad_token_id=0,
                 has_eos=False,
                 eos_inv_idx=0,
@@ -389,7 +389,8 @@ class SpeculativeLoopTest(unittest.TestCase):
                 pos_dtype=torch.int64,
             )
         )
-        # Prompt seeds drafts on step 1 (verify), then step 4 hits remaining_steps=1 (base fallback).
+        # Prompt seeds drafts on step 1 (verify, remaining_cache=5 >= 3), then step 4
+        # hits remaining_cache=2 < 3 (base fallback).
         prompt = torch.tensor([[3, 4, 5, 6], [10, 11, 12, 13]], dtype=torch.int64)
         carried = [
             _rt(torch.tensor(1, dtype=torch.int64)),
@@ -436,7 +437,7 @@ class SpeculativeLoopTest(unittest.TestCase):
             done_idx=3,
             position_offset=0,
             max_steps=5,
-            max_cache_len=16,
+            max_cache_len=6,
             pad_token_id=0,
             has_eos=False,
             eos_inv_idx=0,
@@ -665,22 +666,28 @@ class SpeculativeLoopTest(unittest.TestCase):
         ngram_spec, ngram_body, ngram_verify = make_spec(worker_pb2.SPECULATION_DRAFTER_NGRAM)
         markov_spec, markov_body, markov_verify = make_spec(worker_pb2.SPECULATION_DRAFTER_MARKOV)
 
-        # Call 1: prompt lacks suffix; both run base steps, and Markov learns online.
+        # Call 1: prompt lacks suffix; both run zero-draft verify steps (never invoking
+        # body_fn) and Markov learns transitions online.
         prompt1 = torch.tensor([[90, 91, 92]], dtype=torch.int64)
         ref1 = run_unspec()
-        got_n1, _ = speculative_loop.execute_speculative_while_loop(
+        got_n1, st_n1 = speculative_loop.execute_speculative_while_loop(
             ngram_spec, ngram_body, init_carried(), invariants, prompt1, 0, None, None, None, run_unspec
         )
-        got_m1, _ = speculative_loop.execute_speculative_while_loop(
+        got_m1, st_m1 = speculative_loop.execute_speculative_while_loop(
             markov_spec, markov_body, init_carried(), invariants, prompt1, 0, None, None, None, run_unspec
         )
-        self.assertEqual(ngram_verify.calls, 0)
-        self.assertEqual(markov_verify.calls, 0)
+        self.assertEqual(ngram_body.calls, 0)
+        self.assertEqual(markov_body.calls, 0)
+        self.assertEqual(ngram_verify.calls, 5)
+        self.assertEqual(markov_verify.calls, 5)
+        self.assertEqual(sum(st_n1.drafted_by_position), 0)
+        self.assertEqual(sum(st_m1.drafted_by_position), 0)
         for i in range(4):
             self.assertTrue(torch.equal(got_n1[i].tensor, ref1[i].tensor))
             self.assertTrue(torch.equal(got_m1[i].tensor, ref1[i].tensor))
 
-        # Call 2: disjoint prompt without suffix; NGRAM still misses, Markov drafts and accepts.
+        # Call 2: disjoint prompt without suffix; NGRAM still proposes 0 drafts across 5
+        # single-token verify steps, while Markov drafts and finishes in 2 verify steps.
         prompt2 = torch.tensor([[80, 81, 82]], dtype=torch.int64)
         got_n2, st_n2 = speculative_loop.execute_speculative_while_loop(
             ngram_spec, ngram_body, init_carried(), invariants, prompt2, 0, None, None, None, run_unspec
@@ -688,9 +695,13 @@ class SpeculativeLoopTest(unittest.TestCase):
         got_m2, st_m2 = speculative_loop.execute_speculative_while_loop(
             markov_spec, markov_body, init_carried(), invariants, prompt2, 0, None, None, None, run_unspec
         )
-        self.assertEqual(ngram_verify.calls, 0)
-        self.assertEqual(st_n2.verify_step_count, 0)
-        self.assertEqual(markov_verify.calls, 2)
+        self.assertEqual(ngram_body.calls, 0)
+        self.assertEqual(st_n2.base_step_count, 0)
+        self.assertEqual(st_n2.verify_step_count, 5)
+        self.assertEqual(sum(st_n2.drafted_by_position), 0)
+        self.assertEqual(markov_body.calls, 0)
+        self.assertEqual(markov_verify.calls, 7)
+        self.assertEqual(st_m2.verify_step_count, 2)
         self.assertEqual(st_m2.base_step_count, 0)
         self.assertEqual(list(st_m2.accepted_by_position), [1, 1, 1])
         for i in range(4):
@@ -709,6 +720,105 @@ class SpeculativeLoopTest(unittest.TestCase):
         self.assertGreaterEqual(st_m3.accepted_by_position[1], 1)
         for i in range(4):
             self.assertTrue(torch.equal(got_m3[i].tensor, ref3[i].tensor))
+
+    def test_zero_draft_step_uses_verify_body_with_exact_parity_and_kv_overwrite(self) -> None:
+        # Causal toy model whose output at position p depends on KV prefix 0..p.
+        # Prompt [11, 12, 13, 14] misses first_tok=10 on step 0 (max_proposed == 0), so
+        # verify_body writes dummy padding to cur_pos+1..cur_pos+K that later steps overwrite.
+        prompt_vals = [11, 12, 13, 14]
+        prompt = torch.tensor([prompt_vals], dtype=torch.int64)
+        invariants = [_rt(torch.tensor([99], dtype=torch.int64))]
+
+        def run_case(
+            max_steps: int, max_cache_len: int
+        ) -> tuple[
+            list[worker_memory.ResidentTensor],
+            list[worker_memory.ResidentTensor],
+            torch.Tensor,
+            torch.Tensor,
+            _FakeSubgraph,
+            _FakeSubgraph,
+            worker_pb2.SpeculationRunStats,
+        ]:
+            def make_state() -> tuple[torch.Tensor, list[worker_memory.ResidentTensor]]:
+                kv = torch.full((1, max_cache_len), -1, dtype=torch.int64)
+                kv[0, : len(prompt_vals)] = prompt[0]
+                out0 = torch.full((1, max_steps), 2, dtype=torch.int64)
+                out0[0, 0] = 10
+                return kv, [
+                    _rt(torch.tensor(1, dtype=torch.int64)),
+                    _rt(torch.tensor([10], dtype=torch.int64)),
+                    _rt(out0),
+                    _rt(torch.tensor([False], dtype=torch.bool)),
+                ]
+
+            def next_tok(kv: torch.Tensor, pos: int) -> int:
+                return (int(kv[0, : pos + 1].sum().item()) + pos) % 23
+
+            def make_body(
+                kv: torch.Tensor,
+            ) -> Callable[[Sequence[worker_memory.ResidentTensor]], list[worker_memory.ResidentTensor]]:
+                def _body(inputs: Sequence[worker_memory.ResidentTensor]) -> list[worker_memory.ResidentTensor]:
+                    step, cur_tok, out_tokens, done, eos_t = (x.tensor for x in inputs)
+                    pos = int(step.item()) + 3
+                    kv[0, pos] = cur_tok[0]
+                    nxt = torch.where(done, torch.full_like(cur_tok, 2), torch.tensor([next_tok(kv, pos)], dtype=torch.int64))
+                    return [
+                        _rt(step + 1),
+                        _rt(nxt),
+                        _rt(out_tokens.index_copy(1, step.unsqueeze(0), nxt.unsqueeze(1))),
+                        _rt(done | (nxt.unsqueeze(-1) == eos_t).any(dim=-1)),
+                    ]
+                return _body
+
+            ref_kv, ref_carried = make_state()
+            ref_body = make_body(ref_kv)
+            while int(ref_carried[0].tensor.item()) < max_steps:
+                ref_carried = ref_body([*ref_carried, *invariants])
+
+            spec_kv, spec_carried = make_state()
+
+            def _verify(inputs: Sequence[worker_memory.ResidentTensor]) -> list[worker_memory.ResidentTensor]:
+                v_toks, v_pos = inputs[0].tensor, inputs[1].tensor
+                out = torch.zeros((1, int(v_pos.shape[0])), dtype=torch.int64)
+                for j in range(int(v_pos.shape[0])):
+                    p = int(v_pos[j].item())
+                    self.assertLess(p, max_cache_len)
+                    spec_kv[0, p] = v_toks[0, j]
+                    out[0, j] = next_tok(spec_kv, p)
+                return [_rt(out)]
+
+            body_sub, verify_sub = _FakeSubgraph(make_body(spec_kv)), _FakeSubgraph(_verify)
+            spec = speculative_loop.CompiledWhileLoopSpeculation(
+                verify_body=verify_sub, sample_guard=None, max_draft_depth=3, initial_draft_depth=3,
+                max_ngram_order=4, step_idx=0, tok_idx=1, out_tokens_idx=2, has_done=True, done_idx=3,
+                position_offset=3, max_steps=max_steps, max_cache_len=max_cache_len, pad_token_id=2,
+                has_eos=True, eos_inv_idx=0, prompt_outer_slot=0, verify_carried_indices=(),
+                verify_invariant_indices=(), output_tokens_inplace=False, pos_dtype=torch.int64,
+            )
+            got, stats = speculative_loop.execute_speculative_while_loop(
+                spec, body_sub, spec_carried, invariants, prompt, 0, None, None, None, lambda: ref_carried
+            )
+            return got, ref_carried, spec_kv, ref_kv, body_sub, verify_sub, stats
+
+        # Sufficient cache headroom: zero-draft step 0 and tail step stay on verify_body.
+        got, ref, spec_kv, ref_kv, body_sub, verify_sub, stats = run_case(max_steps=6, max_cache_len=16)
+        for i in range(4):
+            self.assertTrue(torch.equal(got[i].tensor, ref[i].tensor))
+        self.assertTrue(torch.equal(spec_kv[:, :9], ref_kv[:, :9]))
+        self.assertEqual(body_sub.calls, 0)
+        self.assertEqual(stats.base_step_count, 0)
+        self.assertEqual(stats.verify_step_count, verify_sub.calls)
+        self.assertGreater(stats.verify_step_count, 0)
+        self.assertLess(stats.drafted_by_position[0], stats.verify_step_count)
+
+        # Cache tail (remaining_cache < verify_width=4): falls back to body_fn safely.
+        t_got, t_ref, t_kv, t_ref_kv, t_body, t_verify, t_stats = run_case(max_steps=4, max_cache_len=8)
+        for i in range(4):
+            self.assertTrue(torch.equal(t_got[i].tensor, t_ref[i].tensor))
+        self.assertTrue(torch.equal(t_kv[:, :7], t_ref_kv[:, :7]))
+        self.assertEqual((t_verify.calls, t_body.calls), (1, 2))
+        self.assertEqual((t_stats.verify_step_count, t_stats.base_step_count), (1, 2))
 
     def test_compile_function_speculation_drafter_selection(self) -> None:
         def make_req(
