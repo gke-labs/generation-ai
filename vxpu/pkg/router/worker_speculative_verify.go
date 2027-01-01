@@ -488,9 +488,9 @@ func widenOpForVerify(
 		return widenFP8BlockLinearOp(op, remapped, symShapes, origOutMetas[0])
 	case bf16MatvecWorkerOp:
 		return widenBF16MatvecOp(op, remapped, symShapes, origOutMetas[0])
-	case fp4IndexedMatvecWorkerOp, fp4IndexedMatvecSwiGLUWorkerOp, fp4IndexedMatvecWeightedSumWorkerOp:
+	case fp4IndexedMatvecWorkerOp, fp4IndexedMatvecSwiGLUWorkerOp:
 		return widenFP4IndexedMatvecOp(op, remapped, symShapes, origOutMetas[0])
-	case fp4IndexedMatvecWeightedSumOp:
+	case fp4IndexedMatvecWeightedSumWorkerOp:
 		return widenFP4IndexedMatvecWeightedSumOp(op, remapped, symShapes, origOutMetas[0], batchSize)
 	case hcMixesWorkerOp, hcPreRMSNormWorkerOp, hcPostResidualWorkerOp, hcPostPreRMSNormWorkerOp, tpAllReduceHCPostPreRMSNormWorkerOp:
 		return widenHCOp(op, remapped, symShapes, origOutMetas)
@@ -671,8 +671,9 @@ func widenFP8BlockLinearOp(op, remapped *pb.FunctionOp, symShapes map[uint32]sym
 	if isSwiGLU {
 		params = append(params, "swiglu_limit")
 	}
+	params = append(params, "side_stream")
 	b, ok := bindOp(op, op.GetOp(), 0, params...)
-	if !ok {
+	if !ok || (b[len(params)-1] != nil && !isKind[*pb.OpArg_BoolVal](b[len(params)-1])) {
 		return nil, nil, false
 	}
 	syms, ok := argSymShapes(b, 3, symShapes)
@@ -755,48 +756,19 @@ func widenBF16MatvecOp(op, remapped *pb.FunctionOp, symShapes map[uint32]symShap
 
 func widenFP4IndexedMatvecOp(op, remapped *pb.FunctionOp, symShapes map[uint32]symShape, outMeta *pb.SlotMeta) (*pb.FunctionOp, []symShape, bool) {
 	isSwiGLU := op.GetOp() == fp4IndexedMatvecSwiGLUWorkerOp
-	isWeightedSum := op.GetOp() == fp4IndexedMatvecWeightedSumWorkerOp
 	params := []string{"x", "packed_weight", "scale", "expert_indices"}
 	if isSwiGLU {
 		params = append(params, "swiglu_limit")
-	} else if isWeightedSum {
-		params = append(params, "expert_weights", "residual")
 	}
 	b, ok := bindOp(op, op.GetOp(), 0, params...)
 	if !ok {
 		return nil, nil, false
 	}
-	nReq := 4
-	if isWeightedSum {
-		nReq = 5
-	}
-	syms, ok := argSymShapes(b, nReq, symShapes)
+	syms, ok := argSymShapes(b, 4, symShapes)
 	if !ok {
 		return nil, nil, false
 	}
 	xSym, wSym, scSym, idxSym := syms[0], syms[1], syms[2], syms[3]
-	if isWeightedSum {
-		ewSym := syms[4]
-		if len(xSym) != 3 || xSym[2].kind != symConst ||
-			len(wSym) != 3 || wSym.hasDynamic() || wSym[2].val*2 != xSym[2].val ||
-			len(scSym) != 3 || scSym.hasDynamic() || scSym[0] != wSym[0] || scSym[1] != wSym[1] ||
-			len(idxSym) != 2 || idxSym[0] != xSym[0] || idxSym[1].kind != symConst || xSym[1] != idxSym[1] ||
-			len(ewSym) != 2 || ewSym[0] != idxSym[0] || ewSym[1] != idxSym[1] {
-			return nil, nil, false
-		}
-		if b[5] != nil && !isNoneArg(b[5]) {
-			resSlot, okR := argSlot(b[5])
-			resSym, okS := symShapes[resSlot]
-			if !okR || !okS || len(resSym) != 2 || resSym[0] != idxSym[0] || resSym[1] != wSym[1] {
-				return nil, nil, false
-			}
-		}
-		out := symShape{idxSym[0], wSym[1]}
-		if len(outMeta.GetShape()) != 2 || outMeta.GetShape()[1] != wSym[1].val {
-			return nil, nil, false
-		}
-		return remapped, []symShape{out}, true
-	}
 	if (len(xSym) != 2 && len(xSym) != 3) || xSym[len(xSym)-1].kind != symConst ||
 		len(wSym) != 3 || wSym.hasDynamic() || wSym[2].val*2 != xSym[len(xSym)-1].val ||
 		len(scSym) != 3 || scSym.hasDynamic() || scSym[0] != wSym[0] || scSym[1] != wSym[1] ||
@@ -824,8 +796,8 @@ func widenFP4IndexedMatvecWeightedSumOp(
 	outMeta *pb.SlotMeta,
 	batchSize int64,
 ) (*pb.FunctionOp, []symShape, bool) {
-	b, ok := bindOp(op, fp4IndexedMatvecWeightedSumOp, 0, "x", "packed_weight", "scale", "expert_indices", "expert_weights", "residual")
-	if !ok {
+	b, ok := bindOp(op, fp4IndexedMatvecWeightedSumWorkerOp, 0, "x", "packed_weight", "scale", "expert_indices", "expert_weights", "residual", "wait_side_stream")
+	if !ok || (b[6] != nil && !isKind[*pb.OpArg_BoolVal](b[6])) {
 		return nil, nil, false
 	}
 	syms, ok := argSymShapes(b, 5, symShapes)
