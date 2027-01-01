@@ -116,6 +116,7 @@ def bf16_matvec_1d_kernel(
     HAS_BIAS: tl.constexpr,
     BATCHED_BIAS: tl.constexpr,
     ALIGN8: tl.constexpr,
+    SINGLE_K: tl.constexpr,
 ):
     """Barrier-free 1D K-vectorized BF16/FP16 matvec for 2D (B=1) and 3D batched M <= 4.
 
@@ -125,6 +126,7 @@ def bf16_matvec_1d_kernel(
     memory, then performs a single epilogue reduction.
     """
     tl.static_assert(M_ROWS == 1 or BN == 1, "BN > 1 is only supported for M_ROWS == 1")
+    tl.static_assert(not SINGLE_K or BK_TAIL == 0, "SINGLE_K requires BK_TAIL == 0")
     pid_n = tl.program_id(0).to(tl.int64)
     pid_b = tl.program_id(1).to(tl.int64)
     n0 = pid_n * BN
@@ -146,29 +148,51 @@ def bf16_matvec_1d_kernel(
     k_main_end = (K // BK) * BK if BK_TAIL > 0 else K
     MAIN_EVEN: tl.constexpr = EVEN_K or (BK_TAIL > 0)
 
-    a0 = tl.zeros((BK,), dtype=tl.float32)
-    a1 = tl.zeros((BK,), dtype=tl.float32)
-    a2 = tl.zeros((BK,), dtype=tl.float32)
-    a3 = tl.zeros((BK,), dtype=tl.float32)
-
-    for k_start in range(0, k_main_end, BK):
-        k_offs = k_start + k_arange
-        x0 = _load_vec_f32(x_batch, k_offs, K, MAIN_EVEN, "evict_last")
+    if SINGLE_K:
+        k_offs = k_arange
+        x0 = _load_vec_f32(x_batch, k_offs, K, EVEN_K, "evict_last")
         if M_ROWS == 1:
-            a0 += _load_w_1d(w_base0, n0 < N, k_offs, K, MAIN_EVEN, EVEN_N) * x0
-            if BN == 2:
-                a1 += _load_w_1d(w_base1, n0 + 1 < N, k_offs, K, MAIN_EVEN, EVEN_N) * x0
+            a0 = _load_w_1d(w_base0, n0 < N, k_offs, K, EVEN_K, EVEN_N) * x0
+            a1 = (
+                _load_w_1d(w_base1, n0 + 1 < N, k_offs, K, EVEN_K, EVEN_N) * x0
+                if BN == 2
+                else a0
+            )
+            a2 = a0
+            a3 = a0
         else:
-            x1 = _load_vec_f32(x_batch + k64, k_offs, K, MAIN_EVEN, "evict_last")
-            x2 = _load_vec_f32(x_batch + 2 * k64, k_offs, K, MAIN_EVEN, "evict_last") if M_ROWS >= 3 else x0
-            x3 = _load_vec_f32(x_batch + 3 * k64, k_offs, K, MAIN_EVEN, "evict_last") if M_ROWS >= 4 else x0
-            w0 = _load_w_1d(w_base0, n0 < N, k_offs, K, MAIN_EVEN, EVEN_N)
-            a0 += w0 * x0
-            a1 += w0 * x1
-            if M_ROWS >= 3:
-                a2 += w0 * x2
-            if M_ROWS >= 4:
-                a3 += w0 * x3
+            x1 = _load_vec_f32(x_batch + k64, k_offs, K, EVEN_K, "evict_last")
+            x2 = _load_vec_f32(x_batch + 2 * k64, k_offs, K, EVEN_K, "evict_last") if M_ROWS >= 3 else x0
+            x3 = _load_vec_f32(x_batch + 3 * k64, k_offs, K, EVEN_K, "evict_last") if M_ROWS >= 4 else x0
+            w0 = _load_w_1d(w_base0, n0 < N, k_offs, K, EVEN_K, EVEN_N)
+            a0 = w0 * x0
+            a1 = w0 * x1
+            a2 = w0 * x2 if M_ROWS >= 3 else tl.zeros((BK,), dtype=tl.float32)
+            a3 = w0 * x3 if M_ROWS >= 4 else tl.zeros((BK,), dtype=tl.float32)
+    else:
+        a0 = tl.zeros((BK,), dtype=tl.float32)
+        a1 = tl.zeros((BK,), dtype=tl.float32)
+        a2 = tl.zeros((BK,), dtype=tl.float32)
+        a3 = tl.zeros((BK,), dtype=tl.float32)
+
+        for k_start in range(0, k_main_end, BK):
+            k_offs = k_start + k_arange
+            x0 = _load_vec_f32(x_batch, k_offs, K, MAIN_EVEN, "evict_last")
+            if M_ROWS == 1:
+                a0 += _load_w_1d(w_base0, n0 < N, k_offs, K, MAIN_EVEN, EVEN_N) * x0
+                if BN == 2:
+                    a1 += _load_w_1d(w_base1, n0 + 1 < N, k_offs, K, MAIN_EVEN, EVEN_N) * x0
+            else:
+                x1 = _load_vec_f32(x_batch + k64, k_offs, K, MAIN_EVEN, "evict_last")
+                x2 = _load_vec_f32(x_batch + 2 * k64, k_offs, K, MAIN_EVEN, "evict_last") if M_ROWS >= 3 else x0
+                x3 = _load_vec_f32(x_batch + 3 * k64, k_offs, K, MAIN_EVEN, "evict_last") if M_ROWS >= 4 else x0
+                w0 = _load_w_1d(w_base0, n0 < N, k_offs, K, MAIN_EVEN, EVEN_N)
+                a0 += w0 * x0
+                a1 += w0 * x1
+                if M_ROWS >= 3:
+                    a2 += w0 * x2
+                if M_ROWS >= 4:
+                    a3 += w0 * x3
 
     if M_ROWS == 1:
         out = tl.sum(a0, axis=0) if BN == 1 else tl.sum(tl.join(a0, a1), axis=0)

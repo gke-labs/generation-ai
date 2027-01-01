@@ -17,7 +17,12 @@
 
 import torch
 
-SCORE_SHAPES: tuple[str, ...] = ("1x1536->1536", "2x1x1024->2x1536", "1x5120->1536")
+SCORE_SHAPES: tuple[str, ...] = (
+    "1x1536->1536",
+    "2x1x1024->2x1536",
+    "1x5120->1536",
+    "1x2048->256",
+)
 
 _DTYPES: dict[str, torch.dtype] = {
     "bfloat16": torch.bfloat16,
