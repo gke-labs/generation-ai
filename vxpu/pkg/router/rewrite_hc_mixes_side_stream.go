@@ -38,10 +38,12 @@ type hcMixesSideStreamMatch struct {
 	arOp *pb.FunctionOp
 }
 
+// slotAliasKey identifies a proven storage allocation. The zero value (scope 0)
+// represents unknown or tainted provenance and always fails closed.
 type slotAliasKey struct {
-	// kind distinguishes local slot IDs (0), WhileLoop input alias groups (1), and bound handles (2).
-	kind uint8
-	// id is the slot index, alias group ID, or bound input handle.
+	// scope is -1 for bound input handles, or depth+1 for slots defined at that graph depth.
+	scope int
+	// id is the bound input handle or SSA slot index within scope.
 	id uint64
 }
 
@@ -54,36 +56,29 @@ func scheduleHCMixesSideStream(req *pb.DefineFunctionRequest) (*pb.DefineFunctio
 	return scheduleHCMixesSideStreamAtDepth(req, 0, nil)
 }
 
-func hasHCMixesOverlapCandidate(ops []*pb.FunctionOp, depth int) bool {
+func hasTPAllReduceHC(ops []*pb.FunctionOp, depth int) bool {
 	if depth > maxSubgraphDepth {
 		return false
 	}
-	hasMix, hasAR := false, false
 	for _, op := range ops {
-		switch op.GetOp() {
-		case hcMixesWorkerOp:
-			hasMix = true
-		case tpAllReduceHCPostPreRMSNormWorkerOp:
-			hasAR = true
-		}
-		if hasMix && hasAR {
+		if op.GetOp() == tpAllReduceHCPostPreRMSNormWorkerOp {
 			return true
 		}
 		if wl := op.GetWhileLoop(); wl != nil &&
-			(hasHCMixesOverlapCandidate(wl.GetCond().GetOps(), depth+1) || hasHCMixesOverlapCandidate(wl.GetBody().GetOps(), depth+1)) {
+			(hasTPAllReduceHC(wl.GetCond().GetOps(), depth+1) || hasTPAllReduceHC(wl.GetBody().GetOps(), depth+1)) {
 			return true
 		}
 	}
 	return false
 }
 
-func scheduleHCMixesSideStreamAtDepth(req *pb.DefineFunctionRequest, depth int, inputGroups []uint32) (*pb.DefineFunctionRequest, int) {
-	if req == nil || !hasHCMixesOverlapCandidate(req.GetOps(), depth) {
+func scheduleHCMixesSideStreamAtDepth(req *pb.DefineFunctionRequest, depth int, inputKeys []slotAliasKey) (*pb.DefineFunctionRequest, int) {
+	if req == nil || !hasTPAllReduceHC(req.GetOps(), depth) {
 		return req, 0
 	}
 	cur, total := req, 0
 	if len(cur.GetSlotMeta()) > 0 {
-		if next, n := scheduleHCMixesSideStreamOnce(cur, inputGroups); n > 0 {
+		if next, n := scheduleHCMixesSideStreamOnce(cur, depth, inputKeys); n > 0 {
 			cur, total = next, total+n
 		}
 	} else if !hasWhileLoop(cur.GetOps()) || !validWithoutSlotMeta(cur) {
@@ -92,19 +87,22 @@ func scheduleHCMixesSideStreamAtDepth(req *pb.DefineFunctionRequest, depth int, 
 	if !hasWhileLoop(cur.GetOps()) || depth >= maxSubgraphDepth {
 		return cur, total
 	}
+	return scheduleHCMixesSideStreamWhileLoops(cur, cur != req, depth, inputKeys, total)
+}
+
+func scheduleHCMixesSideStreamWhileLoops(cur *pb.DefineFunctionRequest, owned bool, depth int, inputKeys []slotAliasKey, total int) (*pb.DefineFunctionRequest, int) {
 	var outer *ssaGraph
 	if len(cur.GetSlotMeta()) > 0 {
 		outer, _ = newSSAGraph(cur)
 	}
-	owned := cur != req
-	rewriteSub := func(sub *pb.FunctionSubgraph, expectedIn int64, wantOuts int, childGroups []uint32) (*pb.FunctionSubgraph, int) {
+	rewriteSub := func(sub *pb.FunctionSubgraph, expectedIn int64, wantOuts int, childKeys []slotAliasKey) (*pb.FunctionSubgraph, int) {
 		if int64(sub.GetNumInputs()) != expectedIn || len(sub.GetOutputSlots()) != wantOuts {
 			return sub, 0
 		}
 		rw, n := scheduleHCMixesSideStreamAtDepth(&pb.DefineFunctionRequest{
 			NumInputs: sub.GetNumInputs(), Ops: sub.GetOps(),
 			OutputSlots: sub.GetOutputSlots(), SlotMeta: sub.GetSlotMeta(), Provenance: cur.GetProvenance(),
-		}, depth+1, childGroups)
+		}, depth+1, childKeys)
 		if n == 0 {
 			return sub, 0
 		}
@@ -115,10 +113,18 @@ func scheduleHCMixesSideStreamAtDepth(req *pb.DefineFunctionRequest, depth int, 
 		if wl == nil {
 			continue
 		}
-		expectedIn := int64(len(wl.GetCarriedSlots())) + int64(len(wl.GetInvariantSlots()))
-		childGroups := whileLoopInputAliasGroups(outer, wl, inputGroups)
-		cond, nCond := rewriteSub(wl.GetCond(), expectedIn, 1, childGroups)
-		body, nBody := rewriteSub(wl.GetBody(), expectedIn, len(wl.GetCarriedSlots()), childGroups)
+		nCarried, inv := len(wl.GetCarriedSlots()), wl.GetInvariantSlots()
+		// Leave carried slots and unknown/non-fresh outer slots at zero (tainted).
+		childKeys := make([]slotAliasKey, nCarried+len(inv))
+		if outer != nil {
+			for j, s := range inv {
+				if key, ok := slotStorageKey(outer, s, depth, inputKeys); ok {
+					childKeys[nCarried+j] = key
+				}
+			}
+		}
+		cond, nCond := rewriteSub(wl.GetCond(), int64(len(childKeys)), 1, childKeys)
+		body, nBody := rewriteSub(wl.GetBody(), int64(len(childKeys)), nCarried, childKeys)
 		if nCond+nBody == 0 {
 			continue
 		}
@@ -131,38 +137,7 @@ func scheduleHCMixesSideStreamAtDepth(req *pb.DefineFunctionRequest, depth int, 
 	return cur, total
 }
 
-func aliasKeyForRoot(g *ssaGraph, root uint32, inputGroups []uint32) slotAliasKey {
-	if g != nil && root < g.numInputs {
-		if h := g.boundInputs[root]; h != 0 {
-			return slotAliasKey{kind: 2, id: h}
-		}
-		if len(inputGroups) > int(root) {
-			return slotAliasKey{kind: 1, id: uint64(inputGroups[root])}
-		}
-	}
-	return slotAliasKey{kind: 0, id: uint64(root)}
-}
-
-func whileLoopInputAliasGroups(outer *ssaGraph, wl *pb.WhileLoopOp, parentGroups []uint32) []uint32 {
-	all := slices.Concat(wl.GetCarriedSlots(), wl.GetInvariantSlots())
-	groups, keyToGroup, next := make([]uint32, len(all)), make(map[slotAliasKey]uint32, len(all)), uint32(1)
-	for i, s := range all {
-		key := slotAliasKey{kind: 0, id: uint64(s)}
-		if outer != nil {
-			if root, ok := strictAliasRoot(outer, s); ok {
-				key = aliasKeyForRoot(outer, root, parentGroups)
-			}
-		}
-		if grp := keyToGroup[key]; grp != 0 {
-			groups[i] = grp
-		} else {
-			keyToGroup[key], groups[i], next = next, next, next+1
-		}
-	}
-	return groups
-}
-
-func scheduleHCMixesSideStreamOnce(req *pb.DefineFunctionRequest, inputGroups []uint32) (*pb.DefineFunctionRequest, int) {
+func scheduleHCMixesSideStreamOnce(req *pb.DefineFunctionRequest, depth int, inputKeys []slotAliasKey) (*pb.DefineFunctionRequest, int) {
 	g, ok := newSSAGraph(req)
 	if !ok {
 		return req, 0
@@ -170,7 +145,7 @@ func scheduleHCMixesSideStreamOnce(req *pb.DefineFunctionRequest, inputGroups []
 	matches, movedMix := make(map[int]hcMixesSideStreamMatch), make(map[int]bool)
 	for i := range g.nodes {
 		if g.nodes[i].op.GetOp() == tpAllReduceHCPostPreRMSNormWorkerOp {
-			if m, ok := matchHCMixesSideStreamPair(g, &g.nodes[i], inputGroups); ok && !movedMix[m.mixIdx] {
+			if m, ok := matchHCMixesSideStreamPair(g, &g.nodes[i], depth, inputKeys); ok && !movedMix[m.mixIdx] {
 				matches[i], movedMix[m.mixIdx] = m, true
 			}
 		}
@@ -181,39 +156,57 @@ func scheduleHCMixesSideStreamOnce(req *pb.DefineFunctionRequest, inputGroups []
 	return rebuildHCMixesSideStreamGraph(g, req, matches, movedMix)
 }
 
-func optNonNegFloat(a *pb.OpArg, def float64) (float64, bool) {
-	if a == nil {
-		return def, true
-	}
-	v, ok := argFiniteFloat(a)
-	return v, ok && v >= 0
-}
-
-func optFalseBool(a *pb.OpArg) bool {
-	if a == nil {
+func fillOptNonNegFloat(arg **pb.OpArg, def float64) bool {
+	if *arg == nil {
+		*arg = &pb.OpArg{Kind: &pb.OpArg_FloatVal{FloatVal: def}}
 		return true
 	}
-	v, ok := argBool(a)
-	return ok && !v
+	v, ok := argFiniteFloat(*arg)
+	return ok && v >= 0
 }
 
-func matchHCMixesSideStreamPair(g *ssaGraph, ar *ssaNode, inputGroups []uint32) (hcMixesSideStreamMatch, bool) {
+func setSideStreamFlag(arg **pb.OpArg) bool {
+	if *arg != nil {
+		if v, ok := argBool(*arg); !ok || v {
+			return false
+		}
+	}
+	*arg = boolOpArg(true)
+	return true
+}
+
+func bindSideStreamMixArgs(op *pb.FunctionOp) ([]*pb.OpArg, bool) {
+	args, ok := bindOp(op, hcMixesWorkerOp, 3,
+		"x", "hc_fn", "hc_scale", "hc_base", "hc_sinkhorn_iters", "norm_eps", "hc_eps", "side_stream")
+	if !ok || !fillOptNonNegFloat(&args[5], hcMixesDefaultNormEps) || !fillOptNonNegFloat(&args[6], hcMixesDefaultHCEps) || !setSideStreamFlag(&args[7]) {
+		return nil, false
+	}
+	if args[4] == nil {
+		args[4] = intOpArg(hcMixesDefaultIters)
+	} else if iters, okI := argInt(args[4]); !okI || iters <= 0 {
+		return nil, false
+	}
+	for i := range 4 {
+		if _, ok := argSlot(args[i]); !ok {
+			return nil, false
+		}
+	}
+	return args, true
+}
+
+func matchHCMixesSideStreamPair(g *ssaGraph, ar *ssaNode, depth int, inputKeys []slotAliasKey) (hcMixesSideStreamMatch, bool) {
 	arArgs, ok := bindOp(ar.op, tpAllReduceHCPostPreRMSNormWorkerOp, 2,
 		"y", "residual", "post_mix", "comb_mix", "pre_mix", "weight", "eps", "wait_side_stream")
-	if !ok || len(ar.outputs) != 2 || !optFalseBool(arArgs[7]) {
+	if !ok || len(ar.outputs) != 2 || !fillOptNonNegFloat(&arArgs[6], hcPostPreRMSNormDefaultEps) || !setSideStreamFlag(&arArgs[7]) {
 		return hcMixesSideStreamMatch{}, false
 	}
-	eps, okEps := optNonNegFloat(arArgs[6], hcPostPreRMSNormDefaultEps)
-	ySlot, okY := argSlot(arArgs[0])
-	resSlot, okRes := argSlot(arArgs[1])
-	postSlot, okPost := argSlot(arArgs[2])
-	combSlot, okComb := argSlot(arArgs[3])
-	preSlot, okPre := argSlot(arArgs[4])
-	wSlot, okW := argSlot(arArgs[5])
-	if !okEps || !okY || !okRes || !okPost || !okComb || !okPre || !okW {
-		return hcMixesSideStreamMatch{}, false
+	var arSlots [6]uint32
+	for i := range arSlots {
+		if arSlots[i], ok = argSlot(arArgs[i]); !ok {
+			return hcMixesSideStreamMatch{}, false
+		}
 	}
-
+	ySlot, resSlot, postSlot, combSlot, preSlot, wSlot := arSlots[0], arSlots[1], arSlots[2], arSlots[3], arSlots[4], arSlots[5]
 	mix := g.producer(preSlot)
 	if mix == nil || !mix.pure || mix.idx >= ar.idx || len(mix.outputs) != 3 ||
 		preSlot != mix.outputs[0] || postSlot != mix.outputs[1] || combSlot != mix.outputs[2] {
@@ -225,43 +218,14 @@ func matchHCMixesSideStreamPair(g *ssaGraph, ar *ssaNode, inputGroups []uint32) 
 			return hcMixesSideStreamMatch{}, false
 		}
 	}
-
-	mixArgs, ok := bindOp(mix.op, hcMixesWorkerOp, 3,
-		"x", "hc_fn", "hc_scale", "hc_base", "hc_sinkhorn_iters", "norm_eps", "hc_eps", "side_stream")
-	if !ok || !optFalseBool(mixArgs[7]) {
+	mixArgs, ok := bindSideStreamMixArgs(mix.op)
+	if !ok || hcMixesDependsOnSlot(g, mix.inputs, ySlot) || !hcMixesInputsUnmutatedBetween(g, mix, ar, depth, inputKeys) {
 		return hcMixesSideStreamMatch{}, false
 	}
-	xSlot, okX := argSlot(mixArgs[0])
-	fnSlot, okFn := argSlot(mixArgs[1])
-	scSlot, okSc := argSlot(mixArgs[2])
-	baseSlot, okBase := argSlot(mixArgs[3])
-	iters, okIters := hcMixesDefaultIters, true
-	if mixArgs[4] != nil {
-		iters, okIters = argInt(mixArgs[4])
-	}
-	normEps, okNE := optNonNegFloat(mixArgs[5], hcMixesDefaultNormEps)
-	hcEps, okHE := optNonNegFloat(mixArgs[6], hcMixesDefaultHCEps)
-	if !okX || !okFn || !okSc || !okBase || !okIters || iters <= 0 || !okNE || !okHE ||
-		hcMixesDependsOnSlot(g, mix.inputs, ySlot) || !hcMixesInputsUnmutatedBetween(g, mix, ar, inputGroups) {
-		return hcMixesSideStreamMatch{}, false
-	}
-
 	return hcMixesSideStreamMatch{
 		mixIdx: mix.idx,
-		mixOp: &pb.FunctionOp{
-			Op: hcMixesWorkerOp, UnpackOutputs: 3, ProvenanceId: mix.op.GetProvenanceId(),
-			Args: []*pb.OpArg{
-				opSlotArg(xSlot), opSlotArg(fnSlot), opSlotArg(scSlot), opSlotArg(baseSlot),
-				intOpArg(iters), {Kind: &pb.OpArg_FloatVal{FloatVal: normEps}}, {Kind: &pb.OpArg_FloatVal{FloatVal: hcEps}}, boolOpArg(true),
-			},
-		},
-		arOp: &pb.FunctionOp{
-			Op: tpAllReduceHCPostPreRMSNormWorkerOp, UnpackOutputs: 2, ProvenanceId: ar.op.GetProvenanceId(),
-			Args: []*pb.OpArg{
-				opSlotArg(ySlot), opSlotArg(resSlot), opSlotArg(postSlot), opSlotArg(combSlot), opSlotArg(preSlot), opSlotArg(wSlot),
-				{Kind: &pb.OpArg_FloatVal{FloatVal: eps}}, boolOpArg(true),
-			},
-		},
+		mixOp:  &pb.FunctionOp{Op: hcMixesWorkerOp, UnpackOutputs: 3, Args: mixArgs, ProvenanceId: mix.op.GetProvenanceId()},
+		arOp:   &pb.FunctionOp{Op: tpAllReduceHCPostPreRMSNormWorkerOp, UnpackOutputs: 2, Args: arArgs, ProvenanceId: ar.op.GetProvenanceId()},
 	}, true
 }
 
@@ -278,14 +242,9 @@ func hcMixesDependsOnSlot(g *ssaGraph, mixInputs []uint32, ySlot uint32) bool {
 		}
 		yTargets[src], cur = true, src
 	}
-	visited, queue := make([]bool, len(g.slots)), make([]uint32, 0, len(mixInputs))
-	push := func(s uint32) {
-		if !visited[s] {
-			visited[s], queue = true, append(queue, s)
-		}
-	}
-	for _, s := range mixInputs {
-		push(s)
+	visited, queue := make([]bool, len(g.slots)), slices.Clone(mixInputs)
+	for _, s := range queue {
+		visited[s] = true
 	}
 	for len(queue) > 0 {
 		cur := queue[0]
@@ -295,24 +254,26 @@ func hcMixesDependsOnSlot(g *ssaGraph, mixInputs []uint32, ySlot uint32) bool {
 		}
 		if p := g.producer(cur); p != nil {
 			for _, in := range p.inputs {
-				push(in)
+				if !visited[in] {
+					visited[in], queue = true, append(queue, in)
+				}
 			}
 		}
 	}
 	return false
 }
 
-func hcMixesInputsUnmutatedBetween(g *ssaGraph, mix, ar *ssaNode, inputGroups []uint32) bool {
+func hcMixesInputsUnmutatedBetween(g *ssaGraph, mix, ar *ssaNode, depth int, inputKeys []slotAliasKey) bool {
 	if mix.idx+1 == ar.idx || ar.barrierEpoch == mix.barrierEpoch+1 {
 		return true
 	}
 	protected := make(map[slotAliasKey]bool, len(mix.inputs))
 	for _, in := range mix.inputs {
-		root, ok := strictAliasRoot(g, in)
-		if !ok || (root >= g.numInputs && !isFreshNonAliasSlot(g, root)) {
+		key, ok := slotStorageKey(g, in, depth, inputKeys)
+		if !ok {
 			return false
 		}
-		protected[aliasKeyForRoot(g, root, inputGroups)] = true
+		protected[key] = true
 	}
 	for idx := mix.idx + 1; idx < ar.idx; idx++ {
 		if g.nodes[idx].pure {
@@ -323,14 +284,43 @@ func hcMixesInputsUnmutatedBetween(g *ssaGraph, mix, ar *ssaNode, inputGroups []
 			return false
 		}
 		for _, mutDst := range mutDsts {
-			dstRoot, ok := strictAliasRoot(g, mutDst)
-			if !ok || (dstRoot >= g.numInputs && !isFreshNonAliasSlot(g, dstRoot)) ||
-				protected[aliasKeyForRoot(g, dstRoot, inputGroups)] {
+			key, ok := slotStorageKey(g, mutDst, depth, inputKeys)
+			if !ok || protected[key] {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+func slotStorageKey(g *ssaGraph, slot uint32, depth int, inputKeys []slotAliasKey) (slotAliasKey, bool) {
+	for range len(g.nodes) + 1 {
+		p := g.producer(slot)
+		if p == nil || !isMayAliasOp(p.op) {
+			if slot >= g.numInputs {
+				if !isFreshNonAliasSlot(g, slot) {
+					return slotAliasKey{}, false
+				}
+				return slotAliasKey{scope: depth + 1, id: uint64(slot)}, true
+			}
+			if h := g.boundInputs[slot]; h != 0 {
+				return slotAliasKey{scope: -1, id: h}, true
+			}
+			if inputKeys != nil {
+				if int(slot) >= len(inputKeys) || inputKeys[slot].scope == 0 {
+					return slotAliasKey{}, false
+				}
+				return inputKeys[slot], true
+			}
+			return slotAliasKey{scope: depth + 1, id: uint64(slot)}, true
+		}
+		src, ok := selfSlotArg(p.op)
+		if !ok {
+			return slotAliasKey{}, false
+		}
+		slot = src
+	}
+	return slotAliasKey{}, false
 }
 
 func mutatedTargetSlots(op *pb.FunctionOp) ([]uint32, bool) {
@@ -355,21 +345,6 @@ func mutatedTargetSlots(op *pb.FunctionOp) ([]uint32, bool) {
 	default:
 		return nil, false
 	}
-}
-
-func strictAliasRoot(g *ssaGraph, slot uint32) (uint32, bool) {
-	for range len(g.nodes) + 1 {
-		p := g.producer(slot)
-		if p == nil || !isMayAliasOp(p.op) {
-			return slot, true
-		}
-		src, ok := selfSlotArg(p.op)
-		if !ok {
-			return 0, false
-		}
-		slot = src
-	}
-	return 0, false
 }
 
 func isFreshNonAliasSlot(g *ssaGraph, slot uint32) bool {
