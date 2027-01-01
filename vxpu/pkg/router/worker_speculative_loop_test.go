@@ -1735,6 +1735,42 @@ func TestSpeculativeLoopController_AdaptiveDrafterSelection(t *testing.T) {
 			t.Fatalf("choose after both poor = (%d, %v), want (0, true)", d, ok)
 		}
 	})
+
+	t.Run("sparse_zero_draft_verify_steps_probe_markov_and_back_off", func(t *testing.T) {
+		var ctrl speculativeLoopController
+		ctrl.register("s1", 7, 3, 3)
+
+		// 48 zero-draft verify steps + 2 drafted steps with 1 accepted token each yields ~1.04
+		// tok/verify-step rather than 2.0, so NGRAM must probe MARKOV instead of sticking.
+		sparseNgram := specStats(ngram, []int64{2, 2, 2}, []int64{2, 0, 0}, 0, 50, 55.0, 0.1)
+		if _, ok := ctrl.observe("s1", 7, sparseNgram); !ok {
+			t.Fatalf("expected sparse-match NGRAM to trigger MARKOV probe")
+		}
+		if d, drafter, ok := ctrl.choose("s1", 7); !ok || d != 3 || drafter != markov {
+			t.Fatalf("choose after sparse NGRAM = (%d, %v, %v), want (3, MARKOV, true)", d, drafter, ok)
+		}
+
+		// When MARKOV is equally sparse (48 zero-draft + 2 drafted), the controller backs off to K=0.
+		sparseMarkov := specStats(markov, []int64{2, 2, 2}, []int64{2, 0, 0}, 0, 50, 55.0, 0.1)
+		dec, ok := ctrl.observe("s1", 7, sparseMarkov)
+		if !ok || dec.Depth != 0 {
+			t.Fatalf("sparse MARKOV observe = (%+v, %v), want depth 0 backoff", dec, ok)
+		}
+		if d, _, ok := ctrl.choose("s1", 7); !ok || d != 0 {
+			t.Fatalf("choose after sparse MARKOV = (%d, %v), want (0, true)", d, ok)
+		}
+
+		// Exponential decay must also trigger on verifyStepCount when draftedByPos[0] stays small.
+		var decayCtrl speculativeLoopController
+		decayCtrl.register("s1", 8, 3, 3)
+		for range 6 {
+			decayCtrl.observe("s1", 8, specStats(ngram, []int64{1, 1, 1}, []int64{0, 0, 0}, 0, 60, 60.0, 0.1))
+		}
+		st := decayCtrl.fns[speculativeFnKey{sessionID: "s1", handle: 8}]
+		if got := st.drafters[ngram].verifyStepCount; got > speculativeStatsDecayWindow {
+			t.Fatalf("verifyStepCount = %d after zero-draft-heavy calls, want decay <= %d", got, speculativeStatsDecayWindow)
+		}
+	})
 }
 
 func TestTensorWorker_WhileLoopSpeculativeDecode(t *testing.T) {

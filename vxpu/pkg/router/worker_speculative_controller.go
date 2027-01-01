@@ -192,8 +192,19 @@ func scoreDrafter(st *speculativeFnState, drafter pb.SpeculationDrafter) bool {
 	if ds == nil || len(ds.draftedByPos) == 0 || ds.draftedByPos[0] <= 0 {
 		return false
 	}
+	drafted := slices.Clone(ds.draftedByPos)
+	// Zero-draft verify steps pay full verify width for one token without
+	// incrementing draftedByPos. Fold them into the drafted denominator so
+	// survival probabilities reflect every verify step.
+	if zeroDraft := ds.verifyStepCount - drafted[0]; zeroDraft > 0 {
+		for i := range drafted {
+			if drafted[i] > 0 {
+				drafted[i] += zeroDraft
+			}
+		}
+	}
 	acc := &kernelplan.SpeculationAcceptance{
-		DraftedByPosition:  slices.Clone(ds.draftedByPos),
+		DraftedByPosition:  drafted,
 		AcceptedByPosition: slices.Clone(ds.acceptedByPos),
 	}
 	ds.lastDecision = kernelplan.ChooseSpeculationDepth(st.maxDepth, acc, speculativeLoopCost(st, drafter), true)
@@ -337,7 +348,11 @@ func accumulateSpeculationStats(ds *speculativeDrafterStats, stats *pb.Speculati
 	ds.draftStepTotalMs += max(stats.GetDraftStepTotalMs(), 0)
 
 	// Apply exponential window decay so recent workload acceptance shifts take effect.
-	if len(ds.draftedByPos) > 0 && ds.draftedByPos[0] > speculativeStatsDecayWindow {
+	windowSteps := ds.verifyStepCount
+	if len(ds.draftedByPos) > 0 {
+		windowSteps = max(ds.draftedByPos[0], windowSteps)
+	}
+	if windowSteps > speculativeStatsDecayWindow {
 		for i := range ds.draftedByPos {
 			ds.draftedByPos[i] /= 2
 			ds.acceptedByPos[i] /= 2
