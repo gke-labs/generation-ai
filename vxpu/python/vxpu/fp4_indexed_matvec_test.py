@@ -15,18 +15,24 @@
 
 """Unit tests for vxpu::fp4_indexed_matvec and vxpu::fp4_indexed_matvec_swiglu."""
 
+import contextlib
 import unittest
 from typing import Any, cast
+from unittest import mock
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 import torch.nn.functional as F
 
 from . import lower, ops, plan, testutil, worker_server
 from .kernel_tools import check as kernel_check
 from .kernel_tools import score as kernel_score
+from .kernels import _triton_util
 from .kernels import fp4_indexed_matvec as op_mod
 from .kernels import fp4_indexed_matvec_swiglu as swiglu_op_mod
 from .kernels import fp4_indexed_matvec_weighted_sum as ws_op_mod
+from .kernels import fp8_block_linear as fp8_block_mod
+from .kernels import fp8_block_linear_swiglu as fp8_block_swiglu_mod
 from .kernels.fp4_indexed_matvec import gpu_triton as fp4_matvec_triton
 from .models import layers
 
@@ -926,6 +932,217 @@ class FP4IndexedMatvecTest(unittest.TestCase):
         self.assertIn("vxpu_triton.fp4_indexed_matvec_weighted_sum", gm.code)
         want_l = cast(torch.Tensor, ref.fn(x, w, s, idx, wt, res))
         torch.testing.assert_close(cast(torch.Tensor, gm(x, idx, wt, res)), want_l, rtol=2e-2, atol=2e-2)
+
+    @staticmethod
+    def _build_shared_expert_overlap_inputs(
+        device: str,
+        *,
+        m: int,
+        hidden: int,
+        sh_inter: int,
+        routed_inter: int,
+        num_experts: int,
+        top_k: int,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        x, sh_gu_w, sh_gu_s, _, _, _, _ = fp8_block_swiglu_mod.inputs(
+            f"{m}x{hidden}->{2 * sh_inter} bn=32 bk=32 limit=10", device=device, seed=610
+        )
+        _, sh_dn_w, sh_dn_s, _, _, _ = fp8_block_mod.inputs(
+            f"{m}x{sh_inter}->{hidden} bn=32 bk=32", device=device, seed=611
+        )
+        _, r_gu_w, r_gu_s, idx, _ = swiglu_op_mod.inputs(
+            f"{m}x{hidden}->{2 * routed_inter} e={num_experts} k={top_k} limit=10",
+            device=device,
+            seed=612,
+        )
+        _, r_dn_w, r_dn_s, _, wt, _ = ws_op_mod.inputs(
+            f"{m}x{routed_inter}->{hidden} e={num_experts} k={top_k}",
+            device=device,
+            seed=613,
+        )
+        return x, idx, wt, sh_gu_w, sh_gu_s, sh_dn_w, sh_dn_s, r_gu_w, r_gu_s, r_dn_w, r_dn_s
+
+    def test_shared_expert_side_stream_cpu_and_fake(self) -> None:
+        x, idx, wt, sh_gu_w, sh_gu_s, sh_dn_w, sh_dn_s, r_gu_w, r_gu_s, r_dn_w, r_dn_s = (
+            self._build_shared_expert_overlap_inputs(
+                "cpu", m=1, hidden=128, sh_inter=64, routed_inter=64, num_experts=8, top_k=2
+            )
+        )
+        mod_seq = _SharedExpertOverlapModule(sh_gu_w, sh_gu_s, sh_dn_w, sh_dn_s, r_gu_w, r_gu_s, r_dn_w, r_dn_s, False)
+        mod_side = _SharedExpertOverlapModule(sh_gu_w, sh_gu_s, sh_dn_w, sh_dn_s, r_gu_w, r_gu_s, r_dn_w, r_dn_s, True)
+
+        want = mod_seq(x, idx, wt)
+        got = mod_side(x, idx, wt)
+        torch.testing.assert_close(got, want, atol=0.0, rtol=0.0)
+
+        # Verify side_stream_context and wait_side_stream are invoked only when enabled.
+        events: list[str] = []
+
+        @contextlib.contextmanager
+        def _trace_side(device: torch.device, *, fork: bool = True) -> Any:
+            events.append(f"enter({device.type},fork={fork})")
+            yield None
+            events.append(f"exit({device.type})")
+
+        def _trace_wait(device: torch.device) -> None:
+            events.append(f"wait({device.type})")
+
+        with (
+            mock.patch.object(ops, "side_stream_context", side_effect=_trace_side),
+            mock.patch("vxpu.kernels.fp8_block_linear.reference.side_stream_context", side_effect=_trace_side),
+            mock.patch.object(_triton_util, "wait_side_stream", side_effect=_trace_wait),
+        ):
+            _ = mod_seq(x, idx, wt)
+            self.assertEqual(events, [])
+            _ = mod_side(x, idx, wt)
+            self.assertEqual(
+                events,
+                ["enter(cpu,fork=True)", "exit(cpu)", "enter(cpu,fork=True)", "exit(cpu)", "wait(cpu)"],
+            )
+
+        # Verify default-omitted trailing flags remain backwards compatible.
+        sh_mid_def = cast(torch.Tensor, ops.fp8_block_linear_swiglu(x, sh_gu_w, sh_gu_s, None, 32, 32, 10.0))
+        sh_out_def = cast(torch.Tensor, ops.fp8_block_linear(sh_mid_def, sh_dn_w, sh_dn_s, None, 32, 32))
+        routed_def = cast(torch.Tensor, ops.fp4_indexed_matvec_swiglu(x, r_gu_w, r_gu_s, idx, 10.0))
+        out_def = cast(torch.Tensor, ops.fp4_indexed_matvec_weighted_sum(routed_def, r_dn_w, r_dn_s, idx, wt, sh_out_def))
+        torch.testing.assert_close(out_def, want, atol=0.0, rtol=0.0)
+
+        with FakeTensorMode() as mode:
+            fx, fidx, fwt = mode.from_tensor(x), mode.from_tensor(idx), mode.from_tensor(wt)
+            fsh_gu_w, fsh_gu_s = mode.from_tensor(sh_gu_w), mode.from_tensor(sh_gu_s)
+            fsh_dn_w, fsh_dn_s = mode.from_tensor(sh_dn_w), mode.from_tensor(sh_dn_s)
+            fr_gu_w, fr_gu_s = mode.from_tensor(r_gu_w), mode.from_tensor(r_gu_s)
+            fr_dn_w, fr_dn_s = mode.from_tensor(r_dn_w), mode.from_tensor(r_dn_s)
+            f_mid = cast(torch.Tensor, ops.fp8_block_linear_swiglu(fx, fsh_gu_w, fsh_gu_s, None, 32, 32, 10.0, True))
+            f_sh = cast(torch.Tensor, ops.fp8_block_linear(f_mid, fsh_dn_w, fsh_dn_s, None, 32, 32, True))
+            f_rt = cast(torch.Tensor, ops.fp4_indexed_matvec_swiglu(fx, fr_gu_w, fr_gu_s, fidx, 10.0))
+            f_out = cast(torch.Tensor, ops.fp4_indexed_matvec_weighted_sum(f_rt, fr_dn_w, fr_dn_s, fidx, fwt, f_sh, True))
+            self.assertEqual(tuple(f_out.shape), tuple(x.shape))
+            self.assertEqual(f_out.dtype, x.dtype)
+
+        gm = torch.export.export(mod_side, (x, idx, wt)).module()
+        lower.lower(gm, plan.Plan("cpu"))
+        torch.testing.assert_close(cast(torch.Tensor, gm(x, idx, wt)), want, atol=0.0, rtol=0.0)
+
+    @testutil.requires_cuda_triton
+    def test_gpu_shared_expert_side_stream_overlap_cudagraph_and_compile(self) -> None:
+        x, idx, wt, sh_gu_w, sh_gu_s, sh_dn_w, sh_dn_s, r_gu_w, r_gu_s, r_dn_w, r_dn_s = (
+            self._build_shared_expert_overlap_inputs(
+                "cuda", m=1, hidden=5120, sh_inter=576, routed_inter=1152, num_experts=32, top_k=6
+            )
+        )
+        seq_mod = _SharedExpertOverlapModule(sh_gu_w, sh_gu_s, sh_dn_w, sh_dn_s, r_gu_w, r_gu_s, r_dn_w, r_dn_s, False)
+        side_mod = _SharedExpertOverlapModule(sh_gu_w, sh_gu_s, sh_dn_w, sh_dn_s, r_gu_w, r_gu_s, r_dn_w, r_dn_s, True)
+
+        want = seq_mod(x, idx, wt)
+        got = side_mod(x, idx, wt)
+        torch.testing.assert_close(got, want, atol=0.0, rtol=0.0)
+
+        # Also verify M > 1 fallback SwiGLU path inside side_stream_context.
+        x4 = x.repeat(4, 1) * torch.linspace(0.7, 1.3, 4, device="cuda", dtype=x.dtype).unsqueeze(1)
+        idx4 = idx.repeat(4, 1)
+        wt4 = wt.repeat(4, 1)
+        torch.testing.assert_close(side_mod(x4, idx4, wt4), seq_mod(x4, idx4, wt4), atol=0.0, rtol=0.0)
+
+        # Manual CUDA Graph capture/replay with side-stream fork/join inside capture.
+        buf_x, buf_idx, buf_wt = x.clone(), idx.clone(), wt.clone()
+        _ = side_mod(buf_x, buf_idx, buf_wt)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            cg_out = side_mod(buf_x, buf_idx, buf_wt)
+        for step in range(3):
+            step_x = x * (1.0 + 0.1 * step)
+            step_idx = (idx + step) % 32
+            step_wt = torch.softmax(wt + 0.1 * step, dim=-1)
+            buf_x.copy_(step_x)
+            buf_idx.copy_(step_idx)
+            buf_wt.copy_(step_wt)
+            graph.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(cg_out, seq_mod(step_x, step_idx, step_wt), atol=0.0, rtol=0.0)
+
+        # torch.compile(mode="reduce-overhead") across changing inputs.
+        try:
+            compiled: Any = torch.compile(side_mod, mode="reduce-overhead", fullgraph=True)
+            for step in range(4):
+                step_x = x * (1.0 - 0.05 * step)
+                step_idx = (idx + 2 * step) % 32
+                step_wt = torch.softmax(wt - 0.05 * step, dim=-1)
+                ref_out = seq_mod(step_x, step_idx, step_wt)
+                torch.compiler.cudagraph_mark_step_begin()
+                out = cast(torch.Tensor, compiled(step_x, step_idx, step_wt))
+                torch.testing.assert_close(out, ref_out, atol=0.0, rtol=0.0)
+        finally:
+            torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
+
+        # Export + vxpu.lower lowering preserves side-stream flags and exact parity.
+        gm = torch.export.export(side_mod, (x, idx, wt)).module()
+        lower.lower(gm, plan.Plan("cuda"))
+        self.assertIn("vxpu_triton.fp4_indexed_matvec_weighted_sum", gm.code)
+        if torch.cuda.get_device_capability(x.device) >= (8, 9):
+            self.assertIn("vxpu_triton.fp8_block_linear_swiglu", gm.code)
+            self.assertIn("vxpu_triton.fp8_block_linear", gm.code)
+        torch.testing.assert_close(cast(torch.Tensor, gm(x, idx, wt)), want, atol=0.0, rtol=0.0)
+
+
+class _SharedExpertOverlapModule(torch.nn.Module):
+    """Runs FP8 shared expert on the side stream concurrently with FP4 routed experts."""
+
+    def __init__(
+        self,
+        sh_gu_w: torch.Tensor,
+        sh_gu_s: torch.Tensor,
+        sh_dn_w: torch.Tensor,
+        sh_dn_s: torch.Tensor,
+        r_gu_w: torch.Tensor,
+        r_gu_s: torch.Tensor,
+        r_dn_w: torch.Tensor,
+        r_dn_s: torch.Tensor,
+        use_side: bool,
+    ) -> None:
+        super().__init__()
+        self.register_buffer("sh_gu_w", sh_gu_w)
+        self.register_buffer("sh_gu_s", sh_gu_s)
+        self.register_buffer("sh_dn_w", sh_dn_w)
+        self.register_buffer("sh_dn_s", sh_dn_s)
+        self.register_buffer("r_gu_w", r_gu_w)
+        self.register_buffer("r_gu_s", r_gu_s)
+        self.register_buffer("r_dn_w", r_dn_w)
+        self.register_buffer("r_dn_s", r_dn_s)
+        self.use_side = use_side
+
+    def forward(self, x: torch.Tensor, idx: torch.Tensor, wt: torch.Tensor) -> torch.Tensor:
+        sh_mid = cast(
+            torch.Tensor,
+            ops.fp8_block_linear_swiglu(x, self.sh_gu_w, self.sh_gu_s, None, 32, 32, 10.0, self.use_side),
+        )
+        sh_out = cast(
+            torch.Tensor,
+            ops.fp8_block_linear(sh_mid, self.sh_dn_w, self.sh_dn_s, None, 32, 32, self.use_side),
+        )
+        routed_mid = cast(
+            torch.Tensor,
+            ops.fp4_indexed_matvec_swiglu(x, self.r_gu_w, self.r_gu_s, idx, 10.0),
+        )
+        return cast(
+            torch.Tensor,
+            ops.fp4_indexed_matvec_weighted_sum(
+                routed_mid, self.r_dn_w, self.r_dn_s, idx, wt, sh_out, self.use_side
+            ),
+        )
 
 
 if __name__ == "__main__":

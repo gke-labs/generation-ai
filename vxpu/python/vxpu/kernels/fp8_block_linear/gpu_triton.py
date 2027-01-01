@@ -15,9 +15,12 @@
 
 """Fused Triton CUDA variants (gpu_triton) of vxpu::fp8_block_linear(_swiglu)."""
 
+import contextlib
+from contextlib import AbstractContextManager
 from typing import Any, Optional, cast
 
 import torch
+from torch._subclasses.fake_tensor import is_fake
 
 from ... import plan
 from .. import variant
@@ -28,6 +31,7 @@ from .._triton_util import (
     next_pow2,
     register_triton_op,
     require_cuda_triton,
+    side_stream_context,
     wrap_triton,
 )
 from . import (
@@ -416,6 +420,7 @@ def _run_fp8_block_linear(
     fuse_swiglu: bool = False,
     swiglu_limit: float = 0.0,
     *,
+    side_stream: bool = False,
     traced: bool = False,
 ) -> torch.Tensor:
     """Validates inputs and executes block-scaled FP8 linear (with optional SwiGLU) on CUDA."""
@@ -431,39 +436,50 @@ def _run_fp8_block_linear(
         else validate_fp8_block_linear_args(x, weight, weight_scale_inv, bias, block_n, block_k)
     )
     is_2d = x.ndim == 2
-    x2 = x if is_2d else x.reshape(-1, K)
-    if not x2.is_contiguous():
-        x2 = x2.contiguous()
-    M: int | torch.SymInt = x2.shape[0]
+    M: int | torch.SymInt = x.numel() // K
     if type(M) is int and M == 0:
         y = torch.empty((0, N), dtype=x.dtype, device=x.device)
         return y if is_2d else y.reshape(tuple(x.shape[:-1]) + (N,))
 
-    w_c = weight if weight.is_contiguous() else weight.contiguous()
-    sc_c = weight_scale_inv if weight_scale_inv.is_contiguous() else weight_scale_inv.contiguous()
-    bias_c = None if bias is None else (bias if bias.is_contiguous() else bias.contiguous())
-    sk = int(sc_c.shape[1])
+    sk = int(weight_scale_inv.shape[1])
+    use_side = side_stream and not is_fake(x)
+    main_stream = torch.cuda.current_stream(x.device) if (use_side and x.is_cuda) else None
+    stream_ctx: AbstractContextManager[torch.cuda.Stream | None] = (
+        side_stream_context(x.device) if use_side else contextlib.nullcontext()
+    )
+    need_y = (not fuse_swiglu) or (type(M) is int and M == 1)
+    y = torch.empty((M, N), dtype=x.dtype, device=x.device) if need_y else None
 
-    if fuse_swiglu:
-        if type(M) is int and M == 1:
-            y = torch.empty((1, N), dtype=x.dtype, device=x.device)
-            bias_arg = bias_c if bias_c is not None else sc_c
-            with launch_device_context(x.device, traced=traced):
+    with launch_device_context(x.device, traced=traced), stream_ctx as side:
+        if side is not None:
+            for tensor in (x, weight, weight_scale_inv, bias, y):
+                if tensor is not None:
+                    tensor.record_stream(side)
+        x2 = x if is_2d else x.reshape(-1, K)
+        if not x2.is_contiguous():
+            x2 = x2.contiguous()
+        w_c = weight if weight.is_contiguous() else weight.contiguous()
+        sc_c = weight_scale_inv if weight_scale_inv.is_contiguous() else weight_scale_inv.contiguous()
+        bias_c = None if bias is None else (bias if bias.is_contiguous() else bias.contiguous())
+
+        if fuse_swiglu:
+            if y is not None:
+                bias_arg = bias_c if bias_c is not None else sc_c
                 if _try_launch_m1_matvec(
                     x2, w_c, sc_c, bias_arg, y, N, K, sk, block_n, block_k,
                     bias_c is not None, True, swiglu_limit, traced=traced,
                 ):
                     return y if is_2d else y.reshape(tuple(x.shape[:-1]) + (N,))
-        y_gu = torch.empty((M, 2 * N), dtype=torch.float32, device=x.device)
-        with launch_device_context(x.device, traced=traced):
+            y_gu = torch.empty((M, 2 * N), dtype=torch.float32, device=x.device)
             _launch_fp8_block_linear(
                 x2, w_c, sc_c, bias_c, y_gu, M, 2 * N, K, sk, block_n, block_k, traced=traced
             )
-        y = apply_swiglu_f32(y_gu, swiglu_limit).to(x.dtype)
-        return y if is_2d else y.reshape(tuple(x.shape[:-1]) + (N,))
+            y = apply_swiglu_f32(y_gu, swiglu_limit).to(x.dtype)
+            if side is not None and main_stream is not None:
+                y.record_stream(main_stream)
+            return y if is_2d else y.reshape(tuple(x.shape[:-1]) + (N,))
 
-    y = torch.empty((M, N), dtype=x.dtype, device=x.device)
-    with launch_device_context(x.device, traced=traced):
+        assert y is not None
         _launch_fp8_block_linear(
             x2, w_c, sc_c, bias_c, y, M, N, K, sk, block_n, block_k, traced=traced
         )
@@ -478,8 +494,11 @@ def _fp8_block_linear_triton_op(
     bias: Optional[torch.Tensor],
     block_n: int,
     block_k: int,
+    side_stream: bool = False,
 ) -> torch.Tensor:
-    return _run_fp8_block_linear(x, weight, weight_scale_inv, bias, block_n, block_k, traced=True)
+    return _run_fp8_block_linear(
+        x, weight, weight_scale_inv, bias, block_n, block_k, side_stream=side_stream, traced=True
+    )
 
 
 @variant(
@@ -493,6 +512,7 @@ def gpu_triton(
     bias: Optional[torch.Tensor] = None,
     block_n: int = DEFAULT_BLOCK_N,
     block_k: int = DEFAULT_BLOCK_K,
+    side_stream: bool = False,
     *,
     tk: Any = None,
 ) -> torch.Tensor:
@@ -501,10 +521,19 @@ def gpu_triton(
         op_ns: Any = getattr(torch.ops, "vxpu_triton")
         return cast(
             torch.Tensor,
-            op_ns.fp8_block_linear(x, weight, weight_scale_inv, bias, int(block_n), int(block_k)),
+            op_ns.fp8_block_linear(
+                x, weight, weight_scale_inv, bias, int(block_n), int(block_k), bool(side_stream)
+            ),
         )
     return _run_fp8_block_linear(
-        x, weight, weight_scale_inv, bias, int(block_n), int(block_k), traced=False
+        x,
+        weight,
+        weight_scale_inv,
+        bias,
+        int(block_n),
+        int(block_k),
+        side_stream=side_stream,
+        traced=False,
     )
 
 
@@ -517,9 +546,19 @@ def _fp8_block_linear_swiglu_triton_op(
     block_n: int,
     block_k: int,
     swiglu_limit: float = 0.0,
+    side_stream: bool = False,
 ) -> torch.Tensor:
     return _run_fp8_block_linear(
-        x, weight, weight_scale_inv, bias, block_n, block_k, True, swiglu_limit, traced=True
+        x,
+        weight,
+        weight_scale_inv,
+        bias,
+        block_n,
+        block_k,
+        True,
+        swiglu_limit,
+        side_stream=side_stream,
+        traced=True,
     )
 
 
@@ -537,6 +576,7 @@ def gpu_triton_swiglu(
     block_n: int = DEFAULT_BLOCK_N,
     block_k: int = DEFAULT_BLOCK_K,
     swiglu_limit: float = 0.0,
+    side_stream: bool = False,
     *,
     tk: Any = None,
 ) -> torch.Tensor:
@@ -546,7 +586,14 @@ def gpu_triton_swiglu(
         return cast(
             torch.Tensor,
             op_ns.fp8_block_linear_swiglu(
-                x, weight, weight_scale_inv, bias, int(block_n), int(block_k), float(swiglu_limit)
+                x,
+                weight,
+                weight_scale_inv,
+                bias,
+                int(block_n),
+                int(block_k),
+                float(swiglu_limit),
+                bool(side_stream),
             ),
         )
     return _run_fp8_block_linear(
@@ -558,5 +605,6 @@ def gpu_triton_swiglu(
         int(block_k),
         True,
         float(swiglu_limit),
+        side_stream=side_stream,
         traced=False,
     )

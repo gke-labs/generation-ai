@@ -22,6 +22,7 @@ import torch.nn.functional as F
 from torch._subclasses.fake_tensor import is_fake
 
 from ... import ops, plan
+from .. import _triton_util
 from . import (
     validate_fp4_indexed_matvec_args,
     validate_fp4_indexed_matvec_swiglu_args,
@@ -298,11 +299,14 @@ def _eval_fp4_indexed_matvec_weighted_sum(
     expert_indices: torch.Tensor,
     expert_weights: torch.Tensor,
     residual: Optional[torch.Tensor] = None,
+    wait_side_stream: bool = False,
 ) -> torch.Tensor:
     """Computes float32-accumulated weighted expert sum plus optional residual for FP4 weights."""
     E, N, K, _, top_k = validate_fp4_indexed_matvec_weighted_sum_args(
         x, packed_weight, scale, expert_indices, expert_weights, residual
     )
+    if wait_side_stream and not is_fake(x):
+        _triton_util.wait_side_stream(x.device)
     m = expert_indices.shape[0]
     if type(m) is int and m == 0:
         return x.new_empty((0, N))
@@ -357,13 +361,16 @@ def fp4_indexed_matvec_weighted_sum(
     expert_indices: torch.Tensor,
     expert_weights: torch.Tensor,
     residual: Optional[torch.Tensor] = None,
+    wait_side_stream: bool = False,
 ) -> torch.Tensor:
     """Computes weighted sum across active FP4 E2M1 experts with optional residual add.
 
     Computes sum_k(expert_weights[m, k] * fp4_matvec(x[m, k], W[expert_indices[m, k]])) + residual[m]
     in float32 and casts to x.dtype. Accepts x as [M, top_k, K], [top_k, K] (M=1), or
     [B, S, top_k, K] (M=B*S) in bfloat16 or float16, expert_indices and expert_weights as
-    [M, top_k], and optional residual [M, N]. Returns [M, N] in x.dtype.
+    [M, top_k], and optional residual [M, N]. Returns [M, N] in x.dtype. When
+    ``wait_side_stream`` is True on CUDA, joins the cached side stream into the current
+    stream before launching so a side-stream residual tensor is safe to read.
     """
     _, N, _, _, _ = validate_fp4_indexed_matvec_weighted_sum_args(
         x, packed_weight, scale, expert_indices, expert_weights, residual
@@ -380,7 +387,8 @@ def fp4_indexed_matvec_weighted_sum(
             expert_indices,
             expert_weights,
             residual,
-        ).fn(x, packed_weight, scale, expert_indices, expert_weights, residual),
+            wait_side_stream,
+        ).fn(x, packed_weight, scale, expert_indices, expert_weights, residual, wait_side_stream),
     )
 
 
@@ -392,8 +400,10 @@ def _fp4_indexed_matvec_weighted_sum_context(
     expert_indices: torch.Tensor,
     expert_weights: torch.Tensor,
     residual: Optional[torch.Tensor] = None,
+    wait_side_stream: bool = False,
 ) -> tuple[str, str, dict[str, Any]]:
     """Extracts device type, shape summary, and metadata for vxpu::fp4_indexed_matvec_weighted_sum."""
+    del wait_side_stream
     E, N, K, num_blocks, top_k = validate_fp4_indexed_matvec_weighted_sum_args(
         x, packed_weight, scale, expert_indices, expert_weights, residual
     )
@@ -426,9 +436,10 @@ def _fp4_indexed_matvec_weighted_sum_reference(
     expert_indices: torch.Tensor,
     expert_weights: torch.Tensor,
     residual: Optional[torch.Tensor] = None,
+    wait_side_stream: bool = False,
 ) -> torch.Tensor:
     return _eval_fp4_indexed_matvec_weighted_sum(
-        x, packed_weight, scale, expert_indices, expert_weights, residual
+        x, packed_weight, scale, expert_indices, expert_weights, residual, wait_side_stream
     )
 
 
@@ -440,7 +451,9 @@ def _fp4_indexed_matvec_weighted_sum_fake(
     expert_indices: torch.Tensor,
     expert_weights: torch.Tensor,
     residual: Optional[torch.Tensor] = None,
+    wait_side_stream: bool = False,
 ) -> torch.Tensor:
+    del wait_side_stream
     _, N, _, _, _ = validate_fp4_indexed_matvec_weighted_sum_args(
         x, packed_weight, scale, expert_indices, expert_weights, residual
     )
