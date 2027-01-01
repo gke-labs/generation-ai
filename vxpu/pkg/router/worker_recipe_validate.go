@@ -62,10 +62,30 @@ func (e *RecipeValidationError) Unwrap() []error {
 			errs = append(errs, r.Err)
 		}
 	}
-	if e.LastErr != nil && !slices.Contains(errs, e.LastErr) {
+	if e.LastErr != nil && !slices.ContainsFunc(errs, func(err error) bool { return errors.Is(err, e.LastErr) }) {
 		errs = append(errs, e.LastErr)
 	}
 	return errs
+}
+
+func validateRecipeCandidate(cfg OptimizationRecipeSearchConfig, baseline, candidate *pb.DefineFunctionRequest, recipe OptimizationRecipe, graphFP string, rejected *[]RejectedOptimizationCandidate) error {
+	if cfg.Validator == nil {
+		return nil
+	}
+	err := cfg.Validator(baseline, candidate, cloneOptimizationRecipe(recipe))
+	if err == nil {
+		return nil
+	}
+	rej := RejectedOptimizationCandidate{
+		Recipe:           cloneOptimizationRecipe(recipe),
+		GraphFingerprint: graphFP,
+		Err:              err,
+	}
+	*rejected = append(*rejected, rej)
+	if cfg.OnRejected != nil {
+		cfg.OnRejected(rej)
+	}
+	return err
 }
 
 // TensorTolerance configures absolute and relative thresholds for CheckTensorClose.
@@ -88,7 +108,7 @@ func DefaultTensorTolerance(dtype string) (TensorTolerance, error) {
 		return TensorTolerance{Atol: 1e-2, Rtol: 1.6e-2}, nil
 	case "float16":
 		return TensorTolerance{Atol: 1e-3, Rtol: 1e-3}, nil
-	case "int64", "int32":
+	case "int64", "int32", "bool":
 		return TensorTolerance{}, nil
 	default:
 		return TensorTolerance{}, fmt.Errorf("unsupported tensor dtype %q", dtype)
@@ -131,10 +151,24 @@ func CheckTensorClose(baseline, candidate *pb.GetTensorResponse, tol TensorToler
 	if int64(len(baseData)) != wantBytes || int64(len(candData)) != wantBytes {
 		return fmt.Errorf("tensor byte length mismatch for %s %v: want=%d baseline=%d candidate=%d", baseDtype, baseMeta.GetShape(), wantBytes, len(baseData), len(candData))
 	}
-	if baseDtype == "int64" || baseDtype == "int32" {
+	switch baseDtype {
+	case "bool":
+		return checkBoolTensorClose(baseData, candData, int(numElems))
+	case "int64", "int32":
 		return checkIntTensorClose(baseDtype, baseData, candData, int(numElems), tol)
+	default:
+		return checkFloatTensorClose(baseDtype, baseData, candData, int(numElems), tol)
 	}
-	return checkFloatTensorClose(baseDtype, baseData, candData, int(numElems), tol)
+}
+
+func checkBoolTensorClose(baseData, candData []byte, numElems int) error {
+	for i := range numElems {
+		b, c := baseData[i] != 0, candData[i] != 0
+		if b != c {
+			return fmt.Errorf("bool element mismatch at index %d: baseline=%v candidate=%v", i, b, c)
+		}
+	}
+	return nil
 }
 
 func checkFloatTensorClose(dtype string, baseData, candData []byte, numElems int, tol TensorTolerance) error {
@@ -143,11 +177,20 @@ func checkFloatTensorClose(dtype string, baseData, candData []byte, numElems int
 		if math.IsNaN(b) || math.IsInf(b, 0) || math.IsNaN(c) || math.IsInf(c, 0) {
 			return fmt.Errorf("non-finite %s element at index %d: baseline=%v candidate=%v", dtype, i, b, c)
 		}
-		if diff, limit := math.Abs(c-b), tol.Atol+tol.Rtol*math.Abs(b); diff > limit {
-			return fmt.Errorf("%s element mismatch at index %d: baseline=%g candidate=%g diff=%g limit=%g", dtype, i, b, c, diff, limit)
+		if floatDiffExceedsLimit(b, c, tol) {
+			return fmt.Errorf("%s element mismatch at index %d: baseline=%g candidate=%g diff=%g limit=%g", dtype, i, b, c, math.Abs(c-b), tol.Atol+tol.Rtol*math.Abs(b))
 		}
 	}
 	return nil
+}
+
+func floatDiffExceedsLimit(b, c float64, tol TensorTolerance) bool {
+	diff := math.Abs(c - b)
+	limit := tol.Atol + tol.Rtol*math.Abs(b)
+	if math.IsInf(diff, 0) || math.IsInf(limit, 0) {
+		return math.Abs(c*0.5-b*0.5) > tol.Atol*0.5+tol.Rtol*math.Abs(b*0.5)
+	}
+	return diff > limit
 }
 
 func checkIntTensorClose(dtype string, baseData, candData []byte, numElems int, tol TensorTolerance) error {

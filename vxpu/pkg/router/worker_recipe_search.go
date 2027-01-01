@@ -99,20 +99,9 @@ func SearchOptimizationRecipe(req *pb.DefineFunctionRequest, device string, cfg 
 			return summary
 		}
 		seenGraphs[graphFP] = struct{}{}
-		if cfg.Validator != nil {
-			if err := cfg.Validator(req, rewritten, cloneOptimizationRecipe(cand)); err != nil {
-				rej := RejectedOptimizationCandidate{
-					Recipe:           cloneOptimizationRecipe(cand),
-					GraphFingerprint: graphFP,
-					Err:              err,
-				}
-				rejected = append(rejected, rej)
-				lastErr = err
-				if cfg.OnRejected != nil {
-					cfg.OnRejected(rej)
-				}
-				return summary
-			}
+		if err := validateRecipeCandidate(cfg, req, rewritten, cand, graphFP, &rejected); err != nil {
+			lastErr = err
+			return summary
 		}
 		trials++
 		micros, tps, err := eval(rewritten, cloneOptimizationRecipe(cand))

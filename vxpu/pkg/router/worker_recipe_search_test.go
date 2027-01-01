@@ -246,7 +246,25 @@ func TestSearchOptimizationRecipe_NumericalValidation(t *testing.T) {
 	if _, ok := failStore.Get(functionGraphSignature(req), "cuda"); ok {
 		t.Fatal("all-invalid search persisted a recipe to store")
 	}
+
+	// Uncomparable error values returned by Validator must not panic in RecipeValidationError.Unwrap.
+	uncompErr := uncomparableValidationError{details: []string{"mismatch"}}
+	_, err = SearchOptimizationRecipe(req, "cuda:0", OptimizationRecipeSearchConfig{
+		MaxTrials: 12,
+		Seed:      42,
+		Validator: func(_, _ *pb.DefineFunctionRequest, _ OptimizationRecipe) error { return uncompErr },
+	}, eval)
+	var gotUncomp uncomparableValidationError
+	if !errors.As(err, &gotUncomp) || !slices.Equal(gotUncomp.details, uncompErr.details) {
+		t.Fatalf("uncomparable validation error unwrap got err=%v matched=%v", err, gotUncomp)
+	}
 }
+
+type uncomparableValidationError struct {
+	details []string
+}
+
+func (e uncomparableValidationError) Error() string { return "uncomparable validation error" }
 
 func TestCheckTensorClose(t *testing.T) {
 	for _, dtype := range []string{"fp32", "float32", "bf16", "bfloat16", "fp16", "float16"} {
@@ -254,8 +272,10 @@ func TestCheckTensorClose(t *testing.T) {
 			t.Fatalf("DefaultTensorTolerance(%q) = (%+v, %v), want positive tolerances", dtype, tol, err)
 		}
 	}
-	if tol, err := DefaultTensorTolerance("int64"); err != nil || tol != (TensorTolerance{}) {
-		t.Fatalf("DefaultTensorTolerance(int64) = (%+v, %v), want zero tolerance", tol, err)
+	for _, dtype := range []string{"int64", "bool"} {
+		if tol, err := DefaultTensorTolerance(dtype); err != nil || tol != (TensorTolerance{}) {
+			t.Fatalf("DefaultTensorTolerance(%q) = (%+v, %v), want zero tolerance", dtype, tol, err)
+		}
 	}
 	f32 := func(shape []int64, vals ...float32) *pb.GetTensorResponse {
 		buf := make([]byte, len(vals)*4)
@@ -263,6 +283,13 @@ func TestCheckTensorClose(t *testing.T) {
 			binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(v))
 		}
 		return &pb.GetTensorResponse{Tensor: &pb.TensorMeta{Shape: shape, Dtype: "float32"}, Data: buf}
+	}
+	f64 := func(shape []int64, vals ...float64) *pb.GetTensorResponse {
+		buf := make([]byte, len(vals)*8)
+		for i, v := range vals {
+			binary.LittleEndian.PutUint64(buf[i*8:], math.Float64bits(v))
+		}
+		return &pb.GetTensorResponse{Tensor: &pb.TensorMeta{Shape: shape, Dtype: "float64"}, Data: buf}
 	}
 	f16 := func(shape []int64, bits ...uint16) *pb.GetTensorResponse {
 		buf := make([]byte, len(bits)*2)
@@ -278,6 +305,9 @@ func TestCheckTensorClose(t *testing.T) {
 		}
 		return &pb.GetTensorResponse{Tensor: &pb.TensorMeta{Shape: shape, Dtype: "int64"}, Data: buf}
 	}
+	boolT := func(shape []int64, vals ...byte) *pb.GetTensorResponse {
+		return &pb.GetTensorResponse{Tensor: &pb.TensorMeta{Shape: shape, Dtype: "bool"}, Data: vals}
+	}
 
 	okCases := []struct {
 		name      string
@@ -290,6 +320,8 @@ func TestCheckTensorClose(t *testing.T) {
 		{"bf16 within default tol", makeBF16Tensor([]int64{2}, 0x3f80, 0xc000), makeBF16Tensor([]int64{2}, 0x3f81, 0xc000), TensorTolerance{}},
 		{"fp16 normal and subnormal", f16([]int64{2}, 0x3c00, 0x0001), f16([]int64{2}, 0x3c01, 0x0002), TensorTolerance{}},
 		{"int64 exact large", i64([]int64{2}, 1<<60+1, -42), i64([]int64{2}, 1<<60+1, -42), TensorTolerance{}},
+		{"bool exact match", boolT([]int64{3}, 0, 1, 1), boolT([]int64{3}, 0, 1, 2), TensorTolerance{}},
+		{"fp64 scaled within tol", f64([]int64{1}, 1e308), f64([]int64{1}, -1e308), TensorTolerance{Atol: 1.5e308, Rtol: 1.0}},
 		{"custom tol", f32([]int64{1}, 1.0), f32([]int64{1}, 1.05), TensorTolerance{Atol: 0.1}},
 	}
 	for _, tc := range okCases {
@@ -312,6 +344,7 @@ func TestCheckTensorClose(t *testing.T) {
 		{"fp32 out of tol", f32([]int64{1}, 1.0), f32([]int64{1}, 1.01), TensorTolerance{}},
 		{"fp32 NaN candidate", f32([]int64{1}, 1.0), f32([]int64{1}, float32(math.NaN())), TensorTolerance{}},
 		{"fp32 Inf both", f32([]int64{1}, float32(math.Inf(1))), f32([]int64{1}, float32(math.Inf(1))), TensorTolerance{}},
+		{"fp64 overflow mismatch", f64([]int64{1}, 1e308), f64([]int64{1}, -1.7e308), TensorTolerance{Rtol: 2.0}},
 		{"bf16 out of tol", makeBF16Tensor([]int64{1}, 0x3f80), makeBF16Tensor([]int64{1}, 0x4000), TensorTolerance{}},
 		{"bf16 NaN", makeBF16Tensor([]int64{1}, 0x3f80), makeBF16Tensor([]int64{1}, 0x7fc0), TensorTolerance{}},
 		{"bf16 Inf", makeBF16Tensor([]int64{1}, 0x3f80), makeBF16Tensor([]int64{1}, 0xff80), TensorTolerance{}},
@@ -319,6 +352,7 @@ func TestCheckTensorClose(t *testing.T) {
 		{"fp16 NaN", f16([]int64{1}, 0x3c00), f16([]int64{1}, 0x7e00), TensorTolerance{}},
 		{"fp16 Inf", f16([]int64{1}, 0x3c00), f16([]int64{1}, 0x7c00), TensorTolerance{}},
 		{"int64 off by one large", i64([]int64{1}, 1<<60+1), i64([]int64{1}, 1<<60+2), TensorTolerance{}},
+		{"bool mismatch", boolT([]int64{2}, 0, 1), boolT([]int64{2}, 1, 1), TensorTolerance{}},
 	}
 	for _, tc := range failCases {
 		if err := CheckTensorClose(tc.base, tc.got, tc.tol); err == nil {
