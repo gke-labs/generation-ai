@@ -166,6 +166,164 @@ def hc_post_pre_rmsnorm_hc4_kernel(
 
 
 @triton.jit
+def hc_post_pre_rmsnorm_hc4_split_part_kernel(
+    y_ptr,
+    res_ptr,
+    post_ptr,
+    comb_ptr,
+    pre_ptr,
+    x_next_ptr,
+    h_ptr,
+    partial_ss_ptr,
+    N,
+    PSS_STRIDE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    EVEN_N: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    """Computes one split-N tile of x_next, pre-reduced h, and partial sum-of-squares for HC=4."""
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    row = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    n64 = tl.cast(N, tl.int64)
+    out_ty = x_next_ptr.dtype.element_ty
+
+    y_row = y_ptr + row * n64
+    res_row = res_ptr + row * (4 * n64)
+    post_row = post_ptr + row * 4
+    comb_row = comb_ptr + row * 16
+    pre_row = pre_ptr + row * 4
+    x_next_row = x_next_ptr + row * (4 * n64)
+    h_row = h_ptr + row * n64
+
+    p0 = tl.load(post_row + 0).to(tl.float32)
+    p1 = tl.load(post_row + 1).to(tl.float32)
+    p2 = tl.load(post_row + 2).to(tl.float32)
+    p3 = tl.load(post_row + 3).to(tl.float32)
+    pre0 = tl.load(pre_row + 0).to(tl.float32)
+    pre1 = tl.load(pre_row + 1).to(tl.float32)
+    pre2 = tl.load(pre_row + 2).to(tl.float32)
+    pre3 = tl.load(pre_row + 3).to(tl.float32)
+
+    c00 = tl.load(comb_row + 0).to(tl.float32)
+    c01 = tl.load(comb_row + 1).to(tl.float32)
+    c02 = tl.load(comb_row + 2).to(tl.float32)
+    c03 = tl.load(comb_row + 3).to(tl.float32)
+    c10 = tl.load(comb_row + 4).to(tl.float32)
+    c11 = tl.load(comb_row + 5).to(tl.float32)
+    c12 = tl.load(comb_row + 6).to(tl.float32)
+    c13 = tl.load(comb_row + 7).to(tl.float32)
+    c20 = tl.load(comb_row + 8).to(tl.float32)
+    c21 = tl.load(comb_row + 9).to(tl.float32)
+    c22 = tl.load(comb_row + 10).to(tl.float32)
+    c23 = tl.load(comb_row + 11).to(tl.float32)
+    c30 = tl.load(comb_row + 12).to(tl.float32)
+    c31 = tl.load(comb_row + 13).to(tl.float32)
+    c32 = tl.load(comb_row + 14).to(tl.float32)
+    c33 = tl.load(comb_row + 15).to(tl.float32)
+
+    offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    if EVEN_N:
+        y = tl.load(y_row + offs).to(tl.float32)
+        r0 = tl.load(res_row + 0 * n64 + offs).to(tl.float32)
+        r1 = tl.load(res_row + 1 * n64 + offs).to(tl.float32)
+        r2 = tl.load(res_row + 2 * n64 + offs).to(tl.float32)
+        r3 = tl.load(res_row + 3 * n64 + offs).to(tl.float32)
+
+        x0 = (p0 * y + c00 * r0 + c10 * r1 + c20 * r2 + c30 * r3).to(out_ty)
+        tl.store(x_next_row + 0 * n64 + offs, x0)
+        h_acc = pre0 * x0.to(tl.float32)
+        x1 = (p1 * y + c01 * r0 + c11 * r1 + c21 * r2 + c31 * r3).to(out_ty)
+        tl.store(x_next_row + 1 * n64 + offs, x1)
+        h_acc += pre1 * x1.to(tl.float32)
+        x2 = (p2 * y + c02 * r0 + c12 * r1 + c22 * r2 + c32 * r3).to(out_ty)
+        tl.store(x_next_row + 2 * n64 + offs, x2)
+        h_acc += pre2 * x2.to(tl.float32)
+        x3 = (p3 * y + c03 * r0 + c13 * r1 + c23 * r2 + c33 * r3).to(out_ty)
+        tl.store(x_next_row + 3 * n64 + offs, x3)
+        h_acc += pre3 * x3.to(tl.float32)
+
+        h_out = h_acc.to(out_ty)
+        tl.store(h_row + offs, h_out)
+        hf = h_out.to(tl.float32)
+        ss = tl.sum(hf * hf, axis=0)
+    else:
+        mask = offs < N
+        y = tl.load(y_row + offs, mask=mask, other=0.0).to(tl.float32)
+        r0 = tl.load(res_row + 0 * n64 + offs, mask=mask, other=0.0).to(tl.float32)
+        r1 = tl.load(res_row + 1 * n64 + offs, mask=mask, other=0.0).to(tl.float32)
+        r2 = tl.load(res_row + 2 * n64 + offs, mask=mask, other=0.0).to(tl.float32)
+        r3 = tl.load(res_row + 3 * n64 + offs, mask=mask, other=0.0).to(tl.float32)
+
+        x0 = (p0 * y + c00 * r0 + c10 * r1 + c20 * r2 + c30 * r3).to(out_ty)
+        tl.store(x_next_row + 0 * n64 + offs, x0, mask=mask)
+        h_acc = pre0 * x0.to(tl.float32)
+        x1 = (p1 * y + c01 * r0 + c11 * r1 + c21 * r2 + c31 * r3).to(out_ty)
+        tl.store(x_next_row + 1 * n64 + offs, x1, mask=mask)
+        h_acc += pre1 * x1.to(tl.float32)
+        x2 = (p2 * y + c02 * r0 + c12 * r1 + c22 * r2 + c32 * r3).to(out_ty)
+        tl.store(x_next_row + 2 * n64 + offs, x2, mask=mask)
+        h_acc += pre2 * x2.to(tl.float32)
+        x3 = (p3 * y + c03 * r0 + c13 * r1 + c23 * r2 + c33 * r3).to(out_ty)
+        tl.store(x_next_row + 3 * n64 + offs, x3, mask=mask)
+        h_acc += pre3 * x3.to(tl.float32)
+
+        h_out = h_acc.to(out_ty)
+        tl.store(h_row + offs, h_out, mask=mask)
+        hf = tl.where(mask, h_out.to(tl.float32), 0.0)
+        ss = tl.sum(hf * hf, axis=0)
+    tl.store(partial_ss_ptr + row * PSS_STRIDE + pid_n, ss)
+
+
+@triton.jit
+def hc_post_pre_rmsnorm_hc4_split_norm_kernel(
+    h_ptr,
+    w_ptr,
+    partial_ss_ptr,
+    x_normed_ptr,
+    N,
+    inv_n,
+    eps,
+    SPLIT_N: tl.constexpr,
+    PSS_STRIDE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    EVEN_N: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    """Reduces split-N partial sum-of-squares and applies RMSNorm to one output tile."""
+    row = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    n64 = tl.cast(N, tl.int64)
+    out_ty = x_normed_ptr.dtype.element_ty
+    inv_n_f32 = tl.cast(inv_n, tl.float32)
+    eps_f32 = tl.cast(eps, tl.float32)
+
+    offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    if EVEN_N:
+        # Preload read-only weight before gdc_wait so weight loads overlap pass 1.
+        w = tl.load(w_ptr + offs).to(tl.float32)
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
+        s_offs = tl.arange(0, PSS_STRIDE)
+        ss_vec = tl.load(partial_ss_ptr + row * PSS_STRIDE + s_offs, mask=s_offs < SPLIT_N, other=0.0)
+        h = tl.load(h_ptr + row * n64 + offs).to(tl.float32)
+        rstd = tl.rsqrt(tl.sum(ss_vec, axis=0) * inv_n_f32 + eps_f32)
+        tl.store(x_normed_ptr + row * n64 + offs, (h * rstd * w).to(out_ty))
+    else:
+        mask = offs < N
+        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
+        s_offs = tl.arange(0, PSS_STRIDE)
+        ss_vec = tl.load(partial_ss_ptr + row * PSS_STRIDE + s_offs, mask=s_offs < SPLIT_N, other=0.0)
+        h = tl.load(h_ptr + row * n64 + offs, mask=mask, other=0.0).to(tl.float32)
+        rstd = tl.rsqrt(tl.sum(ss_vec, axis=0) * inv_n_f32 + eps_f32)
+        tl.store(x_normed_ptr + row * n64 + offs, (h * rstd * w).to(out_ty), mask=mask)
+
+
+@triton.jit
 def hc_post_pre_rmsnorm_kernel(
     y_ptr,
     res_ptr,

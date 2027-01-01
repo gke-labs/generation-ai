@@ -24,6 +24,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from . import lower, ops, plan, testutil
 from .kernel_tools import check
 from .kernels import hc_post_pre_rmsnorm as fused_mod
+from .kernels.hc_post_pre_rmsnorm import gpu_triton as fused_triton
 
 
 def _unfused_reference(
@@ -92,6 +93,17 @@ class HCPostPreRMSNormTest(unittest.TestCase):
         res = check.run_check("vxpu::hc_post_pre_rmsnorm", "reference", "1x2x4x64", device="cpu", repeat=1)
         self.assertTrue(res.passed, check.line(res))
 
+    def test_select_hc4_split_config(self) -> None:
+        self.assertEqual(fused_triton.select_hc4_split_config(1, 5120, sm_count=188), (40, 128, 20, 256, 64))
+        self.assertEqual(fused_triton.select_hc4_split_config(16, 5120, sm_count=188), (40, 128, 20, 256, 64))
+        self.assertIsNone(fused_triton.select_hc4_split_config(32, 5120, sm_count=188))
+        self.assertEqual(fused_triton.select_hc4_split_config(4, 5120, sm_count=58), (40, 128, 20, 256, 64))
+        self.assertIsNone(fused_triton.select_hc4_split_config(8, 5120, sm_count=58))
+        self.assertEqual(fused_triton.select_hc4_split_config(1, 3100, sm_count=188), (25, 128, 13, 256, 32))
+        self.assertIsNone(fused_triton.select_hc4_split_config(1, 2048, sm_count=188))
+        self.assertIsNone(fused_triton.select_hc4_split_config(1, 10240, sm_count=188))
+        self.assertIsNone(fused_triton.select_hc4_split_config(0, 5120, sm_count=188))
+
 
 @testutil.requires_cuda_triton
 class HCPostPreRMSNormCudaTest(unittest.TestCase):
@@ -108,8 +120,11 @@ class HCPostPreRMSNormCudaTest(unittest.TestCase):
             dt = str(dtype).removeprefix("torch.")
             for shape in (
                 "1x1x4x5120",
+                "1x4x4x5120",
                 "1x1x4x4096",
+                "1x1x4x3100",
                 "1x2x4x3072",
+                "64x1x4x5120",
                 "2x3x4x192",
                 "1x2x1x256",
                 "2x3x2x192",
@@ -163,7 +178,9 @@ class HCPostPreRMSNormCudaTest(unittest.TestCase):
         torch.testing.assert_close(got_next, want_next, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(got_normed, want_normed, atol=2e-2, rtol=2e-2)
 
-        compiled: Any = torch.compile(_Mod(), fullgraph=True)
+        compiled: Any = torch.compile(gm, mode="reduce-overhead", fullgraph=True)
+        for _ in range(2):
+            _ = compiled(y, residual, post, comb, pre_mix, weight)
         comp_next, comp_normed = cast(
             tuple[torch.Tensor, torch.Tensor],
             compiled(y, residual, post, comb, pre_mix, weight),
@@ -171,18 +188,32 @@ class HCPostPreRMSNormCudaTest(unittest.TestCase):
         torch.testing.assert_close(comp_next, want_next, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(comp_normed, want_normed, atol=2e-2, rtol=2e-2)
 
-        _ = gm(y, residual, post, comb, pre_mix, weight)
+        # Verify chained eager CUDA Graph replay exercises PDL synchronization cleanly.
+        ref_y, ref_res = y, residual
+        for _ in range(4):
+            ref_res, ref_y = _unfused_reference(ref_y, ref_res, post, comb, pre_mix, weight, eps)
+        _ = ops.hc_post_pre_rmsnorm(y, residual, post, comb, pre_mix, weight, eps)
         torch.cuda.synchronize()
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
-            cap_next, cap_normed = cast(
-                tuple[torch.Tensor, torch.Tensor],
-                gm(y, residual, post, comb, pre_mix, weight),
-            )
+            cur_y, cur_res = y, residual
+            for _ in range(4):
+                cur_res, cur_y = cast(
+                    tuple[torch.Tensor, torch.Tensor],
+                    ops.hc_post_pre_rmsnorm(cur_y, cur_res, post, comb, pre_mix, weight, eps),
+                )
         g.replay()
         torch.cuda.synchronize()
-        torch.testing.assert_close(cap_next, want_next, atol=2e-2, rtol=2e-2)
-        torch.testing.assert_close(cap_normed, want_normed, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(cur_res, ref_res, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(cur_y, ref_y, atol=2e-2, rtol=2e-2)
+
+        # Verify tp_all_reduce_hc_post_pre_rmsnorm inherits the updated kernel on CUDA.
+        tp_next, tp_normed = cast(
+            tuple[torch.Tensor, torch.Tensor],
+            ops.tp_all_reduce_hc_post_pre_rmsnorm(y, residual, post, comb, pre_mix, weight, eps),
+        )
+        torch.testing.assert_close(tp_next, want_next, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(tp_normed, want_normed, atol=2e-2, rtol=2e-2)
 
         res = check.run_check("vxpu::hc_post_pre_rmsnorm", "gpu_triton", "1x1x4x5120", device="cuda", repeat=3)
         self.assertTrue(res.passed, check.line(res))
