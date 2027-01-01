@@ -21,7 +21,12 @@ from typing import Any, cast
 
 import torch
 
-SCORE_SHAPES: tuple[str, ...] = ("1x5120->384 k=6", "1x5120->16 k=6")
+SCORE_SHAPES: tuple[str, ...] = (
+    "1x5120->384 k=6",
+    "1x5120->16 k=6",
+    "4x5120->384 k=6",
+    "4x5120->16 k=6",
+)
 
 SCORING_FUNC_CODES: dict[str, int] = {
     "sqrtsoftplus": 0,

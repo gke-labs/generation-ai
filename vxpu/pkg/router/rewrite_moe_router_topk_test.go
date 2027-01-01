@@ -147,7 +147,7 @@ func TestRewriteDefineFunction_MoERouterTopK_Rejects(t *testing.T) {
 		name string
 		dsl  string
 	}{
-		{"rows_gt_1", moeRouterGateDSL(2, 64, 16, 6, "sqrtsoftplus", 1.0, true, 1.5, "")},
+		{"rows_gt_max", moeRouterGateDSL(5, 64, 16, 6, "sqrtsoftplus", 1.0, true, 1.5, "")},
 		{"experts_over_max", moeRouterGateDSL(1, 64, 513, 6, "sqrtsoftplus", 1.0, true, 1.5, "")},
 		{"topk_over_max", moeRouterGateDSL(1, 64, 32, 17, "sqrtsoftplus", 1.0, true, 1.5, "")},
 		{"non_positive_temp", moeRouterGateDSL(1, 64, 16, 6, "sqrtsoftplus", -1.0, true, 1.5, "")},

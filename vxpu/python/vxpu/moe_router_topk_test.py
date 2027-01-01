@@ -26,7 +26,7 @@ from . import lower, ops, plan, plan_pb2, testutil
 from .kernel_tools import check
 from .kernels import moe_router_topk as router_mod
 from .kernels.moe_router_topk.gpu_triton import (
-    MOE_ROUTER_TOPK_EXACT_ROWS,
+    MOE_ROUTER_TOPK_MAX_ROWS,
     gpu_triton,
 )
 from .models.deepseek_v41 import DeepSeekV41Config, DeepSeekV41Gate
@@ -143,8 +143,8 @@ class MoeRouterTopkTest(unittest.TestCase):
         self.assertTrue(triton_impl.lowerable)
         self.assertEqual(triton_impl.kind, plan_pb2.SITE_KIND_EXPERT_OP)
         assert triton_impl.condition is not None
-        self.assertTrue(triton_impl.condition.HasField("exact_rows"))
-        self.assertEqual(triton_impl.condition.exact_rows, MOE_ROUTER_TOPK_EXACT_ROWS)
+        self.assertTrue(triton_impl.condition.HasField("max_rows"))
+        self.assertEqual(triton_impl.condition.max_rows, MOE_ROUTER_TOPK_MAX_ROWS)
 
         res = check.run_check(op, "reference", "1x64->16 k=6", device="cpu", repeat=1)
         self.assertTrue(res.passed, check.line(res))
@@ -154,7 +154,7 @@ class MoeRouterTopkTest(unittest.TestCase):
 
 @testutil.requires_cuda_triton
 class MoeRouterTopkCudaTest(unittest.TestCase):
-    """Tests CUDA Triton parity across E=16..512, scoring modes, ties, lowering, and CUDA graphs."""
+    """Tests CUDA Triton parity across M=1..4, E=16..512, scoring modes, ties, lowering, and CUDA graphs."""
 
     def test_triton_matches_reference_modes_dtypes_and_sizes(self) -> None:
         ref_impl = plan.reference_of("vxpu::moe_router_topk")
@@ -163,19 +163,27 @@ class MoeRouterTopkCudaTest(unittest.TestCase):
 
         cases = (
             ("1x256->16 k=6 scoring=sqrtsoftplus temp=1.0 norm=1 scale=1.5 bfloat16", 101),
-            ("1x256->16 k=6 scoring=sigmoid temp=0.9 norm=1 scale=1.5 bfloat16", 102),
-            ("1x256->16 k=6 scoring=softmax temp=1.1 norm=0 scale=1.0 bfloat16", 103),
+            ("2x256->16 k=6 scoring=sigmoid temp=0.9 norm=1 scale=1.5 bfloat16", 102),
+            ("3x256->16 k=6 scoring=softmax temp=1.1 norm=0 scale=1.0 bfloat16", 103),
+            ("4x256->16 k=6 scoring=sqrtsoftplus temp=1.0 norm=1 scale=1.5 bfloat16", 104),
             ("1x5120->16 k=6 scoring=sqrtsoftplus temp=1.0 norm=1 scale=1.5 bfloat16", 1),
-            ("1x5120->16 k=6 scoring=sigmoid temp=0.8 norm=1 scale=2.0 bfloat16", 2),
-            ("1x5120->16 k=6 scoring=softmax temp=1.2 norm=0 scale=1.0 bfloat16", 3),
-            ("1x5120->384 k=6 scoring=sqrtsoftplus temp=1.0 norm=1 scale=1.5 bfloat16", 4),
-            ("1x5120->384 k=6 scoring=sigmoid temp=0.5 norm=1 scale=1.5 bfloat16", 5),
-            ("1x5120->384 k=6 scoring=softmax temp=1.0 norm=1 scale=1.5 bfloat16", 6),
-            ("1x5120->384 k=1 scoring=sqrtsoftplus temp=1.0 norm=1 scale=1.5 bfloat16", 7),
-            ("1x5120->384 k=16 scoring=sqrtsoftplus temp=1.0 norm=0 scale=1.5 float16", 8),
-            ("1x5120->512 k=8 scoring=sqrtsoftplus temp=1.0 norm=1 scale=1.5 float32", 9),
-            ("1x300->37 k=5 scoring=sqrtsoftplus temp=1.0 norm=1 scale=1.5 bfloat16", 10),
-            ("1x1x5120->64 k=6 scoring=sqrtsoftplus temp=1.0 norm=1 scale=1.5 bfloat16", 11),
+            ("2x5120->16 k=6 scoring=sigmoid temp=0.8 norm=1 scale=2.0 bfloat16", 2),
+            ("3x5120->16 k=6 scoring=softmax temp=1.2 norm=0 scale=1.0 bfloat16", 3),
+            ("4x5120->16 k=6 scoring=sqrtsoftplus temp=1.0 norm=1 scale=1.5 bfloat16", 4),
+            ("1x5120->384 k=6 scoring=sqrtsoftplus temp=1.0 norm=1 scale=1.5 bfloat16", 5),
+            ("2x5120->384 k=6 scoring=sigmoid temp=0.5 norm=1 scale=1.5 bfloat16", 6),
+            ("3x5120->384 k=6 scoring=softmax temp=1.0 norm=1 scale=1.5 bfloat16", 7),
+            ("4x5120->384 k=6 scoring=sqrtsoftplus temp=1.0 norm=1 scale=1.5 bfloat16", 8),
+            ("4x5120->384 k=6 scoring=sigmoid temp=0.7 norm=1 scale=2.0 bfloat16", 9),
+            ("4x5120->384 k=6 scoring=softmax temp=1.0 norm=0 scale=1.5 bfloat16", 10),
+            ("1x5120->384 k=1 scoring=sqrtsoftplus temp=1.0 norm=1 scale=1.5 bfloat16", 11),
+            ("4x5120->384 k=16 scoring=sqrtsoftplus temp=1.0 norm=0 scale=1.5 float16", 12),
+            ("3x5120->512 k=8 scoring=sqrtsoftplus temp=1.0 norm=1 scale=1.5 float32", 13),
+            ("4x300->37 k=5 scoring=sqrtsoftplus temp=1.0 norm=1 scale=1.5 bfloat16", 14),
+            ("1x1x5120->64 k=6 scoring=sqrtsoftplus temp=1.0 norm=1 scale=1.5 bfloat16", 15),
+            ("1x2x256->16 k=6 scoring=sigmoid temp=1.0 norm=1 scale=1.5 bfloat16", 16),
+            ("1x3x5120->16 k=6 scoring=softmax temp=1.0 norm=1 scale=1.5 bfloat16", 17),
+            ("2x2x5120->384 k=6 scoring=sqrtsoftplus temp=1.0 norm=1 scale=1.5 bfloat16", 18),
         )
         for shape, seed in cases:
             args = router_mod.inputs(shape, "cuda", seed=seed)
@@ -188,7 +196,7 @@ class MoeRouterTopkCudaTest(unittest.TestCase):
             self.assertTrue(torch.equal(got_idx, want_idx), f"index mismatch for {shape}: {got_idx} vs {want_idx}")
             torch.testing.assert_close(got_w, want_w, atol=1e-4, rtol=1e-4, msg=f"weight mismatch for {shape}")
 
-        for shape in ("1x5120->16 k=6", "1x5120->384 k=6"):
+        for shape in router_mod.SCORE_SHAPES:
             res = check.run_check("vxpu::moe_router_topk", "gpu_triton", shape, device="cuda", repeat=3)
             self.assertTrue(res.passed, check.line(res))
 
@@ -197,9 +205,9 @@ class MoeRouterTopkCudaTest(unittest.TestCase):
         assert ref_impl is not None
         ops_mod: Any = ops
 
-        # Ties with negative biases across both single-launch (E=16) and 2-stage (E=384).
+        # Ties with negative biases across both single-launch (E=16) and 2-stage (E=384) for M=4.
         for num_experts in (16, 384):
-            x = torch.zeros((1, 128), dtype=torch.bfloat16, device="cuda")
+            x = torch.zeros((4, 128), dtype=torch.bfloat16, device="cuda")
             w = torch.zeros((num_experts, 128), dtype=torch.bfloat16, device="cuda")
             bias = torch.full((num_experts,), -3.5, dtype=torch.float32, device="cuda")
             bias[num_experts - 1] = -1.0
@@ -212,13 +220,13 @@ class MoeRouterTopkCudaTest(unittest.TestCase):
             self.assertTrue(torch.equal(got_idx, want_idx))
             torch.testing.assert_close(got_w, want_w, atol=1e-5, rtol=1e-5)
 
-            # Extreme positive and negative logits exercise softplus threshold and small-exp branches.
-            x_ext = torch.ones((1, 64), dtype=torch.float32, device="cuda")
+            # Per-row extreme positive and negative logits verify softplus branches and row isolation.
+            x_ext = torch.tensor([[1.0], [-1.0], [0.5], [2.0]], dtype=torch.float32, device="cuda").expand(4, 64)
             w_ext = torch.zeros((num_experts, 64), dtype=torch.float32, device="cuda")
-            w_ext[0, :] = 1.0   # logit = +64 (> 20)
-            w_ext[1, :] = 2.0   # logit = +128 (> 88.7)
-            w_ext[2, :] = -0.5  # logit = -32 (< -20)
-            w_ext[3, :] = -2.0  # logit = -128 (exp underflow)
+            w_ext[0, :] = 1.0   # logit = +/-64, +32, +128
+            w_ext[1, :] = 2.0
+            w_ext[2, :] = -0.5
+            w_ext[3, :] = -2.0
             b_ext = torch.linspace(-2.0, 2.0, num_experts, dtype=torch.float32, device="cuda")
             got_ei, got_ew = gpu_triton(x_ext, w_ext, b_ext, 6, "sqrtsoftplus", 1.0, True, 1.5)
             want_ei, want_ew = ops_mod.call(
@@ -229,54 +237,58 @@ class MoeRouterTopkCudaTest(unittest.TestCase):
 
     def test_planner_dispatch_lowering_compile_and_cudagraph(self) -> None:
         ops_mod: Any = ops
-        x, w, b, k, sf, temp, norm, sc = router_mod.inputs("1x5120->384 k=6 bfloat16", "cuda", seed=19)
-        want_idx, want_w = _deepseek_gate(x, w, b, k, sf, temp, norm, sc)
-
         p: Any = plan.Plan("cuda", given={"VXPU_PLAN_TABLE": json.dumps({"sites": []})})
-        self.assertEqual(ops_mod.select("vxpu::moe_router_topk", x, w, b, k, sf, temp, norm, sc, plan=p).name, "gpu_triton")
 
-        # M > 1 falls back to reference.
-        x2, w2, b2, *_ = router_mod.inputs("2x5120->384 k=6 bfloat16", "cuda", seed=23)
-        self.assertEqual(ops_mod.select("vxpu::moe_router_topk", x2, w2, b2, k, sf, temp, norm, sc, plan=p).name, "reference")
+        # 1 <= M <= 4 (2D and 3D) selects gpu_triton; M > 4 and E > 512 fall back to reference.
+        for shape in ("1x5120->384 k=6", "2x5120->384 k=6", "3x5120->384 k=6", "4x5120->384 k=6", "2x2x5120->16 k=6"):
+            args = router_mod.inputs(shape, "cuda", seed=19)
+            self.assertEqual(ops_mod.select("vxpu::moe_router_topk", *args, plan=p).name, "gpu_triton", shape)
 
-        # E > 512 falls back to reference.
-        x_big, w_big, b_big, *_ = router_mod.inputs("1x128->600 k=6 bfloat16", "cuda", seed=29)
-        self.assertEqual(
-            ops_mod.select("vxpu::moe_router_topk", x_big, w_big, b_big, k, sf, temp, norm, sc, plan=p).name,
-            "reference",
-        )
+        for shape in ("5x5120->384 k=6", "2x3x5120->384 k=6", "1x128->600 k=6"):
+            args = router_mod.inputs(shape, "cuda", seed=23)
+            self.assertEqual(ops_mod.select("vxpu::moe_router_topk", *args, plan=p).name, "reference", shape)
 
-        class _Mod(torch.nn.Module):
-            def forward(
-                self, x_in: torch.Tensor, w_in: torch.Tensor, b_in: torch.Tensor
-            ) -> tuple[torch.Tensor, torch.Tensor]:
-                res = ops_mod.moe_router_topk(x_in, w_in, b_in, k, sf, temp, norm, sc)
-                return cast(torch.Tensor, res[0]), cast(torch.Tensor, res[1])
+        x5, w5, b5, k5, sf5, temp5, norm5, sc5 = router_mod.inputs("5x5120->384 k=6", "cuda", seed=29)
+        with self.assertRaises(ValueError):
+            gpu_triton(x5, w5, b5, k5, sf5, temp5, norm5, sc5)
+        with self.assertRaises(ValueError):
+            gpu_triton(x5[:0], w5, b5, k5, sf5, temp5, norm5, sc5)
 
-        ep = torch.export.export(_Mod(), (x, w, b))
-        gm = ep.module()
-        lower.lower(gm, plan.Plan("cuda"))
-        targets = [str(n.target) for n in gm.graph.nodes]
-        self.assertTrue(any("vxpu_triton.moe_router_topk" in t for t in targets))
+        for shape in ("1x5120->384 k=6 bfloat16", "4x5120->384 k=6 bfloat16"):
+            x, w, b, k, sf, temp, norm, sc = router_mod.inputs(shape, "cuda", seed=19)
+            want_idx, want_w = _deepseek_gate(x, w, b, k, sf, temp, norm, sc)
 
-        got_idx, got_w = gm(x, w, b)
-        self.assertTrue(torch.equal(got_idx, want_idx))
-        torch.testing.assert_close(got_w, want_w, atol=1e-4, rtol=1e-4)
+            class _Mod(torch.nn.Module):
+                def forward(
+                    self, x_in: torch.Tensor, w_in: torch.Tensor, b_in: torch.Tensor
+                ) -> tuple[torch.Tensor, torch.Tensor]:
+                    res = ops_mod.moe_router_topk(x_in, w_in, b_in, k, sf, temp, norm, sc)
+                    return cast(torch.Tensor, res[0]), cast(torch.Tensor, res[1])
 
-        compiled: Any = torch.compile(_Mod(), fullgraph=True)
-        c_idx, c_w = compiled(x, w, b)
-        self.assertTrue(torch.equal(c_idx, want_idx))
-        torch.testing.assert_close(c_w, want_w, atol=1e-4, rtol=1e-4)
+            ep = torch.export.export(_Mod(), (x, w, b))
+            gm = ep.module()
+            lower.lower(gm, plan.Plan("cuda"))
+            targets = [str(n.target) for n in gm.graph.nodes]
+            self.assertTrue(any("vxpu_triton.moe_router_topk" in t for t in targets))
 
-        _ = gm(x, w, b)
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            cg_idx, cg_w = gm(x, w, b)
-        graph.replay()
-        torch.cuda.synchronize()
-        self.assertTrue(torch.equal(cg_idx, want_idx))
-        torch.testing.assert_close(cg_w, want_w, atol=1e-4, rtol=1e-4)
+            got_idx, got_w = gm(x, w, b)
+            self.assertTrue(torch.equal(got_idx, want_idx))
+            torch.testing.assert_close(got_w, want_w, atol=1e-4, rtol=1e-4)
+
+            compiled: Any = torch.compile(_Mod(), fullgraph=True)
+            c_idx, c_w = compiled(x, w, b)
+            self.assertTrue(torch.equal(c_idx, want_idx))
+            torch.testing.assert_close(c_w, want_w, atol=1e-4, rtol=1e-4)
+
+            _ = gm(x, w, b)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                cg_idx, cg_w = gm(x, w, b)
+            graph.replay()
+            torch.cuda.synchronize()
+            self.assertTrue(torch.equal(cg_idx, want_idx))
+            torch.testing.assert_close(cg_w, want_w, atol=1e-4, rtol=1e-4)
 
 
 if __name__ == "__main__":

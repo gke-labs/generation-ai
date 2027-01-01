@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Triton JIT kernels for fused b=1 MoE gate projection, scoring, and biased top-k selection."""
+"""Triton JIT kernels for fused small-M MoE gate projection, scoring, and biased top-k selection."""
 
 import triton
 import triton.language as tl
@@ -110,21 +110,23 @@ def moe_router_topk_single_kernel(
     K_PAD: tl.constexpr,
     EVEN_H: tl.constexpr,
 ):
-    """Computes fused b=1 MoE gate GEMV, scoring, biased top-k, and scaling in one launch."""
+    """Computes fused MoE gate GEMV, scoring, biased top-k, and scaling in one launch per row."""
+    pid_m = tl.program_id(0).to(tl.int64)
     e_offs = tl.arange(0, BLOCK_E)
     e_mask = e_offs < E
     h64 = tl.cast(H, tl.int64)
+    x_row = x_ptr + pid_m * h64
     w_base = w_ptr + e_offs[:, None] * h64
 
     acc = tl.zeros((BLOCK_E, BLOCK_H), dtype=tl.float32)
     for h0 in range(0, H, BLOCK_H):
         h_offs = h0 + tl.arange(0, BLOCK_H)
         if EVEN_H:
-            x_vec = tl.load(x_ptr + h_offs, eviction_policy="evict_last").to(tl.float32)
+            x_vec = tl.load(x_row + h_offs, eviction_policy="evict_last").to(tl.float32)
             w_tile = tl.load(w_base + h_offs[None, :], mask=e_mask[:, None], other=0.0).to(tl.float32)
         else:
             h_mask = h_offs < H
-            x_vec = tl.load(x_ptr + h_offs, mask=h_mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            x_vec = tl.load(x_row + h_offs, mask=h_mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
             w_tile = tl.load(
                 w_base + h_offs[None, :],
                 mask=e_mask[:, None] & h_mask[None, :],
@@ -136,8 +138,8 @@ def moe_router_topk_single_kernel(
     _score_bias_topk_store(
         logits,
         bias_ptr,
-        ids_ptr,
-        weights_ptr,
+        ids_ptr + pid_m * TOP_K,
+        weights_ptr + pid_m * TOP_K,
         E,
         gate_temp,
         routed_scaling_factor,
@@ -160,12 +162,14 @@ def moe_router_gemv_stage1_kernel(
     SPLIT_K: tl.constexpr,
     EVEN_H: tl.constexpr,
 ):
-    """Computes split-K FP32 gate GEMV partials [SPLIT_K, E] with one CTA per (expert, k-split)."""
-    pid_e = tl.program_id(0).to(tl.int64)
-    pid_k = tl.program_id(1).to(tl.int64)
+    """Computes split-K FP32 gate GEMV partials [M, SPLIT_K, E] with one CTA per (row, expert, k-split)."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_e = tl.program_id(1).to(tl.int64)
+    pid_k = tl.program_id(2).to(tl.int64)
 
     h64 = tl.cast(H, tl.int64)
     e64 = tl.cast(E, tl.int64)
+    x_row = x_ptr + pid_m * h64
     w_row = w_ptr + pid_e * h64
 
     num_tiles = tl.cdiv(H, BLOCK_H)
@@ -178,16 +182,16 @@ def moe_router_gemv_stage1_kernel(
     while h0 < k_end:
         h_offs = h0 + tl.arange(0, BLOCK_H)
         if EVEN_H:
-            x_vec = tl.load(x_ptr + h_offs, eviction_policy="evict_last").to(tl.float32)
+            x_vec = tl.load(x_row + h_offs, eviction_policy="evict_last").to(tl.float32)
             w_vec = tl.load(w_row + h_offs, eviction_policy="evict_first").to(tl.float32)
         else:
             h_mask = h_offs < H
-            x_vec = tl.load(x_ptr + h_offs, mask=h_mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+            x_vec = tl.load(x_row + h_offs, mask=h_mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
             w_vec = tl.load(w_row + h_offs, mask=h_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         acc += w_vec * x_vec
         h0 += BLOCK_H
 
-    tl.store(partials_ptr + pid_k * e64 + pid_e, tl.sum(acc, axis=0))
+    tl.store(partials_ptr + (pid_m * SPLIT_K + pid_k) * e64 + pid_e, tl.sum(acc, axis=0))
 
 
 @triton.jit
@@ -206,20 +210,22 @@ def moe_router_topk_stage2_kernel(
     BLOCK_E: tl.constexpr,
     K_PAD: tl.constexpr,
 ):
-    """Reduces split-K GEMV partials [SPLIT_K, E], applies scoring and biased top-k, and stores outputs."""
+    """Reduces split-K GEMV partials [M, SPLIT_K, E], applies scoring and biased top-k, and stores outputs."""
+    pid_m = tl.program_id(0).to(tl.int64)
     e_offs = tl.arange(0, BLOCK_E)
     e_mask = e_offs < E
     e64 = tl.cast(E, tl.int64)
+    partials_base = partials_ptr + pid_m * SPLIT_K * e64
 
     logits = tl.zeros((BLOCK_E,), dtype=tl.float32)
     for sk in tl.static_range(SPLIT_K):
-        logits += tl.load(partials_ptr + sk * e64 + e_offs, mask=e_mask, other=0.0)
+        logits += tl.load(partials_base + sk * e64 + e_offs, mask=e_mask, other=0.0)
 
     _score_bias_topk_store(
         logits,
         bias_ptr,
-        ids_ptr,
-        weights_ptr,
+        ids_ptr + pid_m * TOP_K,
+        weights_ptr + pid_m * TOP_K,
         E,
         gate_temp,
         routed_scaling_factor,
