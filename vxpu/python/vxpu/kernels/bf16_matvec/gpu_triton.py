@@ -40,6 +40,11 @@ _applies = make_triton_applies(_matvec_1d_kernel)
 
 def select_matvec_tiles(M: int, N: int, K: int) -> tuple[int, int, int, int]:
     """Selects (BN, BK, BK_TAIL, num_warps) for 1D BF16/FP16 matvec."""
+    # Use a single K-pass tile with 4 warps for small-N M=1 matvecs with K=2048.
+    # This removes the K-loop and increases per-SM warp occupancy when N alone
+    # does not saturate wide-SM GPUs.
+    if M == 1 and K == 2048 and N <= 512:
+        return 1, 2048, 0, 4
     if M == 1 and K == 1024:
         bk = 1024
     elif K >= 512:
@@ -111,6 +116,7 @@ def _run_bf16_matvec(
 
     bn, bk, bk_tail, num_warps = select_matvec_tiles(m, n, k)
     rem = k % bk
+    single_k = k <= bk and bk_tail == 0
     has_bias = bias_c is not None
     # Pass a read-only input tensor as dummy pointer when HAS_BIAS is False so
     # wrap_triton never sees None or an aliased output buffer.
@@ -135,8 +141,9 @@ def _run_bf16_matvec(
             HAS_BIAS=has_bias,
             BATCHED_BIAS=batched_bias,
             ALIGN8=(k % 8 == 0),
+            SINGLE_K=single_k,
             num_warps=num_warps,
-            num_stages=2,
+            num_stages=1 if single_k else 2,
         )
     return y if out_shape is None else y.reshape(out_shape)
 

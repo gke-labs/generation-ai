@@ -25,6 +25,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from . import lower, ops, plan, testutil, worker_server
 from .kernel_tools.check import run_check
 from .kernels import bf16_matvec as bf16_matvec_mod
+from .kernels.bf16_matvec import gpu_triton as bf16_matvec_triton
 
 
 class _BF16MatvecModule(torch.nn.Module):
@@ -205,10 +206,23 @@ class BF16MatvecCPUTest(unittest.TestCase):
                 self.assertEqual(fout.shape, want_shape)
                 self.assertEqual(fout.dtype, tx.dtype)
 
+    def test_select_matvec_tiles(self) -> None:
+        """Verifies select_matvec_tiles picks single-pass K=2048 for small-N M=1 without altering other shapes."""
+        self.assertIn("1x2048->256", bf16_matvec_mod.SCORE_SHAPES)
+        self.assertEqual(bf16_matvec_triton.select_matvec_tiles(1, 256, 2048), (1, 2048, 0, 4))
+        self.assertEqual(bf16_matvec_triton.select_matvec_tiles(1, 512, 2048), (1, 2048, 0, 4))
+        self.assertEqual(bf16_matvec_triton.select_matvec_tiles(1, 257, 2048), (1, 2048, 0, 4))
+        self.assertEqual(bf16_matvec_triton.select_matvec_tiles(1, 513, 2048), (1, 512, 0, 1))
+        self.assertEqual(bf16_matvec_triton.select_matvec_tiles(2, 256, 2048), (1, 512, 0, 1))
+        self.assertEqual(bf16_matvec_triton.select_matvec_tiles(1, 1536, 1536), (1, 512, 0, 1))
+        self.assertEqual(bf16_matvec_triton.select_matvec_tiles(1, 1536, 1024), (1, 1024, 0, 1))
+        self.assertEqual(bf16_matvec_triton.select_matvec_tiles(1, 1536, 5120), (2, 512, 0, 1))
+
     def test_check_harness_cpu_reference(self) -> None:
         """Verifies kernel_tools.check runs the CPU reference on 2D and 3D specs."""
         for spec in (
             "1x128->64",
+            "1x2048->256",
             "2x96->48 float16 bias",
             "2x1x128->2x64 bias",
             "2x3x96->2x48 float16 shared_bias",
@@ -237,6 +251,13 @@ class BF16MatvecCUDATest(unittest.TestCase):
             ((1, 1536), 1536, torch.bfloat16, False),
             ((1, 1536), 1536, torch.bfloat16, True),
             ((1, 1024), 1024, torch.bfloat16, False),
+            ((1, 2048), 256, torch.bfloat16, False),
+            ((1, 2048), 256, torch.bfloat16, True),
+            ((1, 2048), 256, torch.float16, True),
+            ((1, 2048), 512, torch.bfloat16, False),
+            ((1, 2048), 257, torch.bfloat16, True),
+            ((1, 2048), 513, torch.bfloat16, False),
+            ((2, 2048), 256, torch.bfloat16, False),
             ((1, 5120), 1536, torch.bfloat16, False),
             ((1, 1536), 5120, torch.bfloat16, True),
             # Small-M multi-row fast path (M = 2, 3, 4)
@@ -324,6 +345,7 @@ class BF16MatvecCUDATest(unittest.TestCase):
             (2, 1, 1024, 1536, torch.bfloat16, "batched"),
             (2, 1, 1024, 1536, torch.bfloat16, "shared"),
             (2, 1, 1024, 1536, torch.float16, "batched"),
+            (2, 1, 2048, 256, torch.bfloat16, "batched"),
             # Small-M batched fast path (M = 1..4) and BN=2 batched path (K >= 4096, 512 <= N <= 2048)
             (2, 2, 1024, 1536, torch.bfloat16, "batched"),
             (2, 3, 1024, 1536, torch.bfloat16, "shared"),
@@ -432,6 +454,8 @@ class BF16MatvecCUDATest(unittest.TestCase):
         for spec in (
             "1x1536->1536",
             "1x1024->1024",
+            "1x2048->256",
+            "1x2048->256 float16 bias",
             "1x5120->1536",
             "1x1536->5120 bias",
             "1x1536->1536 float16 bias",
@@ -446,7 +470,7 @@ class BF16MatvecCUDATest(unittest.TestCase):
 
     def test_lower_and_cudagraph_replay(self) -> None:
         """Verifies export, plan lowering, torch.compile, and CUDA graph replay for 2D and 3D shapes."""
-        for spec in ("1x1536->1536 bias", "2x1x1024->2x1536 bias"):
+        for spec in ("1x1536->1536 bias", "1x2048->256 bias", "2x1x1024->2x1536 bias"):
             x, w, bias = bf16_matvec_mod.inputs(spec, "cuda", seed=11)
             mod = _BF16MatvecModule(w, bias).eval().cuda()
             ep = torch.export.export(mod, (x,))
