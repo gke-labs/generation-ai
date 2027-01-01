@@ -790,8 +790,8 @@ func widenFP4IndexedMatvecOp(op, remapped *pb.FunctionOp, symShapes map[uint32]s
 func widenHCOp(op, remapped *pb.FunctionOp, symShapes map[uint32]symShape, origOutMetas []*pb.SlotMeta) (*pb.FunctionOp, []symShape, bool) {
 	switch op.GetOp() {
 	case hcMixesWorkerOp:
-		b, ok := bindOp(op, hcMixesWorkerOp, 3, "x", "hc_fn", "hc_scale", "hc_base", "hc_sinkhorn_iters", "norm_eps", "hc_eps")
-		if !ok || len(origOutMetas) != 3 {
+		b, ok := bindOp(op, hcMixesWorkerOp, 3, "x", "hc_fn", "hc_scale", "hc_base", "hc_sinkhorn_iters", "norm_eps", "hc_eps", "side_stream")
+		if !ok || len(origOutMetas) != 3 || (b[7] != nil && !isKind[*pb.OpArg_BoolVal](b[7])) {
 			return nil, nil, false
 		}
 		syms, ok := argSymShapes(b, 4, symShapes)
@@ -847,8 +847,8 @@ func widenHCOp(op, remapped *pb.FunctionOp, symShapes map[uint32]symShape, origO
 		if op.GetOp() == tpAllReduceHCPostPreRMSNormWorkerOp {
 			postParam, combParam = "post_mix", "comb_mix"
 		}
-		b, ok := bindOp(op, op.GetOp(), 2, "y", "residual", postParam, combParam, "pre_mix", "weight", "eps")
-		if !ok || len(origOutMetas) != 2 {
+		b, ok := bindOp(op, op.GetOp(), 2, "y", "residual", postParam, combParam, "pre_mix", "weight", "eps", "wait_side_stream")
+		if !ok || len(origOutMetas) != 2 || (b[7] != nil && !isKind[*pb.OpArg_BoolVal](b[7])) {
 			return nil, nil, false
 		}
 		syms, ok := argSymShapes(b, 6, symShapes)
