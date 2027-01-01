@@ -120,7 +120,6 @@ var (
 		"aten.tanh.default":        true,
 		"aten.to.dtype":            true,
 		"aten.zeros_like.default":  true,
-		TPAllReduceSumOp:           true,
 	}
 	binaryVerifyOps = map[string]bool{
 		"aten.add.Tensor":           true,
@@ -484,6 +483,16 @@ func widenOpForVerify(
 		return widenLinearOrEmbedOp(op, remapped, symShapes, origOutMetas[0])
 	case TPAllGatherOp:
 		return widenTPAllGatherOp(op, remapped, symShapes, origOutMetas[0])
+	case TPAllReduceSumOp:
+		b, ok := bindOp(op, TPAllReduceSumOp, 0, "x", "prefetch_w0", "prefetch_w1")
+		if !ok {
+			return nil, nil, false
+		}
+		s, okS := argSlot(b[0])
+		if !okS || !optionalInvariantPrefetchArgsValid(b[1:], symShapes) {
+			return nil, nil, false
+		}
+		return remapped, []symShape{slices.Clone(symShapes[s])}, true
 	case fp8BlockLinearWorkerOp, fp8BlockLinearSwiGLUWorkerOp:
 		return widenFP8BlockLinearOp(op, remapped, symShapes, origOutMetas[0])
 	case bf16MatvecWorkerOp:
@@ -909,12 +918,17 @@ func widenHCOp(op, remapped *pb.FunctionOp, symShapes map[uint32]symShape, origO
 		}
 		return remapped, []symShape{slices.Clone(syms[1])}, true
 	case hcPostPreRMSNormWorkerOp, tpAllReduceHCPostPreRMSNormWorkerOp:
-		postParam, combParam := "post", "comb"
+		var b []*pb.OpArg
+		var ok bool
 		if op.GetOp() == tpAllReduceHCPostPreRMSNormWorkerOp {
-			postParam, combParam = "post_mix", "comb_mix"
+			b, ok = bindOp(op, op.GetOp(), 2, "y", "residual", "post_mix", "comb_mix", "pre_mix", "weight", "eps", "wait_side_stream", "prefetch_w0", "prefetch_w1")
+		} else {
+			b, ok = bindOp(op, op.GetOp(), 2, "y", "residual", "post", "comb", "pre_mix", "weight", "eps", "wait_side_stream")
 		}
-		b, ok := bindOp(op, op.GetOp(), 2, "y", "residual", postParam, combParam, "pre_mix", "weight", "eps", "wait_side_stream")
 		if !ok || len(origOutMetas) != 2 || (b[7] != nil && !isKind[*pb.OpArg_BoolVal](b[7])) {
+			return nil, nil, false
+		}
+		if op.GetOp() == tpAllReduceHCPostPreRMSNormWorkerOp && !optionalInvariantPrefetchArgsValid(b[8:], symShapes) {
 			return nil, nil, false
 		}
 		syms, ok := argSymShapes(b, 6, symShapes)
@@ -935,6 +949,23 @@ func widenHCOp(op, remapped *pb.FunctionOp, symShapes map[uint32]symShape, origO
 	default:
 		return nil, nil, false
 	}
+}
+
+func optionalInvariantPrefetchArgsValid(args []*pb.OpArg, symShapes map[uint32]symShape) bool {
+	for _, a := range args {
+		if isNoneArg(a) {
+			continue
+		}
+		s, ok := argSlot(a)
+		if !ok {
+			return false
+		}
+		sh, exists := symShapes[s]
+		if !exists || sh.hasDynamic() {
+			return false
+		}
+	}
+	return true
 }
 
 func hcOutMetaTrailingMatches(m *pb.SlotMeta, wantRank int, trailing ...int64) bool {
