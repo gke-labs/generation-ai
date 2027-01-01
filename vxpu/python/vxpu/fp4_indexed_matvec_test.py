@@ -26,6 +26,7 @@ from .kernel_tools import check as kernel_check
 from .kernel_tools import score as kernel_score
 from .kernels import fp4_indexed_matvec as op_mod
 from .kernels import fp4_indexed_matvec_swiglu as swiglu_op_mod
+from .kernels import fp4_indexed_matvec_weighted_sum as ws_op_mod
 from .kernels.fp4_indexed_matvec import gpu_triton as fp4_matvec_triton
 from .models import layers
 
@@ -678,6 +679,253 @@ class FP4IndexedMatvecTest(unittest.TestCase):
         lower.lower(gm, plan.Plan("cuda"))
         self.assertIn("vxpu_triton.fp4_indexed_matvec_swiglu", gm.code)
         torch.testing.assert_close(cast(torch.Tensor, gm(buf_x, buf_idx)), want_g, rtol=3e-2, atol=3e-2)
+
+    def test_weighted_sum_cpu_validation_discovery_and_export(self) -> None:
+        self.assertIn("vxpu::fp4_indexed_matvec_weighted_sum", plan.REGISTRY)
+        self.assertIn("vxpu::fp4_indexed_matvec_weighted_sum", kernel_score.discover_scorable_ops())
+        self.assertIs(kernel_check.find_inputs("vxpu::fp4_indexed_matvec_weighted_sum"), ws_op_mod.inputs)
+        self.assertIs(kernel_check.find_active_bytes("vxpu::fp4_indexed_matvec_weighted_sum"), ws_op_mod.active_bytes)
+        self.assertIs(
+            worker_server.resolve_op("vxpu.fp4_indexed_matvec_weighted_sum.default"),
+            torch.ops.vxpu.fp4_indexed_matvec_weighted_sum.default,
+        )
+        self.assertEqual(
+            ws_op_mod.SCORE_SHAPES,
+            ("1x1152->5120 e=384 k=6 residual", "8x1152->5120 e=384 k=6 residual"),
+        )
+        self.assertEqual(fp4_matvec_triton.select_weighted_sum_vec_tiles(1152, 32), (64, 4, 2, True))
+        self.assertEqual(fp4_matvec_triton.select_weighted_sum_vec_tiles(2304, 32), (64, 4, 2, False))
+        self.assertEqual(fp4_matvec_triton.select_weighted_sum_vec_tiles(1152, 16), (64, 2, 2, False))
+        self.assertEqual(fp4_matvec_triton.select_weighted_sum_vec_tiles(576, 32), (64, 2, 2, True))
+        self.assertEqual(fp4_matvec_triton.select_weighted_sum_vec_tiles(512, 16), (32, 2, 1, True))
+        self.assertEqual(fp4_matvec_triton.select_weighted_sum_vec_tiles(256, 32), (16, 2, 1, True))
+        self.assertEqual(fp4_matvec_triton.select_weighted_sum_vec_tiles(2048, 2048), (64, 4, 2, True))
+        self.assertIsNone(fp4_matvec_triton.select_weighted_sum_vec_tiles(170, 10))
+        self.assertIsNone(fp4_matvec_triton.select_weighted_sum_vec_tiles(4096, 4096))
+
+        def unfused_weighted_sum(
+            x: torch.Tensor,
+            w: torch.Tensor,
+            s: torch.Tensor,
+            idx: torch.Tensor,
+            wt: torch.Tensor,
+            res: torch.Tensor | None,
+        ) -> torch.Tensor:
+            m = idx.shape[0]
+            top_k = idx.shape[1]
+            x3 = x.reshape(m, top_k, x.shape[-1])
+            mv = _naive_unpack_bmm(x3.to(torch.bfloat16), w, s, idx).to(torch.float32)
+            out = (mv * wt.to(torch.float32).unsqueeze(-1)).sum(dim=1)
+            if res is not None:
+                out = out + res.to(torch.float32)
+            return out.to(x.dtype)
+
+        for spec in (
+            "1x128->96 e=12 k=6",
+            "1x128->96 e=12 k=6 residual",
+            "4x128->96 e=12 k=6 residual wt_bf16 int8 e8m0",
+            "4x128->96 e=12 k=4 float16 residual",
+            "20x64->48 e=8 k=4 residual",
+            "0x64->48 e=8 k=4 residual",
+        ):
+            args = ws_op_mod.inputs(spec, device="cpu", seed=411)
+            got = cast(torch.Tensor, ops.fp4_indexed_matvec_weighted_sum(*args))
+            self.assertEqual(tuple(got.shape), (args[3].shape[0], args[1].shape[1]))
+            self.assertEqual(got.dtype, args[0].dtype)
+            if args[3].shape[0] > 0:
+                want = unfused_weighted_sum(*args)
+                torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2)
+                self.assertGreater(ws_op_mod.active_bytes(args, got), 0)
+            else:
+                self.assertEqual(ws_op_mod.active_bytes(args, got), 0)
+
+        # Rank-2 [top_k, K] and rank-4 [B, S, top_k, K] activation layouts.
+        x1, w1, s1, idx1, wt1, res1 = ws_op_mod.inputs("1x128->96 e=12 k=6 residual", device="cpu", seed=412)
+        want1 = cast(torch.Tensor, ops.fp4_indexed_matvec_weighted_sum(x1, w1, s1, idx1, wt1, res1))
+        got_2d = cast(torch.Tensor, ops.fp4_indexed_matvec_weighted_sum(x1.squeeze(0), w1, s1, idx1, wt1, res1))
+        torch.testing.assert_close(got_2d, want1, rtol=0.0, atol=0.0)
+        x4, w4, s4, idx4, wt4, res4 = ws_op_mod.inputs("4x128->96 e=12 k=6 residual", device="cpu", seed=413)
+        want4 = cast(torch.Tensor, ops.fp4_indexed_matvec_weighted_sum(x4, w4, s4, idx4, wt4, res4))
+        got_4d = cast(
+            torch.Tensor,
+            ops.fp4_indexed_matvec_weighted_sum(x4.view(2, 2, 6, 128), w4, s4, idx4, wt4, res4),
+        )
+        torch.testing.assert_close(got_4d, want4, rtol=0.0, atol=0.0)
+
+        # Validation rejects bad residual shape, expert_weights shape, and x dtype.
+        assert res1 is not None
+        with self.assertRaises(ValueError):
+            op_mod.validate_fp4_indexed_matvec_weighted_sum_args(x1, w1, s1, idx1, wt1, res1[:, :-1])
+        with self.assertRaises(ValueError):
+            op_mod.validate_fp4_indexed_matvec_weighted_sum_args(x1, w1, s1, idx1, wt1[:, :-1], res1)
+        with self.assertRaises(ValueError):
+            op_mod.validate_fp4_indexed_matvec_weighted_sum_args(x1.float(), w1, s1, idx1, wt1, None)
+
+        # kernel_check + export + CPU lowering with and without residual.
+        res_chk = kernel_check.run_check(
+            "vxpu::fp4_indexed_matvec_weighted_sum", "reference", "1x128->96 e=8 k=4 residual", device="cpu", repeat=1
+        )
+        self.assertTrue(res_chk.passed, res_chk)
+
+        class _WSMod(torch.nn.Module):
+            def __init__(self, pw: torch.Tensor, sc: torch.Tensor, use_res: bool) -> None:
+                super().__init__()
+                self.pw = torch.nn.Parameter(pw, requires_grad=False)
+                self.sc = torch.nn.Parameter(sc, requires_grad=False)
+                self.use_res = use_res
+
+            def forward(
+                self, act: torch.Tensor, idx: torch.Tensor, wt: torch.Tensor, res: torch.Tensor
+            ) -> torch.Tensor:
+                r = res if self.use_res else None
+                return cast(
+                    torch.Tensor,
+                    torch.ops.vxpu.fp4_indexed_matvec_weighted_sum.default(act, self.pw, self.sc, idx, wt, r),
+                )
+
+        for use_res in (False, True):
+            mod = _WSMod(w1, s1, use_res)
+            gm = torch.export.export(mod, (x1, idx1, wt1, res1)).module()
+            lower.lower(gm, plan.Plan("cpu"))
+            want_r = cast(
+                torch.Tensor,
+                ops.fp4_indexed_matvec_weighted_sum(x1, w1, s1, idx1, wt1, res1 if use_res else None),
+            )
+            torch.testing.assert_close(cast(torch.Tensor, gm(x1, idx1, wt1, res1)), want_r, rtol=1e-2, atol=1e-2)
+
+    @testutil.requires_cuda_triton
+    def test_gpu_triton_weighted_sum_matches_reference_and_unfused(self) -> None:
+        ref = plan.reference_of("vxpu::fp4_indexed_matvec_weighted_sum")
+        triton_impl = next(
+            i for i in plan.REGISTRY["vxpu::fp4_indexed_matvec_weighted_sum"] if i.name == "gpu_triton"
+        )
+        assert ref is not None
+        cases = (
+            "1x1152->5120 e=64 k=6",
+            "1x1152->5120 e=64 k=6 residual",
+            "1x1152->5120 e=64 k=6 residual wt_bf16 int8 e8m0",
+            "4x1152->5120 e=64 k=6 residual",
+            "4x1152->5120 e=64 k=6",
+            "1x576->5120 e=32 k=6 residual",
+            "1x2304->1024 e=16 k=6 residual",
+            "1x1152->256 e=16 k=6 bs=16 residual",
+            "1x512->256 e=16 k=6 bs=16 residual",
+            "1x1152->5120 e=32 k=6 float16 residual",
+            "4x170->97 e=8 k=4 bs=10 residual",
+            "1x2048->128 e=8 k=4 bs=2048 residual",
+            "0x1152->5120 e=16 k=6 residual",
+        )
+        for idx_i, spec in enumerate(cases):
+            args = ws_op_mod.inputs(spec, device="cuda", seed=500 + idx_i)
+            got = cast(torch.Tensor, triton_impl.fn(*args))
+            want = cast(torch.Tensor, ref.fn(*args))
+            self.assertEqual(got.shape, want.shape, spec)
+            self.assertEqual(got.dtype, want.dtype, spec)
+            if args[3].shape[0] > 0:
+                torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2, msg=spec)
+
+        # Rank-2 [top_k, K], rank-4 [B, S, top_k, K], non-contiguous residual, and OOB int32 indices.
+        x1, w1, s1, idx1, wt1, res1 = ws_op_mod.inputs("1x1152->5120 e=32 k=6 residual", device="cuda", seed=520)
+        assert res1 is not None
+        torch.testing.assert_close(
+            cast(torch.Tensor, triton_impl.fn(x1.squeeze(0), w1, s1, idx1, wt1, res1)),
+            cast(torch.Tensor, ref.fn(x1, w1, s1, idx1, wt1, res1)),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+        x4, w4, s4, _, wt4, res4 = ws_op_mod.inputs("4x256->192 e=16 k=6 residual", device="cuda", seed=521)
+        oob = torch.tensor(
+            [[-3, 0, 2, 2, 15, 99], [1, 3, 5, 7, 9, 11], [0, 0, 0, 0, 0, 0], [14, 15, 16, -1, 4, 8]],
+            dtype=torch.int32,
+            device="cuda",
+        )
+        torch.testing.assert_close(
+            cast(torch.Tensor, triton_impl.fn(x4.view(2, 2, 6, 256), w4, s4, oob, wt4, res4)),
+            cast(torch.Tensor, ref.fn(x4, w4, s4, oob, wt4, res4)),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+
+        # kernel_check verification on DeepSeek-V4.1-Flash down_proj shape.
+        for spec in ("1x1152->5120 e=64 k=6 residual", "4x1152->5120 e=64 k=6"):
+            chk = kernel_check.run_check(
+                "vxpu::fp4_indexed_matvec_weighted_sum", "gpu_triton", spec, device="cuda", repeat=2
+            )
+            self.assertTrue(chk.passed, chk)
+
+    @testutil.requires_cuda_triton
+    def test_gpu_weighted_sum_compile_cuda_graph_and_lowering(self) -> None:
+        x, w, s, idx, wt, res = ws_op_mod.inputs("1x1152->5120 e=64 k=6 residual int8 e8m0", device="cuda", seed=540)
+        assert res is not None
+        ref = plan.reference_of("vxpu::fp4_indexed_matvec_weighted_sum")
+        assert ref is not None
+
+        def fn_with_res(
+            act: torch.Tensor, expert_ids: torch.Tensor, weights: torch.Tensor, residual: torch.Tensor
+        ) -> torch.Tensor:
+            return cast(
+                torch.Tensor,
+                torch.ops.vxpu.fp4_indexed_matvec_weighted_sum.default(act, w, s, expert_ids, weights, residual),
+            )
+
+        compiled = cast(Any, torch.compile(fn_with_res, mode="reduce-overhead"))
+        for _ in range(3):
+            step_x = torch.randn_like(x)
+            step_idx = torch.randint(0, 64, idx.shape, dtype=torch.int64, device="cuda")
+            step_wt = torch.softmax(torch.randn_like(wt), dim=-1)
+            step_res = torch.randn_like(res)
+            want = cast(torch.Tensor, ref.fn(step_x, w, s, step_idx, step_wt, step_res))
+            torch.testing.assert_close(
+                cast(torch.Tensor, compiled(step_x, step_idx, step_wt, step_res)),
+                want,
+                rtol=2e-2,
+                atol=2e-2,
+            )
+
+        # Explicit CUDA graph capture and replay (with and without residual).
+        for use_res in (True, False):
+            buf_x, buf_idx, buf_wt, buf_res = x.clone(), idx.clone(), wt.clone(), res.clone()
+            r_in = buf_res if use_res else None
+            _ = torch.ops.vxpu.fp4_indexed_matvec_weighted_sum.default(buf_x, w, s, buf_idx, buf_wt, r_in)
+            torch.cuda.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                buf_y = cast(
+                    torch.Tensor,
+                    torch.ops.vxpu.fp4_indexed_matvec_weighted_sum.default(buf_x, w, s, buf_idx, buf_wt, r_in),
+                )
+            buf_x.copy_(torch.randn_like(buf_x))
+            buf_idx.copy_(torch.randint(0, 64, idx.shape, dtype=torch.int64, device="cuda"))
+            buf_wt.copy_(torch.softmax(torch.randn_like(buf_wt), dim=-1))
+            if use_res:
+                buf_res.copy_(torch.randn_like(buf_res))
+            g.replay()
+            torch.cuda.synchronize()
+            want_g = cast(torch.Tensor, ref.fn(buf_x, w, s, buf_idx, buf_wt, buf_res if use_res else None))
+            torch.testing.assert_close(buf_y, want_g, rtol=2e-2, atol=2e-2)
+
+        # Export + vxpu.lower lowering to vxpu_triton::fp4_indexed_matvec_weighted_sum.
+        class _WSModule(torch.nn.Module):
+            def __init__(self, pw: torch.Tensor, sc: torch.Tensor) -> None:
+                super().__init__()
+                self.pw = torch.nn.Parameter(pw, requires_grad=False)
+                self.sc = torch.nn.Parameter(sc, requires_grad=False)
+
+            def forward(
+                self, act: torch.Tensor, expert_ids: torch.Tensor, weights: torch.Tensor, residual: torch.Tensor
+            ) -> torch.Tensor:
+                return cast(
+                    torch.Tensor,
+                    torch.ops.vxpu.fp4_indexed_matvec_weighted_sum.default(
+                        act, self.pw, self.sc, expert_ids, weights, residual
+                    ),
+                )
+
+        gm = torch.export.export(_WSModule(w, s), (x, idx, wt, res)).module()
+        lower.lower(gm, plan.Plan("cuda"))
+        self.assertIn("vxpu_triton.fp4_indexed_matvec_weighted_sum", gm.code)
+        want_l = cast(torch.Tensor, ref.fn(x, w, s, idx, wt, res))
+        torch.testing.assert_close(cast(torch.Tensor, gm(x, idx, wt, res)), want_l, rtol=2e-2, atol=2e-2)
 
 
 if __name__ == "__main__":
