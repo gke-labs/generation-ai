@@ -203,6 +203,8 @@ def propose_ngram_drafts(
     upper_n = min(max_ngram_order, hist_len - 1)
     for n in range(upper_n, 0, -1):
         suffix_start = hist_len - n
+        best_start = -1
+        best_avail = 0
         for start in range(suffix_start - 1, -1, -1):
             if history[start + n - 1] != last:
                 continue
@@ -211,11 +213,22 @@ def propose_ngram_drafts(
                 if history[start + offset] != history[suffix_start + offset]:
                     matched = False
                     break
-            if matched:
-                cont_start = start + n
-                cont_end = min(hist_len, cont_start + max_drafts)
-                if cont_end > cont_start:
-                    return [int(history[i]) for i in range(cont_start, cont_end)]
+            if not matched:
+                continue
+            cont_start = start + n
+            avail = suffix_start - start
+            if avail >= max_drafts:
+                return [int(history[i]) for i in range(cont_start, cont_start + max_drafts)]
+            if avail <= n:
+                # The match overlaps or borders the suffix, so history ends with a
+                # period of length avail. Repeat that period to fill max_drafts tokens.
+                return [int(history[cont_start + (i % avail)]) for i in range(max_drafts)]
+            if avail > best_avail:
+                best_start = start
+                best_avail = avail
+        if best_start >= 0:
+            cont_start = best_start + n
+            return [int(history[i]) for i in range(cont_start, hist_len)]
     return []
 
 
