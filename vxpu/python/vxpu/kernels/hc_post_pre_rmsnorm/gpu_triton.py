@@ -19,8 +19,9 @@ import importlib
 from typing import Any, cast
 
 import torch
+from torch._subclasses.fake_tensor import is_fake
 
-from .. import variant
+from .. import _triton_util, variant
 from .._triton_util import (
     launch_device_context,
     load_triton_kernels,
@@ -120,6 +121,7 @@ def _run_hc_post_pre_rmsnorm(
     weight: torch.Tensor,
     eps: float,
     *,
+    wait_side_stream: bool = False,
     traced: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Validates inputs and executes fused hc_post + hc_pre + RMSNorm eagerly or via wrap_triton."""
@@ -131,6 +133,8 @@ def _run_hc_post_pre_rmsnorm(
         raise ValueError(
             f"hc_post_pre_rmsnorm gpu_triton supports hc <= {HC_POST_PRE_RMSNORM_MAX_HC}, got {hc}"
         )
+    if wait_side_stream and not is_fake(residual):
+        _triton_util.wait_side_stream(residual.device)
 
     rows = residual.numel() // (hc * hidden_size)
     y2 = y.contiguous().reshape(rows, hidden_size)
@@ -251,8 +255,12 @@ def _hc_post_pre_rmsnorm_triton_op(
     pre_mix: torch.Tensor,
     weight: torch.Tensor,
     eps: float = 1e-6,
+    wait_side_stream: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return _run_hc_post_pre_rmsnorm(y, residual, post, comb, pre_mix, weight, eps, traced=True)
+    return _run_hc_post_pre_rmsnorm(
+        y, residual, post, comb, pre_mix, weight, eps,
+        wait_side_stream=wait_side_stream, traced=True,
+    )
 
 
 @variant(
@@ -267,6 +275,7 @@ def gpu_triton(
     pre_mix: torch.Tensor,
     weight: torch.Tensor,
     eps: float = 1e-6,
+    wait_side_stream: bool = False,
     *,
     tk: Any = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -275,6 +284,11 @@ def gpu_triton(
         op_ns: Any = getattr(torch.ops, "vxpu_triton")
         return cast(
             tuple[torch.Tensor, torch.Tensor],
-            op_ns.hc_post_pre_rmsnorm(y, residual, post, comb, pre_mix, weight, float(eps)),
+            op_ns.hc_post_pre_rmsnorm(
+                y, residual, post, comb, pre_mix, weight, float(eps), bool(wait_side_stream)
+            ),
         )
-    return _run_hc_post_pre_rmsnorm(y, residual, post, comb, pre_mix, weight, eps, traced=False)
+    return _run_hc_post_pre_rmsnorm(
+        y, residual, post, comb, pre_mix, weight, eps,
+        wait_side_stream=wait_side_stream, traced=False,
+    )

@@ -35,11 +35,19 @@ def gpu_symm_mem(
     pre_mix: torch.Tensor,
     weight: torch.Tensor,
     eps: float = 1e-6,
+    wait_side_stream: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Runs symmetric-memory all-reduce in place and feeds the slot directly to hc_post_pre_rmsnorm."""
     validate_hc_post_pre_rmsnorm_args(y, residual, post_mix, comb_mix, pre_mix, weight, eps)
 
     def _consume(reduced: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if wait_side_stream:
+            return cast(
+                tuple[torch.Tensor, torch.Tensor],
+                ops.hc_post_pre_rmsnorm(
+                    reduced, residual, post_mix, comb_mix, pre_mix, weight, eps, True
+                ),
+            )
         return cast(
             tuple[torch.Tensor, torch.Tensor],
             ops.hc_post_pre_rmsnorm(reduced, residual, post_mix, comb_mix, pre_mix, weight, eps),

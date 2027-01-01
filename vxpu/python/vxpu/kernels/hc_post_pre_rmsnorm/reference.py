@@ -18,8 +18,10 @@
 from typing import Any, cast
 
 import torch
+from torch._subclasses.fake_tensor import is_fake
 
 from ... import ops, plan
+from .. import _triton_util
 from . import validate_hc_post_pre_rmsnorm_args
 
 
@@ -32,13 +34,15 @@ def hc_post_pre_rmsnorm(
     pre_mix: torch.Tensor,
     weight: torch.Tensor,
     eps: float = 1e-6,
+    wait_side_stream: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Computes fused Hyper-Connection post-residual mixing followed by pre-reduction and RMSNorm.
 
     First mixes y [..., H] and residual [..., hc, H] with post [..., hc] and comb [..., hc, hc]
     in FP32 and casts to residual.dtype to produce x_next [..., hc, H]. Then reduces x_next with
     pre_mix [..., hc] in FP32, casts to residual.dtype, and applies FP32 RMSNorm with weight [H]
-    and epsilon eps to produce x_normed [..., H] in residual.dtype.
+    and epsilon eps to produce x_normed [..., H] in residual.dtype. When ``wait_side_stream`` is
+    True on CUDA, joins the cached side stream into the current stream before reading inputs.
     """
     _, hidden_size = validate_hc_post_pre_rmsnorm_args(y, residual, post, comb, pre_mix, weight, eps)
     if residual.is_meta:
@@ -46,8 +50,9 @@ def hc_post_pre_rmsnorm(
     return cast(
         tuple[torch.Tensor, torch.Tensor],
         ops.select(
-            "vxpu::hc_post_pre_rmsnorm", y, residual, post, comb, pre_mix, weight, eps
-        ).fn(y, residual, post, comb, pre_mix, weight, eps),
+            "vxpu::hc_post_pre_rmsnorm",
+            y, residual, post, comb, pre_mix, weight, eps, wait_side_stream,
+        ).fn(y, residual, post, comb, pre_mix, weight, eps, wait_side_stream),
     )
 
 
@@ -60,8 +65,10 @@ def _hc_post_pre_rmsnorm_context(
     pre_mix: torch.Tensor,
     weight: torch.Tensor,
     eps: float = 1e-6,
+    wait_side_stream: bool = False,
 ) -> tuple[str, str, dict[str, Any]]:
     """Extracts device type, shape summary, row count, and hc width for vxpu::hc_post_pre_rmsnorm."""
+    del wait_side_stream
     hc, _ = validate_hc_post_pre_rmsnorm_args(y, residual, post, comb, pre_mix, weight, eps)
     lead = residual.shape[:-2]
     ctx: dict[str, Any] = {"hc": hc}
@@ -88,8 +95,11 @@ def _hc_post_pre_rmsnorm_reference(
     pre_mix: torch.Tensor,
     weight: torch.Tensor,
     eps: float = 1e-6,
+    wait_side_stream: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     validate_hc_post_pre_rmsnorm_args(y, residual, post, comb, pre_mix, weight, eps)
+    if wait_side_stream and not is_fake(residual):
+        _triton_util.wait_side_stream(residual.device)
     x_next = (
         post.float().unsqueeze(-1) * y.float().unsqueeze(-2)
         + torch.sum(comb.float().unsqueeze(-1) * residual.float().unsqueeze(-2), dim=-3)
@@ -110,6 +120,8 @@ def _hc_post_pre_rmsnorm_fake(
     pre_mix: torch.Tensor,
     weight: torch.Tensor,
     eps: float = 1e-6,
+    wait_side_stream: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    del wait_side_stream
     _, hidden_size = validate_hc_post_pre_rmsnorm_args(y, residual, post, comb, pre_mix, weight, eps)
     return residual.new_empty(residual.shape), residual.new_empty((*residual.shape[:-2], hidden_size))
