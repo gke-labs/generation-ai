@@ -89,11 +89,16 @@ func isRegisteredRewriteRule(name string) bool {
 	return slices.ContainsFunc(defaultRewriteRules, func(r ssaRewriteRule) bool { return r.name == name })
 }
 
-func cloneOptimizationRecipe(r OptimizationRecipe) OptimizationRecipe {
-	r.Steps = slices.Clone(r.Steps)
-	for i := range r.Steps {
-		r.Steps[i].Params = maps.Clone(r.Steps[i].Params)
+func cloneOptimizationSteps(steps []OptimizationStep) []OptimizationStep {
+	cloned := slices.Clone(steps)
+	for i := range cloned {
+		cloned[i].Params = maps.Clone(cloned[i].Params)
 	}
+	return cloned
+}
+
+func cloneOptimizationRecipe(r OptimizationRecipe) OptimizationRecipe {
+	r.Steps = cloneOptimizationSteps(r.Steps)
 	return r
 }
 
@@ -222,20 +227,70 @@ func (s *OptimizationRecipeStore) Get(graphFingerprint, device string) (Optimiza
 	return cloneOptimizationRecipe(recipe), true
 }
 
-// SaveJSON writes all stored recipes to path as deterministically sorted JSON.
-func (s *OptimizationRecipeStore) SaveJSON(path string) error {
+// ExportJSON serializes all stored recipes as deterministically sorted JSON.
+func (s *OptimizationRecipeStore) ExportJSON() ([]byte, error) {
 	recipes := slices.Collect(maps.Values(s.entries.Snapshot()))
+	if recipes == nil {
+		recipes = []OptimizationRecipe{}
+	}
 	slices.SortFunc(recipes, func(a, b OptimizationRecipe) int {
 		return cmp.Or(cmp.Compare(a.Device, b.Device), cmp.Compare(a.GraphFingerprint, b.GraphFingerprint))
 	})
 	data, err := json.MarshalIndent(recipes, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
+}
+
+// SaveJSON writes all stored recipes to path as deterministically sorted JSON.
+func (s *OptimizationRecipeStore) SaveJSON(path string) error {
+	data, err := s.ExportJSON()
 	if err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	return fileutil.WriteAtomic(path, append(data, '\n'), 0o644)
+	return fileutil.WriteAtomic(path, data, 0o644)
+}
+
+func decodeRecipesJSON(data []byte) ([]OptimizationRecipe, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var recipes []OptimizationRecipe
+	if err := dec.Decode(&recipes); err != nil {
+		return nil, err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, errors.New("unexpected trailing JSON data")
+	}
+	return recipes, nil
+}
+
+// ParseUntrustedRecipesJSON strictly decodes exported recipe JSON into
+// sanitized candidate recipes without mutating any OptimizationRecipeStore.
+// It rejects unknown JSON fields and trailing data, trims rule names and graph
+// fingerprints, normalizes device names, and clears claimed TokensPerSec and
+// MicrosPerStep metrics.
+func ParseUntrustedRecipesJSON(data []byte) ([]OptimizationRecipe, error) {
+	recipes, err := decodeRecipesJSON(data)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]OptimizationRecipe, len(recipes))
+	for i, r := range recipes {
+		sanitized := cloneOptimizationRecipe(r)
+		sanitized.GraphFingerprint = strings.TrimSpace(sanitized.GraphFingerprint)
+		sanitized.Device = normalizeRecipeDevice(sanitized.Device)
+		for j := range sanitized.Steps {
+			sanitized.Steps[j].Rule = strings.TrimSpace(sanitized.Steps[j].Rule)
+		}
+		sanitized.TokensPerSec = 0
+		sanitized.MicrosPerStep = 0
+		out[i] = sanitized
+	}
+	return out, nil
 }
 
 // LoadJSON strictly decodes recipes from path and validates every entry before storing them.
@@ -244,14 +299,9 @@ func (s *OptimizationRecipeStore) LoadJSON(path string) error {
 	if err != nil {
 		return err
 	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	var recipes []OptimizationRecipe
-	if err := dec.Decode(&recipes); err != nil {
+	recipes, err := decodeRecipesJSON(data)
+	if err != nil {
 		return err
-	}
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return errors.New("unexpected trailing JSON data")
 	}
 	staged := make(map[optimizationRecipeKey]OptimizationRecipe, len(recipes))
 	for i, r := range recipes {

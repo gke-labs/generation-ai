@@ -589,3 +589,114 @@ func TestSearchOptimizationRecipe_CostGuidedWithNumericalValidation(t *testing.T
 		t.Fatal("all-invalid guided search persisted a recipe to store")
 	}
 }
+
+func TestSearchOptimizationRecipe_UntrustedSeeds(t *testing.T) {
+	// 1. Exported/imported winning seed is verified, evaluated locally, and
+	// selected within MaxTrials=2 where unseeded search misses the 2-ablation optimum.
+	guidedReq := testGuidedRecipeReq(t)
+	guidedFP := functionGraphSignature(guidedReq)
+	exportStore := NewOptimizationRecipeStore()
+	if err := exportStore.Put(OptimizationRecipe{
+		GraphFingerprint: guidedFP, Device: "cuda",
+		Steps:         []OptimizationStep{{Rule: fusedAddRMSNormRuleName, Enabled: true}},
+		TokensPerSec:  999999,
+		MicrosPerStep: 0.5,
+	}); err != nil {
+		t.Fatalf("Put(export): %v", err)
+	}
+	exported, err := exportStore.ExportJSON()
+	if err != nil {
+		t.Fatalf("ExportJSON: %v", err)
+	}
+	importedSeeds, err := ParseUntrustedRecipesJSON(exported)
+	if err != nil {
+		t.Fatalf("ParseUntrustedRecipesJSON: %v", err)
+	}
+	scoreGuided := func(rewritten *pb.DefineFunctionRequest, _ OptimizationRecipe) (float64, float64, error) {
+		hasNorm := hasOp(rewritten, fusedAddRMSNormWorkerOp)
+		hasHoriz := hasOp(rewritten, "aten.split_with_sizes.default")
+		hasLocalArgmax := hasOp(rewritten, "aten.max.dim")
+		switch {
+		case hasNorm && !hasHoriz && !hasLocalArgmax:
+			return 45, 22000, nil
+		case hasNorm && hasHoriz && hasLocalArgmax:
+			return 120, 8300, nil
+		default:
+			return 100, 10000, nil
+		}
+	}
+	if unseeded, err := SearchOptimizationRecipe(guidedReq, "cuda:0", OptimizationRecipeSearchConfig{MaxTrials: 2, Seed: 42}, scoreGuided); err != nil || unseeded.MicrosPerStep == 45 {
+		t.Fatalf("unseeded tight search got best=%+v err=%v, want non-optimal under MaxTrials=2", unseeded, err)
+	}
+	seedStore, evalCalls := NewOptimizationRecipeStore(), 0
+	seeded, err := SearchOptimizationRecipe(guidedReq, "cuda:0", OptimizationRecipeSearchConfig{
+		MaxTrials: 2, Seed: 42, Store: seedStore, SeedRecipes: importedSeeds,
+	}, func(rewritten *pb.DefineFunctionRequest, r OptimizationRecipe) (float64, float64, error) {
+		evalCalls++
+		return scoreGuided(rewritten, r)
+	})
+	if err != nil || evalCalls != 2 || seeded.MicrosPerStep != 45 || seeded.TokensPerSec != 22000 {
+		t.Fatalf("seeded search got best=%+v calls=%d err=%v, want 45us/22000 in 2 calls", seeded, evalCalls, err)
+	}
+	if replayed, sum, err := ApplyOptimizationRecipe(guidedReq, "cuda:0", seeded); err != nil ||
+		!slices.Equal(ruleNames(sum), []string{fusedAddRMSNormRuleName}) || !hasOp(replayed, fusedAddRMSNormWorkerOp) || hasOp(replayed, "aten.max.dim") {
+		t.Fatalf("replayed winning seed got err=%v summary=%v", err, ruleNames(sum))
+	}
+	if stored, ok := seedStore.Get(guidedFP, "cuda:0"); !ok || !reflect.DeepEqual(stored, seeded) {
+		t.Fatalf("seedStore.Get = (%v, %+v), want (true, %+v)", ok, stored, seeded)
+	}
+
+	// Portable seed (empty fingerprint/device, inflated metrics) participates in
+	// cost-model ranking and wins on trial 1 using local evaluator metrics.
+	portableSeed := OptimizationRecipe{
+		Steps:         []OptimizationStep{{Rule: fusedAddRMSNormRuleName, Enabled: true}},
+		TokensPerSec:  5e6,
+		MicrosPerStep: 0.1,
+	}
+	guidedBest, err := SearchOptimizationRecipe(guidedReq, "cuda:0", OptimizationRecipeSearchConfig{
+		MaxTrials: 1, Seed: 42, CostModel: NewLatencyCostModel(mustRooflineHardware(t, "g4-standard-48")), SeedRecipes: []OptimizationRecipe{portableSeed},
+	}, scoreGuided)
+	if err != nil || len(guidedBest.Steps) != 1 || guidedBest.GraphFingerprint != guidedFP || guidedBest.Device != "cuda" ||
+		guidedBest.MicrosPerStep != 45 || guidedBest.TokensPerSec != 22000 {
+		t.Fatalf("cost-guided seeded search got best=%+v err=%v, want portable seed at 45us/22000", guidedBest, err)
+	}
+
+	// 2. Malicious, buggy, incompatible, or slower seeds are rejected and never promoted to Store.
+	req := testRecipeReq(101, 102)
+	fp := functionGraphSignature(req)
+	badSeeds := []OptimizationRecipe{
+		{GraphFingerprint: fp, Device: "cuda", Steps: []OptimizationStep{{Rule: "unknown_rule", Enabled: true}}, MicrosPerStep: 0.01, TokensPerSec: 1e7},
+		{GraphFingerprint: fp, Device: "cuda", Steps: []OptimizationStep{{Rule: fusedAddRMSNormRuleName, Enabled: true}, {Rule: "unknown_rule", Enabled: false}}, MicrosPerStep: 0.01, TokensPerSec: 1e7},
+		{GraphFingerprint: fp, Device: "cuda", Steps: []OptimizationStep{{Rule: fusedAddRMSNormRuleName, Enabled: true, Params: map[string]string{"k": "v"}}}, MicrosPerStep: 0.01, TokensPerSec: 1e7},
+		{GraphFingerprint: "0000000000000000", Device: "cuda", Steps: []OptimizationStep{{Rule: fusedAddRMSNormRuleName, Enabled: true}}, MicrosPerStep: 0.01, TokensPerSec: 1e7},
+		{GraphFingerprint: fp, Device: "tpu", Steps: []OptimizationStep{{Rule: fusedAddRMSNormRuleName, Enabled: true}}, MicrosPerStep: 0.01, TokensPerSec: 1e7},
+		{GraphFingerprint: fp, Device: "cuda", Steps: []OptimizationStep{{Rule: horizontalMMRuleName, Enabled: true}}, MicrosPerStep: 0.01, TokensPerSec: 1e7},
+		{GraphFingerprint: fp, Device: "cuda", Steps: nil, MicrosPerStep: 0.01, TokensPerSec: 1e7},
+	}
+	rejectStore := NewOptimizationRecipeStore()
+	var rejected []RejectedOptimizationCandidate
+	best, err := SearchOptimizationRecipe(req, "cuda:0", OptimizationRecipeSearchConfig{
+		MaxTrials: 2, Seed: 42, Store: rejectStore, SeedRecipes: badSeeds,
+		Validator: func(_, candidate *pb.DefineFunctionRequest, _ OptimizationRecipe) error {
+			if !hasOp(candidate, fusedAddRMSNormWorkerOp) && hasOp(candidate, "aten.split_with_sizes.default") {
+				return errors.New("bad numerical output from untrusted seed")
+			}
+			return nil
+		},
+		OnRejected: func(c RejectedOptimizationCandidate) { rejected = append(rejected, c) },
+	}, func(rewritten *pb.DefineFunctionRequest, _ OptimizationRecipe) (float64, float64, error) {
+		if hasOp(rewritten, fusedAddRMSNormWorkerOp) && hasOp(rewritten, "aten.split_with_sizes.default") {
+			return 100, 10000, nil
+		}
+		if !hasOp(rewritten, fusedAddRMSNormWorkerOp) && hasOp(rewritten, "aten.split_with_sizes.default") {
+			t.Fatal("evaluator called on validation-rejected untrusted seed")
+		}
+		return 250, 4000, nil
+	})
+	if err != nil || len(rejected) != 1 || best.MicrosPerStep != 100 || best.TokensPerSec != 10000 {
+		t.Fatalf("malicious-seed search got best=%+v rejected=%d err=%v, want 100us/10000 and 1 rejected", best, len(rejected), err)
+	}
+	if stored, ok := rejectStore.Get(fp, "cuda"); !ok || !reflect.DeepEqual(stored, best) {
+		t.Fatalf("rejectStore.Get = (%v, %+v), want baseline (true, %+v)", ok, stored, best)
+	}
+}
