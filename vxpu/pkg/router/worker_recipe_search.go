@@ -45,12 +45,70 @@ type OptimizationRecipeSearchConfig struct {
 	Validator OptimizationRecipeValidator
 	// OnRejected optionally receives each candidate rejected by Validator.
 	OnRejected func(RejectedOptimizationCandidate)
+	// CostModel ranks candidate rewritten graphs by predicted latency and calibrates online from measured timings when non-nil.
+	CostModel *LatencyCostModel
+	// Calibrator resolves a hardware-keyed LatencyCostModel when CostModel is nil.
+	Calibrator *CostModelCalibrator
+	// Hardware is the roofline hardware profile used to extract cost features and initialize a calibrator model.
+	Hardware RooflineHardware
+	// HardwareKey selects the model entry in Calibrator and defaults to the normalized target device when empty.
+	HardwareKey string
+}
+
+type recipeCandidate struct {
+	// recipe is the candidate optimization recipe verified against the input request.
+	recipe OptimizationRecipe
+	// rewritten is the verified rewritten graph produced by ApplyOptimizationRecipe.
+	rewritten *pb.DefineFunctionRequest
+	// graphFP is the canonical structural fingerprint of rewritten.
+	graphFP string
+	// features summarizes the roofline and op-count cost attributes of rewritten.
+	features CostFeatures
+}
+
+type recipeSearchRunner struct {
+	// cfg holds the caller-provided search, validation, and callback configuration.
+	cfg OptimizationRecipeSearchConfig
+	// req is the validated pre-rewrite function request being optimized.
+	req *pb.DefineFunctionRequest
+	// fp is the canonical structural graph fingerprint of req.
+	fp string
+	// normDev is the normalized target device type for req.
+	normDev string
+	// maxTrials bounds the total number of evaluator calls.
+	maxTrials int
+	// costModel optionally scores candidate graphs and calibrates from measured timings.
+	costModel *LatencyCostModel
+	// hw is the roofline hardware profile used to extract cost features.
+	hw RooflineHardware
+	// eval measures a verified rewritten graph and returns step latency and throughput.
+	eval OptimizationRecipeEvaluator
+	// rng drives deterministic candidate sampling across search iterations.
+	rng *rand.Rand
+	// seenSteps deduplicates candidate recipes by enabled rule sequence.
+	seenSteps map[string]struct{}
+	// seenGraphs deduplicates candidate recipes by rewritten graph fingerprint.
+	seenGraphs map[string]struct{}
+	// best holds the best measured optimization recipe seen so far.
+	best OptimizationRecipe
+	// hasBest reports whether at least one valid recipe has been evaluated.
+	hasBest bool
+	// lastErr records the most recent candidate verification, validation, or evaluation error.
+	lastErr error
+	// trials counts the number of evaluator calls executed so far.
+	trials int
+	// rejected records candidates rejected by Validator in evaluation order.
+	rejected []RejectedOptimizationCandidate
 }
 
 // SearchOptimizationRecipe deterministically explores valid SSA rewrite pass
 // subsets and orderings for req on device, verifies each candidate with
 // ApplyOptimizationRecipe and optional numerical validation, evaluates unique
 // rewritten graphs via eval, and returns the best measured OptimizationRecipe.
+// When CostModel or Calibrator is configured, it ranks valid rewritten
+// candidates by predicted latency, evaluates the lowest predicted-latency
+// candidate at each step, and calls Observe after every valid measurement to
+// recalibrate subsequent rankings.
 func SearchOptimizationRecipe(req *pb.DefineFunctionRequest, device string, cfg OptimizationRecipeSearchConfig, eval OptimizationRecipeEvaluator) (OptimizationRecipe, error) {
 	if eval == nil {
 		return OptimizationRecipe{}, errors.New("recipe evaluator is required")
@@ -62,7 +120,7 @@ func SearchOptimizationRecipe(req *pb.DefineFunctionRequest, device string, cfg 
 	if normDev == "" {
 		return OptimizationRecipe{}, errors.New("target device is required")
 	}
-	fp, active, maxTrials := functionGraphSignature(req), activeRewriteRulesForDevice(normDev, defaultRewriteRules), cfg.MaxTrials
+	active, maxTrials := activeRewriteRulesForDevice(normDev, defaultRewriteRules), cfg.MaxTrials
 	if maxTrials <= 0 {
 		maxTrials = defaultRecipeSearchMaxTrials
 	}
@@ -71,81 +129,212 @@ func SearchOptimizationRecipe(req *pb.DefineFunctionRequest, device string, cfg 
 		baseSteps[i] = OptimizationStep{Rule: r.name, Enabled: true}
 	}
 
-	seenSteps, seenGraphs := make(map[string]struct{}), make(map[string]struct{})
-	var (
-		best     OptimizationRecipe
-		hasBest  bool
-		lastErr  error
-		trials   int
-		rejected []RejectedOptimizationCandidate
-	)
-	tryCandidate := func(steps []OptimizationStep) []*pb.FunctionRewriteRuleInfo {
-		if trials >= maxTrials {
-			return nil
-		}
-		key := enabledRulesKey(steps)
-		if _, dup := seenSteps[key]; dup {
-			return nil
-		}
-		seenSteps[key] = struct{}{}
-		cand := OptimizationRecipe{GraphFingerprint: fp, Device: normDev, Steps: slices.Clone(steps)}
-		rewritten, summary, err := ApplyOptimizationRecipe(req, normDev, cand)
-		if err != nil {
-			lastErr = err
-			return nil
-		}
-		graphFP := functionGraphSignature(rewritten)
-		if _, dup := seenGraphs[graphFP]; dup {
-			return summary
-		}
-		seenGraphs[graphFP] = struct{}{}
-		if err := validateRecipeCandidate(cfg, req, rewritten, cand, graphFP, &rejected); err != nil {
-			lastErr = err
-			return summary
-		}
-		trials++
-		micros, tps, err := eval(rewritten, cloneOptimizationRecipe(cand))
-		if err != nil {
-			lastErr = err
-			return summary
-		}
-		if !validRecipeMetrics(micros, tps) {
-			lastErr = fmt.Errorf("invalid evaluator metrics: micros=%v tokens_per_sec=%v", micros, tps)
-			return summary
-		}
-		cand.MicrosPerStep, cand.TokensPerSec = micros, tps
-		if !hasBest || betterRecipeScore(cand, best) {
-			best, hasBest = cand, true
-		}
-		return summary
+	costModel, hw := resolveSearchCostModel(cfg, normDev)
+	runner := &recipeSearchRunner{
+		cfg:        cfg,
+		req:        req,
+		fp:         functionGraphSignature(req),
+		normDev:    normDev,
+		maxTrials:  maxTrials,
+		costModel:  costModel,
+		hw:         hw,
+		eval:       eval,
+		rng:        rand.New(rand.NewPCG(cfg.Seed, cfg.Seed^0x9e3779b97f4a7c15)),
+		seenSteps:  make(map[string]struct{}),
+		seenGraphs: make(map[string]struct{}),
 	}
-
-	baseSummary := tryCandidate(baseSteps)
-	if trials < maxTrials && len(active) > 0 {
-		for _, steps := range structuredRecipeCandidates(baseSteps, baseSummary) {
-			tryCandidate(steps)
-		}
-		rng := rand.New(rand.NewPCG(cfg.Seed, cfg.Seed^0x9e3779b97f4a7c15))
-		for attempt, maxAttempts := 0, max(maxTrials*4, 32); attempt < maxAttempts && trials < maxTrials; attempt++ {
-			anchor := baseSteps
-			if hasBest && attempt%2 == 0 {
-				anchor = best.Steps
-			}
-			tryCandidate(sampleRecipeSteps(rng, anchor, baseSteps, attempt%2 == 0))
-		}
+	if costModel != nil {
+		runner.runGuided(baseSteps)
+	} else {
+		runner.runUnguided(baseSteps)
 	}
-	if !hasBest {
-		if len(rejected) > 0 {
-			return OptimizationRecipe{}, &RecipeValidationError{Rejected: rejected, LastErr: lastErr}
+	if !runner.hasBest {
+		if len(runner.rejected) > 0 {
+			return OptimizationRecipe{}, &RecipeValidationError{Rejected: runner.rejected, LastErr: runner.lastErr}
 		}
-		return OptimizationRecipe{}, fmt.Errorf("no valid optimization recipe evaluated: %w", lastErr)
+		return OptimizationRecipe{}, fmt.Errorf("no valid optimization recipe evaluated: %w", runner.lastErr)
 	}
 	if cfg.Store != nil {
-		if err := cfg.Store.Put(best); err != nil {
+		if err := cfg.Store.Put(runner.best); err != nil {
 			return OptimizationRecipe{}, err
 		}
 	}
-	return best, nil
+	return runner.best, nil
+}
+
+func (r *recipeSearchRunner) buildCandidate(steps []OptimizationStep) (recipeCandidate, []*pb.FunctionRewriteRuleInfo, bool) {
+	key := enabledRulesKey(steps)
+	if _, dup := r.seenSteps[key]; dup {
+		return recipeCandidate{}, nil, false
+	}
+	r.seenSteps[key] = struct{}{}
+	cand := OptimizationRecipe{GraphFingerprint: r.fp, Device: r.normDev, Steps: slices.Clone(steps)}
+	rewritten, summary, err := ApplyOptimizationRecipe(r.req, r.normDev, cand)
+	if err != nil {
+		r.lastErr = err
+		return recipeCandidate{}, nil, false
+	}
+	graphFP := functionGraphSignature(rewritten)
+	if _, dup := r.seenGraphs[graphFP]; dup {
+		return recipeCandidate{}, summary, false
+	}
+	r.seenGraphs[graphFP] = struct{}{}
+	var features CostFeatures
+	if r.costModel != nil {
+		features = ExtractCostFeatures(rewritten, r.hw)
+	}
+	return recipeCandidate{recipe: cand, rewritten: rewritten, graphFP: graphFP, features: features}, summary, true
+}
+
+func (r *recipeSearchRunner) evaluateCandidate(cand recipeCandidate) {
+	if err := validateRecipeCandidate(r.cfg, r.req, cand.rewritten, cand.recipe, cand.graphFP, &r.rejected); err != nil {
+		r.lastErr = err
+		return
+	}
+	r.trials++
+	micros, tps, err := r.eval(cand.rewritten, cloneOptimizationRecipe(cand.recipe))
+	if err != nil {
+		r.lastErr = err
+		return
+	}
+	if !validRecipeMetrics(micros, tps) {
+		r.lastErr = fmt.Errorf("invalid evaluator metrics: micros=%v tokens_per_sec=%v", micros, tps)
+		return
+	}
+	if r.costModel != nil {
+		r.costModel.Observe(cand.features, micros)
+	}
+	cand.recipe.MicrosPerStep, cand.recipe.TokensPerSec = micros, tps
+	if !r.hasBest || betterRecipeScore(cand.recipe, r.best) {
+		r.best, r.hasBest = cand.recipe, true
+	}
+}
+
+func (r *recipeSearchRunner) runGuided(baseSteps []OptimizationStep) {
+	var pool []recipeCandidate
+	addPool := func(steps []OptimizationStep) []*pb.FunctionRewriteRuleInfo {
+		cand, summary, ok := r.buildCandidate(steps)
+		if ok {
+			pool = append(pool, cand)
+		}
+		return summary
+	}
+	baseSummary := addPool(baseSteps)
+	if len(baseSteps) > 0 {
+		for _, steps := range structuredRecipeCandidates(baseSteps, baseSummary) {
+			addPool(steps)
+		}
+		fired := firedRuleSet(baseSummary)
+		for attempt, maxAttempts := 0, max(r.maxTrials*4, 32); attempt < maxAttempts; attempt++ {
+			if attempt%2 == 0 && len(fired) > 0 && len(pool) > 0 {
+				addPool(sampleFiredSteps(r.rng, pool[r.rng.IntN(len(pool))].recipe.Steps, fired))
+			} else {
+				addPool(sampleRecipeSteps(r.rng, baseSteps, baseSteps, attempt%2 == 0))
+			}
+		}
+	}
+	for r.trials < r.maxTrials && len(pool) > 0 {
+		idx := bestPredictedCandidate(pool, r.costModel)
+		cand := pool[idx]
+		pool = slices.Delete(pool, idx, idx+1)
+		r.evaluateCandidate(cand)
+	}
+}
+
+func (r *recipeSearchRunner) runUnguided(baseSteps []OptimizationStep) {
+	tryCandidate := func(steps []OptimizationStep) []*pb.FunctionRewriteRuleInfo {
+		if r.trials >= r.maxTrials {
+			return nil
+		}
+		cand, summary, ok := r.buildCandidate(steps)
+		if ok {
+			r.evaluateCandidate(cand)
+		}
+		return summary
+	}
+	baseSummary := tryCandidate(baseSteps)
+	if r.trials < r.maxTrials && len(baseSteps) > 0 {
+		for _, steps := range structuredRecipeCandidates(baseSteps, baseSummary) {
+			tryCandidate(steps)
+		}
+		for attempt, maxAttempts := 0, max(r.maxTrials*4, 32); attempt < maxAttempts && r.trials < r.maxTrials; attempt++ {
+			anchor := baseSteps
+			if r.hasBest && attempt%2 == 0 {
+				anchor = r.best.Steps
+			}
+			tryCandidate(sampleRecipeSteps(r.rng, anchor, baseSteps, attempt%2 == 0))
+		}
+	}
+}
+
+func resolveSearchCostModel(cfg OptimizationRecipeSearchConfig, normDev string) (*LatencyCostModel, RooflineHardware) {
+	model := cfg.CostModel
+	if model == nil && cfg.Calibrator != nil {
+		key := strings.TrimSpace(cfg.HardwareKey)
+		if key == "" {
+			key = normDev
+		}
+		model = cfg.Calibrator.ForHardware(key, cfg.Hardware)
+	}
+	if model == nil {
+		return nil, RooflineHardware{}
+	}
+	hw := cfg.Hardware
+	if hw == (RooflineHardware{}) {
+		hw = model.hw
+	}
+	return model, hw
+}
+
+func bestPredictedCandidate(pool []recipeCandidate, model *LatencyCostModel) int {
+	bestIdx := 0
+	bestPred := model.Predict(pool[0].features)
+	for i := 1; i < len(pool); i++ {
+		if pred := model.Predict(pool[i].features); pred < bestPred {
+			bestIdx, bestPred = i, pred
+		}
+	}
+	return bestIdx
+}
+
+func firedRuleSet(summary []*pb.FunctionRewriteRuleInfo) map[string]struct{} {
+	out := make(map[string]struct{}, len(summary))
+	for _, info := range summary {
+		if info != nil && info.GetAppliedCount() > 0 {
+			out[info.GetRule()] = struct{}{}
+		}
+	}
+	return out
+}
+
+func sampleFiredSteps(rng *rand.Rand, anchor []OptimizationStep, fired map[string]struct{}) []OptimizationStep {
+	idx := make([]int, 0, len(fired))
+	for i, st := range anchor {
+		if _, ok := fired[st.Rule]; ok {
+			idx = append(idx, i)
+		}
+	}
+	return mutateStepIndices(rng, anchor, idx)
+}
+
+func mutateStepIndices(rng *rand.Rand, anchor []OptimizationStep, indices []int) []OptimizationStep {
+	steps := slices.Clone(anchor)
+	if len(indices) == 0 {
+		return steps
+	}
+	mode := rng.IntN(3)
+	if mode != 1 || len(indices) < 2 {
+		k := indices[rng.IntN(len(indices))]
+		steps[k].Enabled = !steps[k].Enabled
+	}
+	if mode != 0 && len(indices) > 1 {
+		a, b := rng.IntN(len(indices)), rng.IntN(len(indices)-1)
+		if b >= a {
+			b++
+		}
+		steps[indices[a]], steps[indices[b]] = steps[indices[b]], steps[indices[a]]
+	}
+	return steps
 }
 
 func structuredRecipeCandidates(baseSteps []OptimizationStep, baseSummary []*pb.FunctionRewriteRuleInfo) [][]OptimizationStep {
@@ -192,20 +381,11 @@ func sampleRecipeSteps(rng *rand.Rand, anchor, baseSteps []OptimizationStep, mut
 		}
 		return steps
 	}
-	steps := slices.Clone(anchor)
-	mode := rng.IntN(3)
-	if mode != 1 || len(steps) < 2 {
-		i := rng.IntN(len(steps))
-		steps[i].Enabled = !steps[i].Enabled
+	idx := make([]int, len(anchor))
+	for i := range idx {
+		idx[i] = i
 	}
-	if mode != 0 && len(steps) > 1 {
-		i, j := rng.IntN(len(steps)), rng.IntN(len(steps)-1)
-		if j >= i {
-			j++
-		}
-		steps[i], steps[j] = steps[j], steps[i]
-	}
-	return steps
+	return mutateStepIndices(rng, anchor, idx)
 }
 
 func enabledRulesKey(steps []OptimizationStep) string {
