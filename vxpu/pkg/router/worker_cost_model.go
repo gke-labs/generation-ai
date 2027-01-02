@@ -134,7 +134,13 @@ func ExtractCostFeatures(req *pb.DefineFunctionRequest, hw RooflineHardware) Cos
 	if req == nil {
 		return CostFeatures{}
 	}
-	r := EstimateFunctionRoofline(req, hw)
+	return extractCostFeaturesWithRoofline(req, EstimateFunctionRoofline(req, hw))
+}
+
+func extractCostFeaturesWithRoofline(req *pb.DefineFunctionRequest, r FunctionRoofline) CostFeatures {
+	if req == nil {
+		return CostFeatures{}
+	}
 	out := CostFeatures{HBMBytes: r.HBMBytes, ComputeTimeUs: r.ComputeTimeMs * 1000}
 	walkCostOpCounts(req.GetOps(), 0, &out)
 	return out
