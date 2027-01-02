@@ -91,6 +91,8 @@ type planFeedbackController struct {
 	handles map[functionPlanKey]planHandleObservation
 	// calibrator updates per-hardware LatencyCostModel parameters from valid warm timings when non-nil.
 	calibrator *CostModelCalibrator
+	// hotness accumulates per-function execution time for background optimization when non-nil.
+	hotness *functionHotnessTracker
 }
 
 func planFeedbackDeviceKey(rs resolvedWorkerSession, accel string) string {
@@ -219,6 +221,7 @@ func (c *planFeedbackController) observe(sessionID string, plan DefinedFunctionP
 	c.handles[hKey] = obs
 
 	calibrator := c.calibrator
+	hotness := c.hotness
 	shouldCalibrate := calibrator != nil &&
 		!isEagerFallback &&
 		!plan.Roofline.HasDynamicLoop &&
@@ -229,6 +232,9 @@ func (c *planFeedbackController) observe(sessionID string, plan DefinedFunctionP
 	c.recordFeedbackLocked(plan, stats, warmCalls, warmMs, hasWarmMs)
 	c.mu.Unlock()
 
+	if hotness != nil {
+		hotness.Observe(sessionID, plan.FeedbackKey, stats)
+	}
 	if shouldCalibrate {
 		hardwareKey := cmp.Or(plan.HardwareKey, plan.FeedbackKey.device, plan.Accelerator)
 		calibrator.Observe(hardwareKey, plan.Hardware, plan.CostFeatures, measuredUs)
@@ -281,10 +287,12 @@ func (c *planFeedbackController) recordFeedbackLocked(
 
 func (c *planFeedbackController) forgetFunctions(sessionID string, handles []uint64) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	hotness := c.hotness
 	for _, h := range handles {
 		delete(c.handles, functionPlanKey{sessionID: sessionID, handle: h})
 	}
+	c.mu.Unlock()
+	hotness.forgetFunctions(sessionID, handles)
 }
 
 func (c *planFeedbackController) forgetSession(sessionID string) {
@@ -292,12 +300,14 @@ func (c *planFeedbackController) forgetSession(sessionID string) {
 		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	hotness := c.hotness
 	for k := range c.handles {
 		if k.sessionID == sessionID {
 			delete(c.handles, k)
 		}
 	}
+	c.mu.Unlock()
+	hotness.forgetHandlesWhere(func(k functionPlanKey) bool { return k.sessionID == sessionID })
 }
 
 func (c *planFeedbackController) forgetSessionPrefix(prefix string) {
@@ -305,12 +315,14 @@ func (c *planFeedbackController) forgetSessionPrefix(prefix string) {
 		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	hotness := c.hotness
 	for k := range c.handles {
 		if strings.HasPrefix(k.sessionID, prefix) {
 			delete(c.handles, k)
 		}
 	}
+	c.mu.Unlock()
+	hotness.forgetHandlesWhere(func(k functionPlanKey) bool { return strings.HasPrefix(k.sessionID, prefix) })
 }
 
 func (s *Server) observeSessionPlanHealth(sessionID string, fns []*pb.FunctionStatsInfo) {
