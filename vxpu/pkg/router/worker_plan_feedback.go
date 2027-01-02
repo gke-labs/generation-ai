@@ -89,6 +89,8 @@ type planFeedbackController struct {
 	entries map[planFeedbackKey]*planFeedbackEntry
 	// handles deduplicates repeated GetSessionStats polls for active function handles.
 	handles map[functionPlanKey]planHandleObservation
+	// calibrator updates per-hardware LatencyCostModel parameters from valid warm timings when non-nil.
+	calibrator *CostModelCalibrator
 }
 
 func planFeedbackDeviceKey(rs resolvedWorkerSession, accel string) string {
@@ -202,10 +204,13 @@ func (c *planFeedbackController) observe(sessionID string, plan DefinedFunctionP
 		callCount: stats.GetCallCount(), warmCallCount: stats.GetWarmCallCount(), compileStatus: stats.GetCompileStatus(),
 	}
 	hKey := functionPlanKey{sessionID: sessionID, handle: stats.GetHandle()}
+	warmCalls, warmMs := stats.GetWarmCallCount(), stats.GetWarmMeanMs()
+	measuredUs := warmMs * 1000.0
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if prev, seen := c.handles[hKey]; seen && prev == obs {
+	prev, seen := c.handles[hKey]
+	if seen && (prev == obs || obs.callCount < prev.callCount || obs.warmCallCount < prev.warmCallCount) {
+		c.mu.Unlock()
 		return
 	}
 	if c.handles == nil {
@@ -213,9 +218,30 @@ func (c *planFeedbackController) observe(sessionID string, plan DefinedFunctionP
 	}
 	c.handles[hKey] = obs
 
-	warmCalls, warmMs := stats.GetWarmCallCount(), stats.GetWarmMeanMs()
+	calibrator := c.calibrator
+	shouldCalibrate := calibrator != nil &&
+		!isEagerFallback &&
+		!plan.Roofline.HasDynamicLoop &&
+		warmCalls >= badPlanMinWarmCalls &&
+		warmCalls > prev.warmCallCount &&
+		isFiniteNonNeg(measuredUs) && measuredUs > 0
 	hasWarmMs := warmCalls > 0 && isFiniteNonNeg(warmMs) && warmMs > 0 && (warmCalls >= badPlanMinWarmCalls || isEagerFallback)
+	c.recordFeedbackLocked(plan, stats, warmCalls, warmMs, hasWarmMs)
+	c.mu.Unlock()
 
+	if shouldCalibrate {
+		hardwareKey := cmp.Or(plan.HardwareKey, plan.FeedbackKey.device, plan.Accelerator)
+		calibrator.Observe(hardwareKey, plan.Hardware, plan.CostFeatures, measuredUs)
+	}
+}
+
+func (c *planFeedbackController) recordFeedbackLocked(
+	plan DefinedFunctionPlan,
+	stats *pb.FunctionStatsInfo,
+	warmCalls uint64,
+	warmMs float64,
+	hasWarmMs bool,
+) {
 	if plan.PlanVariant == planVariantRewritten {
 		e := c.entryLocked(plan.FeedbackKey, true)
 		if plan.RewriteSignature != "" && e.rewriteSignature != "" && e.rewriteSignature != plan.RewriteSignature {

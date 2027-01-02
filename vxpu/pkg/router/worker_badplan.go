@@ -48,10 +48,14 @@ type DefinedFunctionPlan struct {
 	Name string
 	// Accelerator is the generic accelerator or device model name.
 	Accelerator string
+	// HardwareKey identifies the normalized accelerator profile key used for cost model calibration.
+	HardwareKey string
 	// Hardware is the bandwidth and compute profile used to estimate Roofline.
 	Hardware RooflineHardware
 	// Roofline is the analytical roofline lower bound for the forwarded op graph.
 	Roofline FunctionRoofline
+	// CostFeatures summarizes the execution-cost attributes extracted from the forwarded op graph.
+	CostFeatures CostFeatures
 	// Rewrites lists the router rewrite rules applied to this function.
 	Rewrites []*pb.FunctionRewriteRuleInfo
 	// ShapeSummary summarizes input shapes, bound weights, and op count.
@@ -143,9 +147,11 @@ func (s *Server) recordDefinedFunctionPlan(
 			cloned = append(cloned, proto.CloneOf(rw))
 		}
 	}
+	roofline := EstimateFunctionRoofline(fwd, hw)
 	s.functionPlans.Put(functionPlanKey{sessionID: sessionID, handle: handle}, DefinedFunctionPlan{
-		Name: fwd.GetName(), Accelerator: accel, Hardware: hw,
-		Roofline: EstimateFunctionRoofline(fwd, hw), Rewrites: cloned, ShapeSummary: summarizeFunctionGraph(fwd),
+		Name: fwd.GetName(), Accelerator: accel, HardwareKey: feedbackKey.device, Hardware: hw,
+		Roofline: roofline, CostFeatures: extractCostFeaturesWithRoofline(fwd, roofline),
+		Rewrites: cloned, ShapeSummary: summarizeFunctionGraph(fwd),
 		FeedbackKey: feedbackKey, RewriteSignature: rewritePlanSignature(cloned),
 		PlanVariant: planVariant, BackoffReason: backoffReason,
 	})

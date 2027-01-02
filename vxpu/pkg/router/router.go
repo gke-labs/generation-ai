@@ -191,7 +191,9 @@ type Server struct {
 	functionTracer atomic.Pointer[functionTraceCapture]
 	// functionPlans caches analytical roofline estimates and rewrite summaries for active DefineFunction handles.
 	functionPlans functionPlanCache
-	// planFeedback tracks BADPLAN observations and automatic rewrite backoff per (device, graph_signature).
+	// costCalibrator calibrates per-hardware LatencyCostModel parameters online from warm function timings.
+	costCalibrator CostModelCalibrator
+	// planFeedback tracks BADPLAN observations, automatic rewrite backoff, and online cost calibration.
 	planFeedback planFeedbackController
 	// speculativeLoops tracks live acceptance counts and chooses draft depths in Go for speculative WhileLoopOp functions.
 	speculativeLoops speculativeLoopController
@@ -238,6 +240,11 @@ func (s *Server) UsePagedKVPageSize(pageSize int64) {
 // recipe replay.
 func (s *Server) UseOptimizationRecipeStore(store *OptimizationRecipeStore) {
 	s.recipeStore.Store(store)
+}
+
+// CostModelCalibrator returns the router's shared per-hardware LatencyCostModel calibrator.
+func (s *Server) CostModelCalibrator() *CostModelCalibrator {
+	return &s.costCalibrator
 }
 
 func (s *Server) pricingOptionsSnapshot() machines.PricingOptions {
@@ -305,6 +312,7 @@ func NewServer(clientset kubernetes.Interface, namespace, imageName, accelerator
 		pendingImports:       make(map[string]pendingImport),
 		localJobs:            make(map[string]*pb.Job),
 	}
+	s.planFeedback.calibrator = &s.costCalibrator
 	s.reconciler = NewModelReconciler(s)
 	s.reconciler.Start(context.Background())
 	return s
