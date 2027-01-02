@@ -133,3 +133,77 @@ func TestPlanFeedbackController_ObserveFeedsHotness(t *testing.T) {
 		t.Fatalf("expected 0 tracked handles after forgetSession, got %d", len(tr.handles))
 	}
 }
+
+func TestFunctionHotnessTracker_LRUPreservesInProgressAndClampsMaxEntries(t *testing.T) {
+	tr := &functionHotnessTracker{maxEntries: 2}
+	inProg := planFeedbackKey{device: "cuda:NVIDIA L4", graphSignature: "in-progress"}
+	idle := planFeedbackKey{device: "cuda:NVIDIA L4", graphSignature: "idle"}
+	fresh := planFeedbackKey{device: "cuda:NVIDIA L4", graphSignature: "fresh"}
+
+	tr.Observe("s1", inProg, &pb.FunctionStatsInfo{Handle: 1, CallCount: 10, WarmCallCount: 10, WarmMeanMs: 5.0})
+	if !tr.MarkSearchStarted(inProg) {
+		t.Fatalf("expected MarkSearchStarted(inProg) to succeed")
+	}
+	// Touch idle and insert fresh so inProg has the oldest lastUpdatedSeq.
+	tr.Observe("s1", idle, &pb.FunctionStatsInfo{Handle: 2, CallCount: 5, WarmCallCount: 5, WarmMeanMs: 5.0})
+	tr.Observe("s1", fresh, &pb.FunctionStatsInfo{Handle: 3, CallCount: 5, WarmCallCount: 5, WarmMeanMs: 5.0})
+
+	if _, ok := tr.entries[inProg]; !ok {
+		t.Fatalf("expected in-progress entry to survive LRU eviction")
+	}
+	if _, ok := tr.entries[idle]; ok {
+		t.Fatalf("expected idle entry to be evicted instead of in-progress entry")
+	}
+	if tr.MarkSearchStarted(inProg) {
+		t.Fatalf("expected duplicate MarkSearchStarted(inProg) to fail")
+	}
+
+	// NotifySeedsUpdated during search must still make inProg re-eligible after completion.
+	tr.NotifySeedsUpdated()
+	tr.MarkSearchCompleted(inProg)
+	got := tr.TopHotCandidates(1.0, 5)
+	if len(got) != 2 || got[0].Key != inProg {
+		t.Fatalf("expected inProg re-eligible after mid-search NotifySeedsUpdated, got %+v", got)
+	}
+
+	// When every entry is in progress, inserting another entry terminates instead of spinning.
+	if !tr.MarkSearchStarted(inProg) || !tr.MarkSearchStarted(fresh) {
+		t.Fatalf("expected both entries to start search")
+	}
+	third := planFeedbackKey{device: "cuda:NVIDIA L4", graphSignature: "third"}
+	tr.Observe("s1", third, &pb.FunctionStatsInfo{Handle: 4, CallCount: 3, WarmCallCount: 3, WarmMeanMs: 4.0})
+	if len(tr.entries) != 3 {
+		t.Fatalf("entries len = %d, want 3 when all existing entries are in progress", len(tr.entries))
+	}
+
+	// Negative maxEntries falls back to defaultMaxHotnessEntries instead of looping forever.
+	neg := &functionHotnessTracker{maxEntries: -1}
+	neg.Observe("s1", fresh, &pb.FunctionStatsInfo{Handle: 1, CallCount: 2, WarmCallCount: 2, WarmMeanMs: 3.0})
+	if got := neg.TopHotCandidates(1.0, 5); len(got) != 1 || got[0].Key != fresh {
+		t.Fatalf("negative maxEntries tracker = %+v, want [fresh]", got)
+	}
+}
+
+func TestFunctionHotnessTracker_OverflowAndNonFiniteInputs(t *testing.T) {
+	tr := &functionHotnessTracker{}
+	overflowKey := planFeedbackKey{device: "cuda:NVIDIA L4", graphSignature: "overflow"}
+	// Multiplying a large finite meanMs by calls overflows float64 to +Inf.
+	// Repeated overflowing polls must not poison tracker state to +Inf or NaN.
+	tr.Observe("s1", overflowKey, &pb.FunctionStatsInfo{Handle: 1, CallCount: 2, WarmCallCount: 2, WarmMeanMs: 1e308})
+	tr.Observe("s1", overflowKey, &pb.FunctionStatsInfo{Handle: 1, CallCount: 4, WarmCallCount: 4, WarmMeanMs: 1e308})
+	if got := tr.TopHotCandidates(1.0, 5); len(got) != 0 {
+		t.Fatalf("expected overflowing mean*calls polls to yield no candidates, got %+v", got)
+	}
+
+	// Cumulative sum overflow across handles must not poison TotalExecMs or mutate handle watermarks.
+	sumKey := planFeedbackKey{device: "cuda:NVIDIA L4", graphSignature: "sum-overflow"}
+	tr.Observe("s1", sumKey, &pb.FunctionStatsInfo{Handle: 2, CallCount: 1, WarmCallCount: 1, WarmTotalMs: 1e308, WarmMeanMs: 1e308})
+	tr.Observe("s1", sumKey, &pb.FunctionStatsInfo{Handle: 3, CallCount: 1, WarmCallCount: 1, WarmTotalMs: 1e308, WarmMeanMs: 1e308})
+	got := tr.TopHotCandidates(1.0, 5)
+	if len(got) != 1 || got[0].Key != sumKey || got[0].TotalExecMs != 1e308 || got[0].CallCount != 1 {
+		t.Fatalf("expected finite TotalExecMs=1e308 after overflow guard, got %+v", got)
+	}
+	if _, ok := tr.handles[functionPlanKey{sessionID: "s1", handle: 3}]; ok {
+		t.Fatalf("expected overflowing handle 3 not to be recorded in handle watermarks")
+	}
+}

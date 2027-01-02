@@ -33,59 +33,46 @@ const (
 	tuningStateTuned
 )
 
+// hotnessHandleObservation records the monotonic stats watermark for one active function handle.
 type hotnessHandleObservation struct {
-	// totalCalls is the highest observed CallCount for this function handle.
 	totalCalls uint64
-	// warmCalls is the highest observed WarmCallCount for this function handle.
-	warmCalls uint64
-	// calls is the highest counted call total for this function handle.
-	calls uint64
-	// execMs is the highest observed cumulative execution time in milliseconds for this handle.
-	execMs float64
+	warmCalls  uint64
+	calls      uint64
+	execMs     float64
 }
 
 // hotnessCandidate describes a hot function tracked for background optimization.
 type hotnessCandidate struct {
-	// Key identifies the normalized accelerator class and pre-rewrite graph signature.
-	Key planFeedbackKey
-	// CallCount is the cumulative counted invocations across handles and sessions.
-	CallCount uint64
-	// MeanMs is the latest valid mean execution latency in milliseconds.
-	MeanMs float64
-	// TotalExecMs is the cumulative execution time in milliseconds across handles and sessions.
-	TotalExecMs float64
-	// TuningState records whether this function is untuned, in progress, or tuned.
-	TuningState functionTuningState
-	// TunedSeedGen records the seed generation at which this function was last tuned.
+	Key          planFeedbackKey
+	CallCount    uint64
+	MeanMs       float64
+	TotalExecMs  float64
+	TuningState  functionTuningState
 	TunedSeedGen uint64
 }
 
 type functionHotnessEntry struct {
 	hotnessCandidate
 	// searchSeedGen captures the seed generation active when an in-progress search began.
-	searchSeedGen uint64
-	// lastUpdatedSeq orders entries for bounded LRU eviction.
+	searchSeedGen  uint64
 	lastUpdatedSeq uint64
 }
 
 // functionHotnessTracker accumulates per-function execution time across sessions
 // and tracks background tuning eligibility per (device, graph_signature).
 type functionHotnessTracker struct {
-	// mu guards entries, handles, seq, and seedGen.
 	mu sync.Mutex
-	// maxEntries caps retained entries. Zero defaults to defaultMaxHotnessEntries.
+	// maxEntries caps retained entries. Non-positive values default to defaultMaxHotnessEntries.
 	maxEntries int
-	// seq is a monotonic counter that orders entries for LRU eviction.
-	seq uint64
+	seq        uint64
 	// seedGen increments whenever callers import new untrusted seed recipes.
 	seedGen uint64
-	// entries maps each (device, graph_signature) key to its cumulative hotness and tuning state.
 	entries map[planFeedbackKey]*functionHotnessEntry
-	// handles records the monotonic observation watermark for each active function handle.
 	handles map[functionPlanKey]hotnessHandleObservation
 }
 
-func resolveExecAndMean(calls uint64, totalMs, meanMs float64) (execMs, mean float64) {
+func resolveExecAndMean(calls uint64, totalMs, meanMs float64) (float64, float64) {
+	var execMs, mean float64
 	if isFiniteNonNeg(totalMs) && totalMs > 0 {
 		execMs = totalMs
 	}
@@ -96,6 +83,9 @@ func resolveExecAndMean(calls uint64, totalMs, meanMs float64) (execMs, mean flo
 		}
 	} else if execMs > 0 {
 		mean = execMs / float64(calls)
+	}
+	if !isFiniteNonNeg(execMs) || !isFiniteNonNeg(mean) {
+		return 0, 0
 	}
 	return execMs, mean
 }
@@ -134,15 +124,24 @@ func (t *functionHotnessTracker) getOrCreateLocked(key planFeedbackKey) *functio
 	if t.entries == nil {
 		t.entries = make(map[planFeedbackKey]*functionHotnessEntry)
 	}
-	limit := cmp.Or(t.maxEntries, defaultMaxHotnessEntries)
+	limit := t.maxEntries
+	if limit <= 0 {
+		limit = defaultMaxHotnessEntries
+	}
 	for len(t.entries) >= limit {
 		var oldestKey planFeedbackKey
 		var oldestSeq uint64
-		first := true
+		found := false
 		for k, v := range t.entries {
-			if first || v.lastUpdatedSeq < oldestSeq {
-				oldestKey, oldestSeq, first = k, v.lastUpdatedSeq, false
+			if v.TuningState == tuningStateInProgress {
+				continue
 			}
+			if !found || v.lastUpdatedSeq < oldestSeq {
+				oldestKey, oldestSeq, found = k, v.lastUpdatedSeq, true
+			}
+		}
+		if !found {
+			break
 		}
 		delete(t.entries, oldestKey)
 	}
@@ -177,7 +176,13 @@ func (t *functionHotnessTracker) Observe(sessionID string, key planFeedbackKey, 
 	}
 	deltaCalls := calls - prev.calls
 	deltaExecMs := max(0.0, execMs-prev.execMs)
+	if !isFiniteNonNeg(execMs) || !isFiniteNonNeg(deltaExecMs) {
+		return
+	}
 	if seen && deltaCalls == 0 && deltaExecMs == 0 {
+		return
+	}
+	if existing := t.entries[key]; existing != nil && !isFiniteNonNeg(existing.TotalExecMs+deltaExecMs) {
 		return
 	}
 	if t.handles == nil {
@@ -251,7 +256,7 @@ func (t *functionHotnessTracker) TopHotCandidates(minTotalMs float64, limit int)
 	defer t.mu.Unlock()
 	out := make([]hotnessCandidate, 0, min(limit, len(t.entries)))
 	for _, e := range t.entries {
-		if e.TotalExecMs <= 0 || e.TotalExecMs < minTotalMs || !t.isEligibleLocked(e) {
+		if !isFiniteNonNeg(e.TotalExecMs) || e.TotalExecMs <= 0 || e.TotalExecMs < minTotalMs || !t.isEligibleLocked(e) {
 			continue
 		}
 		out = append(out, e.hotnessCandidate)
