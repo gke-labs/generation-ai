@@ -1,0 +1,61 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package vxpu;
+
+option go_package = "github.com/gke-labs/generation-ai/vxpu/pkg/api/v1alpha1;v1alpha1";
+
+// TerminalStream identifies which output stream produced a recorded terminal event.
+enum TerminalStream {
+  // TerminalStream is unset or unknown.
+  TERMINAL_STREAM_UNSPECIFIED = 0;
+  // Standard output written by the recorded command.
+  TERMINAL_STREAM_STDOUT = 1;
+  // Standard error written by the recorded command.
+  TERMINAL_STREAM_STDERR = 2;
+}
+
+// TerminalEvent records one chunk of terminal output written at a relative offset
+// from the start of the recorded command.
+message TerminalEvent {
+  // OffsetMs is the elapsed time in milliseconds since the recorded command started.
+  // Events within a TerminalRecording must have non-decreasing OffsetMs values.
+  int64 offset_ms = 1;
+  // Stream identifies whether this chunk came from standard output or standard error.
+  TerminalStream stream = 2;
+  // Text is the UTF-8 output payload written during this event, including any ANSI SGR escape sequences.
+  string text = 3;
+}
+
+// TerminalRecording stores a plain-text, test-captured CLI session serialized as
+// protojson for inline replay on documentation and walkthrough pages.
+message TerminalRecording {
+  // Title is the short human-readable heading displayed in the player header bar.
+  string title = 1;
+  // Command is the shell command line displayed in the terminal prompt and copied by the Copy Command button.
+  string command = 2;
+  // Cols is the virtual terminal width in character columns used when rendering the recording.
+  int32 cols = 3;
+  // Rows is the virtual terminal height in character rows used when sizing the replay viewport.
+  int32 rows = 4;
+  // ExitCode is the process exit status returned when the recorded command completed.
+  int32 exit_code = 5;
+  // DurationMs is the total recorded session duration in milliseconds.
+  // The player uses DurationMs as the timeline length and requires it to be at least the final event offset.
+  int64 duration_ms = 6;
+  // Events lists the captured output chunks in non-decreasing offset_ms order.
+  repeated TerminalEvent events = 7;
+}

@@ -1,0 +1,36 @@
+<figure class="tr-player" data-tr-duration="{{.DurationMs}}">
+  <figcaption class="tr-header">
+    <div class="tr-header-left">
+      <span class="tr-dots" aria-hidden="true">
+        <span class="tr-dot tr-dot-red"></span>
+        <span class="tr-dot tr-dot-yellow"></span>
+        <span class="tr-dot tr-dot-green"></span>
+      </span>
+      <span class="tr-title">{{.Title}}</span>
+    </div>
+    <div class="tr-header-right">
+      <span class="tr-meta">{{.Cols}}&times;{{.Rows}}</span>
+      <span class="tr-exit {{if eq .ExitCode 0}}tr-exit-ok{{else}}tr-exit-err{{end}}">exit {{.ExitCode}}</span>
+      {{if .Command}}<button type="button" class="tr-btn tr-copy" data-tr-copy>Copy Command</button>{{end}}
+    </div>
+  </figcaption>
+  <pre class="tr-screen" data-tr-screen style="--tr-cols: {{.Cols}}; --tr-rows: {{.Rows}};">{{if .Command}}<span class="tr-prompt">$ </span><span class="tr-cmd">{{.Command}}
+</span>{{end}}{{.StaticOutput}}</pre>
+  <div class="tr-controls" role="group" aria-label="Terminal playback controls">
+    <div class="tr-transport">
+      <button type="button" class="tr-btn tr-btn-primary" data-tr-play aria-pressed="false">Replay</button>
+      <button type="button" class="tr-btn" data-tr-restart>Restart</button>
+    </div>
+    <div class="tr-timeline">
+      <input type="range" class="tr-scrub" data-tr-scrub min="0" max="{{.ScrubMax}}" value="{{.ScrubMax}}" aria-label="Playback timeline">
+      <span class="tr-time" data-tr-time>{{.DurationLabel}} / {{.DurationLabel}}</span>
+    </div>
+    <div class="tr-speeds" role="group" aria-label="Playback speed">
+      <button type="button" class="tr-btn tr-btn-active" data-tr-speed="1" aria-pressed="true">1x</button>
+      <button type="button" class="tr-btn" data-tr-speed="2" aria-pressed="false">2x</button>
+      <button type="button" class="tr-btn" data-tr-speed="instant" aria-pressed="false">Instant</button>
+    </div>
+  </div>
+  <noscript><div class="tr-noscript">JavaScript is disabled; showing full captured terminal output.</div></noscript>
+  <script type="application/json" class="tr-data">{{.DataJSON}}</script>
+</figure>

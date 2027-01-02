@@ -35,7 +35,7 @@ cd "${REPO_ROOT}/vxpu"
 ap tool protoc -- -I . \
   --go_out=. --go_opt=module=github.com/gke-labs/generation-ai/vxpu \
   --go-grpc_out=. --go-grpc_opt=module=github.com/gke-labs/generation-ai/vxpu \
-  proto/vxpu.proto proto/agent.proto proto/worker.proto
+  proto/vxpu.proto proto/agent.proto proto/worker.proto proto/termrec.proto
 
 # Generate the Go and Python code for the physical plan protos (KernelTable,
 # PlanFile, StepGraphDescription) in pkg/api/plan/v1alpha1 and python/vxpu.
