@@ -193,6 +193,8 @@ type Server struct {
 	functionPlans functionPlanCache
 	// costCalibrator calibrates per-hardware LatencyCostModel parameters online from warm function timings.
 	costCalibrator CostModelCalibrator
+	// functionHotness accumulates per-function execution time to prioritize background optimization.
+	functionHotness functionHotnessTracker
 	// planFeedback tracks BADPLAN observations, automatic rewrite backoff, and online cost calibration.
 	planFeedback planFeedbackController
 	// speculativeLoops tracks live acceptance counts and chooses draft depths in Go for speculative WhileLoopOp functions.
@@ -313,6 +315,7 @@ func NewServer(clientset kubernetes.Interface, namespace, imageName, accelerator
 		localJobs:            make(map[string]*pb.Job),
 	}
 	s.planFeedback.calibrator = &s.costCalibrator
+	s.planFeedback.hotness = &s.functionHotness
 	s.reconciler = NewModelReconciler(s)
 	s.reconciler.Start(context.Background())
 	return s
