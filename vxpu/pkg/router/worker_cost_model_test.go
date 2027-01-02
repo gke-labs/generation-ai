@@ -53,7 +53,7 @@ func testCostLinearReq(fused bool) *pb.DefineFunctionRequest {
 	}
 }
 
-func testCostTPAndOverlapReq(sideStream, prefetch bool) *pb.DefineFunctionRequest {
+func testCostTPAndOverlapReq(sideStream, prefetch bool, weightRows int64) *pb.DefineFunctionRequest {
 	mixArgs := []*pb.OpArg{
 		slotArg(0), slotArg(1), slotArg(1), slotArg(1), intArg(20), fltArg(1e-20), fltArg(1e-6), boolOpArg(sideStream),
 	}
@@ -67,6 +67,7 @@ func testCostTPAndOverlapReq(sideStream, prefetch bool) *pb.DefineFunctionReques
 			{Name: "prefetch_w1", Value: slotArg(1)},
 		}
 	}
+	weightMeta := testSlotMeta("bfloat16", weightRows, 4096)
 	body := &pb.FunctionSubgraph{
 		NumInputs: 2,
 		Ops: []*pb.FunctionOp{
@@ -77,7 +78,7 @@ func testCostTPAndOverlapReq(sideStream, prefetch bool) *pb.DefineFunctionReques
 		OutputSlots: []uint32{5},
 		SlotMeta: []*pb.SlotMeta{
 			testSlotMeta("bfloat16", 1, 4096),
-			testSlotMeta("bfloat16", 4096, 4096),
+			weightMeta,
 			testSlotMeta("bfloat16", 1, 4),
 			testSlotMeta("bfloat16", 1, 4),
 			testSlotMeta("bfloat16", 1, 4, 4),
@@ -101,7 +102,7 @@ func testCostTPAndOverlapReq(sideStream, prefetch bool) *pb.DefineFunctionReques
 		OutputSlots: []uint32{2},
 		SlotMeta: []*pb.SlotMeta{
 			testSlotMeta("bfloat16", 1, 4096),
-			testSlotMeta("bfloat16", 4096, 4096),
+			weightMeta,
 			testSlotMeta("bfloat16", 1, 4096),
 		},
 	}
@@ -127,17 +128,32 @@ func TestLatencyCostModel_FeaturesAndDefaultRanking(t *testing.T) {
 		t.Fatalf("expected fused (%.3f us) < unfused (%.3f us)", fused.PredictedUs, unfused.PredictedUs)
 	}
 
-	plainTP := model.Estimate(testCostTPAndOverlapReq(false, false))
-	sideTP := model.Estimate(testCostTPAndOverlapReq(true, false))
-	prefetchTP := model.Estimate(testCostTPAndOverlapReq(true, true))
-	if plainTP.Features.KernelCount != 6 || plainTP.Features.AllReduceCount != 2 || plainTP.Features.AllGatherCount != 2 || plainTP.Features.OverlapCount != 0 {
-		t.Fatalf("plainTP features = %+v, want kernels=6 ar=2 ag=2 overlap=0", plainTP.Features)
+	plainSmallTP := model.Estimate(testCostTPAndOverlapReq(false, false, 512))
+	sideSmallTP := model.Estimate(testCostTPAndOverlapReq(true, false, 512))
+	smallPrefetchTP := model.Estimate(testCostTPAndOverlapReq(true, true, 512))
+	if plainSmallTP.Features.KernelCount != 6 || plainSmallTP.Features.AllReduceCount != 2 || plainSmallTP.Features.AllGatherCount != 2 ||
+		plainSmallTP.Features.OverlapCount != 0 || plainSmallTP.Features.PrefetchCount != 0 || plainSmallTP.Features.PrefetchBytes != 0 {
+		t.Fatalf("plainSmallTP features = %+v, want kernels=6 ar=2 ag=2 overlap=0 prefetch=0/0B", plainSmallTP.Features)
 	}
-	if sideTP.Features.OverlapCount != 2 || prefetchTP.Features.OverlapCount != 6 {
-		t.Fatalf("overlap counts = (side=%d, prefetch=%d), want (2, 6)", sideTP.Features.OverlapCount, prefetchTP.Features.OverlapCount)
+	const smallPrefetchBytes = int64(2 * 2 * 512 * 4096 * 2)
+	if sideSmallTP.Features.OverlapCount != 2 || sideSmallTP.Features.PrefetchCount != 0 || sideSmallTP.Features.PrefetchBytes != 0 {
+		t.Fatalf("sideSmallTP features = %+v, want overlap=2 prefetch=0/0B", sideSmallTP.Features)
 	}
-	if !(prefetchTP.PredictedUs < sideTP.PredictedUs && sideTP.PredictedUs < plainTP.PredictedUs) {
-		t.Fatalf("expected prefetch (%.3f) < side (%.3f) < plain (%.3f)", prefetchTP.PredictedUs, sideTP.PredictedUs, plainTP.PredictedUs)
+	if smallPrefetchTP.Features.OverlapCount != 2 || smallPrefetchTP.Features.PrefetchCount != 2 || smallPrefetchTP.Features.PrefetchBytes != smallPrefetchBytes {
+		t.Fatalf("smallPrefetchTP features = %+v, want overlap=2 prefetch=2/%dB", smallPrefetchTP.Features, smallPrefetchBytes)
+	}
+	if !(smallPrefetchTP.PredictedUs < sideSmallTP.PredictedUs && sideSmallTP.PredictedUs < plainSmallTP.PredictedUs) {
+		t.Fatalf("expected smallPrefetch (%.3f) < side (%.3f) < plain (%.3f)", smallPrefetchTP.PredictedUs, sideSmallTP.PredictedUs, plainSmallTP.PredictedUs)
+	}
+
+	sideLargeTP := model.Estimate(testCostTPAndOverlapReq(true, false, 4096))
+	largePrefetchTP := model.Estimate(testCostTPAndOverlapReq(true, true, 4096))
+	const largePrefetchBytes = int64(2 * 2 * 4096 * 4096 * 2)
+	if largePrefetchTP.Features.OverlapCount != 2 || largePrefetchTP.Features.PrefetchCount != 2 || largePrefetchTP.Features.PrefetchBytes != largePrefetchBytes {
+		t.Fatalf("largePrefetchTP features = %+v, want overlap=2 prefetch=2/%dB", largePrefetchTP.Features, largePrefetchBytes)
+	}
+	if !(largePrefetchTP.PredictedUs > sideLargeTP.PredictedUs) {
+		t.Fatalf("expected overflowing largePrefetch (%.3f) > side (%.3f)", largePrefetchTP.PredictedUs, sideLargeTP.PredictedUs)
 	}
 
 	posPrefetch := ExtractCostFeatures(&pb.DefineFunctionRequest{
@@ -148,8 +164,10 @@ func TestLatencyCostModel_FeaturesAndDefaultRanking(t *testing.T) {
 		OutputSlots: []uint32{2},
 		SlotMeta:    []*pb.SlotMeta{testSlotMeta("bfloat16", 1, 4096), testSlotMeta("bfloat16", 4096, 4096), testSlotMeta("bfloat16", 1, 4096)},
 	}, model.hw)
-	if posPrefetch.KernelCount != 1 || posPrefetch.AllReduceCount != 1 || posPrefetch.OverlapCount != 1 {
-		t.Fatalf("posPrefetch features = %+v, want kernels=1 ar=1 overlap=1", posPrefetch)
+	const wantPosBytes = int64(4096 * 4096 * 2)
+	if posPrefetch.KernelCount != 1 || posPrefetch.AllReduceCount != 1 || posPrefetch.OverlapCount != 0 ||
+		posPrefetch.PrefetchCount != 1 || posPrefetch.PrefetchBytes != wantPosBytes {
+		t.Fatalf("posPrefetch features = %+v, want kernels=1 ar=1 overlap=0 prefetch=1/%dB", posPrefetch, wantPosBytes)
 	}
 }
 
@@ -217,14 +235,79 @@ func TestLatencyCostModel_OnlineCalibrationAndBounds(t *testing.T) {
 	for range 40 {
 		model.Observe(samples[2], 1e9)
 		model.Observe(samples[3], 1e-4)
+		model.Observe(CostFeatures{HBMBytes: 32_000_000, KernelCount: 6, AllReduceCount: 2, PrefetchCount: 2, PrefetchBytes: 8 << 20}, 1e9)
+		model.Observe(CostFeatures{HBMBytes: 32_000_000, KernelCount: 6, AllReduceCount: 2, PrefetchCount: 2, PrefetchBytes: 8 << 20}, 1e-4)
 	}
 	p := model.Stats().Params
 	if p.EffectiveHBMGBps < minCostHBMGBps || p.EffectiveHBMGBps > maxCostHBMGBps ||
 		p.KernelGapUs < minCostKernelGapUs || p.KernelGapUs > maxCostKernelGapUs ||
 		p.AllReduceUs < minCostCollectiveUs || p.AllReduceUs > maxCostCollectiveUs ||
 		p.AllGatherUs < minCostCollectiveUs || p.AllGatherUs > maxCostCollectiveUs ||
-		p.OverlapCreditUs < minCostOverlapCreditUs || p.OverlapCreditUs > maxCostOverlapCreditUs {
+		p.OverlapCreditUs < minCostOverlapCreditUs || p.OverlapCreditUs > maxCostOverlapCreditUs ||
+		p.PrefetchCostUs < minCostPrefetchUs || p.PrefetchCostUs > maxCostPrefetchUs {
 		t.Fatalf("params escaped physical bounds: %+v", p)
+	}
+}
+
+func TestLatencyCostModel_PrefetchStallCalibrationIndependentOfOverlap(t *testing.T) {
+	hw := mustRooflineHardware(t, "g4-standard-48")
+
+	plain := ExtractCostFeatures(testCostTPAndOverlapReq(false, false, 512), hw)
+	prefetchOnly := ExtractCostFeatures(testCostTPAndOverlapReq(false, true, 512), hw)
+	sideOnly := ExtractCostFeatures(testCostTPAndOverlapReq(true, false, 512), hw)
+	sideWithSmallPrefetch := ExtractCostFeatures(testCostTPAndOverlapReq(true, true, 512), hw)
+
+	// Isolated prefetch stall observations must leave OverlapCreditUs untouched.
+	isolated := NewLatencyCostModel(hw)
+	truth := DefaultCostModelParams(hw)
+	truth.OverlapCreditUs = 5.0
+	truth.PrefetchCostUs = 12.0
+	for range 12 {
+		isolated.Observe(plain, predictLatencyUs(plain, truth))
+		isolated.Observe(prefetchOnly, predictLatencyUs(prefetchOnly, truth))
+	}
+	if p := isolated.Stats().Params; p.PrefetchCostUs <= 0 || p.OverlapCreditUs != defaultCostOverlapCredit {
+		t.Fatalf("isolated prefetch calibration params = %+v, want PrefetchCostUs>0 and unchanged OverlapCreditUs=%.3f", p, defaultCostOverlapCredit)
+	}
+	if !(isolated.Predict(plain) < isolated.Predict(prefetchOnly)) {
+		t.Fatalf("isolated ranking: plain=%.3f prefetchOnly=%.3f, want plain < prefetchOnly",
+			isolated.Predict(plain), isolated.Predict(prefetchOnly))
+	}
+
+	// Combined side-stream overlap + small prefetch stall must learn positive PrefetchCostUs
+	// and rank sideOnly faster than both plain and sideWithSmallPrefetch, deterministically.
+	calibrate := func() *LatencyCostModel {
+		m := NewLatencyCostModel(hw)
+		if !(m.Predict(sideWithSmallPrefetch) < m.Predict(sideOnly)) {
+			t.Fatalf("initial Predict: smallPrefetch=%.3f sideOnly=%.3f, want smallPrefetch < sideOnly",
+				m.Predict(sideWithSmallPrefetch), m.Predict(sideOnly))
+		}
+		for range 15 {
+			for _, f := range []CostFeatures{plain, sideOnly, sideWithSmallPrefetch} {
+				m.Observe(f, predictLatencyUs(f, truth))
+			}
+		}
+		return m
+	}
+
+	model := calibrate()
+	model2 := calibrate()
+	if model.Stats() != model2.Stats() {
+		t.Fatalf("calibration is not deterministic: run1=%+v run2=%+v", model.Stats(), model2.Stats())
+	}
+	params := model.Stats().Params
+	if !(params.PrefetchCostUs > 0) {
+		t.Fatalf("PrefetchCostUs = %.3f, want > 0 after observing prefetch stalls", params.PrefetchCostUs)
+	}
+	if !(params.OverlapCreditUs > defaultCostOverlapCredit*0.8) {
+		t.Fatalf("OverlapCreditUs = %.3f degraded excessively from default %.3f", params.OverlapCreditUs, defaultCostOverlapCredit)
+	}
+	predPlain := model.Predict(plain)
+	predSide := model.Predict(sideOnly)
+	predPrefetch := model.Predict(sideWithSmallPrefetch)
+	if !(predSide < predPrefetch && predSide < predPlain) {
+		t.Fatalf("calibrated ranking: side=%.3f plain=%.3f prefetch=%.3f, want side < plain and side < prefetch",
+			predSide, predPlain, predPrefetch)
 	}
 }
 
