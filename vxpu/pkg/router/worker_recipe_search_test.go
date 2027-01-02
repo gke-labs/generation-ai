@@ -368,3 +368,224 @@ func makeBF16Tensor(shape []int64, bits ...uint16) *pb.GetTensorResponse {
 	}
 	return &pb.GetTensorResponse{Tensor: &pb.TensorMeta{Shape: shape, Dtype: "bfloat16"}, Data: buf}
 }
+
+func testGuidedRecipeReq(t *testing.T) *pb.DefineFunctionRequest {
+	t.Helper()
+	return parseATenGraph(t, `%x: bf16[2, 2048]
+%y: bf16[2, 2048]
+%nw: bf16[2048]
+%local: f32[5, 4]
+bound %w1: bf16[2048, 1024]
+bound %w2: bf16[2048, 1024]
+%h: bf16[2, 2048] = aten.add.Tensor(%x, %y)
+%n: bf16[2, 2048] = aten.rms_norm.default(%h, [2048], %nw, 1e-6)
+%o1: bf16[2, 1024] = aten.mm.default(%n, %w1)
+%o2: bf16[2, 1024] = aten.mm.default(%n, %w2)
+%full: f32[5, 16] = vxpu.tp_all_gather.default(%local, 1)
+%idx: i64[5, 1] = aten.argmax.default(%full, 1, true)
+return %o1, %o2, %idx`)
+}
+
+func TestSearchOptimizationRecipe_CostModelGuidanceFindsOptimalFaster(t *testing.T) {
+	req := testGuidedRecipeReq(t)
+	hw := mustRooflineHardware(t, "g4-standard-48")
+	defaultParams := DefaultCostModelParams(hw)
+	driftedParams := CostModelParams{
+		EffectiveHBMGBps: 500,
+		KernelGapUs:      28,
+		AllReduceUs:      defaultParams.AllReduceUs,
+		AllGatherUs:      95,
+		OverlapCreditUs:  defaultParams.OverlapCreditUs,
+	}
+
+	for _, tc := range []struct {
+		name   string
+		params CostModelParams
+	}{
+		{"matching_initial_model", defaultParams},
+		{"drifted_ground_truth", driftedParams},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eval := func(rewritten *pb.DefineFunctionRequest, _ OptimizationRecipe) (float64, float64, error) {
+				us := predictLatencyUs(ExtractCostFeatures(rewritten, hw), tc.params)
+				return us, 1e6 / us, nil
+			}
+			trialOfBest := func(cfg OptimizationRecipeSearchConfig) (OptimizationRecipe, int, []string) {
+				var (
+					bestUs    = math.Inf(1)
+					bestTrial int
+					calls     int
+					fps       []string
+				)
+				best, err := SearchOptimizationRecipe(req, "cuda:0", cfg, func(rewritten *pb.DefineFunctionRequest, r OptimizationRecipe) (float64, float64, error) {
+					calls++
+					fps = append(fps, functionGraphSignature(rewritten))
+					us, tps, err := eval(rewritten, r)
+					if err == nil && us < bestUs {
+						bestUs, bestTrial = us, calls
+					}
+					return us, tps, err
+				})
+				if err != nil {
+					t.Fatalf("SearchOptimizationRecipe: %v", err)
+				}
+				return best, bestTrial, fps
+			}
+
+			unguidedFull, unguidedBestTrial, _ := trialOfBest(OptimizationRecipeSearchConfig{MaxTrials: 12, Seed: 42})
+			unguidedTight, _, _ := trialOfBest(OptimizationRecipeSearchConfig{MaxTrials: 2, Seed: 42})
+			guided, guidedBestTrial, guidedFPs := trialOfBest(OptimizationRecipeSearchConfig{
+				MaxTrials: 2, Seed: 42, CostModel: NewLatencyCostModel(hw),
+			})
+			guided2, _, guidedFPs2 := trialOfBest(OptimizationRecipeSearchConfig{
+				MaxTrials: 2, Seed: 42, CostModel: NewLatencyCostModel(hw),
+			})
+			if !reflect.DeepEqual(guided, guided2) || !slices.Equal(guidedFPs, guidedFPs2) {
+				t.Fatalf("guided search is not deterministic: run1=%v run2=%v", guidedFPs, guidedFPs2)
+			}
+			if guided.MicrosPerStep != unguidedFull.MicrosPerStep {
+				t.Fatalf("guided best = %.3fus, want global optimum %.3fus", guided.MicrosPerStep, unguidedFull.MicrosPerStep)
+			}
+			if !(guidedBestTrial < unguidedBestTrial) {
+				t.Fatalf("guided found optimum on trial %d, want fewer than unguided trial %d", guidedBestTrial, unguidedBestTrial)
+			}
+			if !(guided.MicrosPerStep < unguidedTight.MicrosPerStep) {
+				t.Fatalf("with MaxTrials=2, guided %.3fus did not beat unguided %.3fus", guided.MicrosPerStep, unguidedTight.MicrosPerStep)
+			}
+		})
+	}
+}
+
+func TestSearchOptimizationRecipe_LiveCalibratorReducesPredictionError(t *testing.T) {
+	req := testGuidedRecipeReq(t)
+	hw := mustRooflineHardware(t, "g4-standard-48")
+	const hwKey = "cuda:pcie-g4"
+	trueParams := CostModelParams{
+		EffectiveHBMGBps: 450,
+		KernelGapUs:      30,
+		AllReduceUs:      defaultCostAllReduceUs,
+		AllGatherUs:      110,
+		OverlapCreditUs:  defaultCostOverlapCredit,
+	}
+
+	cal := NewCostModelCalibrator()
+	var (
+		observedFeatures []CostFeatures
+		calls            int
+	)
+	eval := func(rewritten *pb.DefineFunctionRequest, _ OptimizationRecipe) (float64, float64, error) {
+		if st, ok := cal.Stats(hwKey); ok && st.ObservationCount != uint64(len(observedFeatures)) {
+			t.Fatalf("trial %d saw ObservationCount=%d before eval, want %d", calls+1, st.ObservationCount, len(observedFeatures))
+		}
+		calls++
+		if calls == 2 {
+			return 0, 0, errors.New("transient benchmark error")
+		}
+		f := ExtractCostFeatures(rewritten, hw)
+		observedFeatures = append(observedFeatures, f)
+		us := predictLatencyUs(f, trueParams)
+		return us, 1e6 / us, nil
+	}
+
+	uncalibrated := NewLatencyCostModel(hw)
+	best, err := SearchOptimizationRecipe(req, "cuda:0", OptimizationRecipeSearchConfig{
+		MaxTrials: 8, Seed: 7, Calibrator: cal, Hardware: hw, HardwareKey: hwKey,
+	}, eval)
+	if err != nil {
+		t.Fatalf("SearchOptimizationRecipe: %v", err)
+	}
+	if len(observedFeatures) < 4 {
+		t.Fatalf("observed %d valid candidates, want at least 4", len(observedFeatures))
+	}
+	stats, ok := cal.Stats(hwKey)
+	if !ok || stats.ObservationCount != uint64(len(observedFeatures)) {
+		t.Fatalf("cal.Stats(%q) = (%+v, %v), want ObservationCount=%d", hwKey, stats, ok, len(observedFeatures))
+	}
+	beforeErr := meanRelError(uncalibrated, observedFeatures, trueParams)
+	afterErr := meanRelError(cal.ForHardware(hwKey, hw), observedFeatures, trueParams)
+	if !(afterErr < beforeErr*0.5) {
+		t.Fatalf("live calibration did not reduce error enough: before=%.4f after=%.4f params=%+v", beforeErr, afterErr, stats.Params)
+	}
+
+	// Follow-up search on the same hardware key reuses and updates the calibrated model.
+	followUp, err := SearchOptimizationRecipe(testRecipeReq(101, 102), "cuda:0", OptimizationRecipeSearchConfig{
+		MaxTrials: 2, Seed: 7, Calibrator: cal, HardwareKey: hwKey,
+	}, func(rewritten *pb.DefineFunctionRequest, _ OptimizationRecipe) (float64, float64, error) {
+		us := predictLatencyUs(ExtractCostFeatures(rewritten, hw), trueParams)
+		return us, 1e6 / us, nil
+	})
+	if err != nil || followUp.MicrosPerStep <= 0 || best.MicrosPerStep <= 0 {
+		t.Fatalf("follow-up search got best=%+v err=%v", followUp, err)
+	}
+	if stats2, ok := cal.Stats(hwKey); !ok || stats2.ObservationCount != stats.ObservationCount+2 {
+		t.Fatalf("follow-up ObservationCount = (%d, %v), want %d", stats2.ObservationCount, ok, stats.ObservationCount+2)
+	}
+}
+
+func TestSearchOptimizationRecipe_CostGuidedWithNumericalValidation(t *testing.T) {
+	req := testRecipeReq(101, 102)
+	hw := mustRooflineHardware(t, "g4-standard-48")
+	model := NewLatencyCostModel(hw)
+	var (
+		rejected  []RejectedOptimizationCandidate
+		evalCalls int
+	)
+
+	// Reject the lowest-predicted candidate (fused_add_rmsnorm without horizontal_mm);
+	// guided search must skip it without consuming MaxTrials or calling Observe, and
+	// evaluate the next lowest-predicted valid candidate instead.
+	best, err := SearchOptimizationRecipe(req, "cuda:0", OptimizationRecipeSearchConfig{
+		MaxTrials: 1,
+		Seed:      42,
+		CostModel: model,
+		Validator: func(_, candidate *pb.DefineFunctionRequest, _ OptimizationRecipe) error {
+			if hasOp(candidate, fusedAddRMSNormWorkerOp) && !hasOp(candidate, "aten.split_with_sizes.default") {
+				return errors.New("numerical mismatch")
+			}
+			return nil
+		},
+		OnRejected: func(c RejectedOptimizationCandidate) { rejected = append(rejected, c) },
+	}, func(rewritten *pb.DefineFunctionRequest, _ OptimizationRecipe) (float64, float64, error) {
+		evalCalls++
+		if hasOp(rewritten, fusedAddRMSNormWorkerOp) && !hasOp(rewritten, "aten.split_with_sizes.default") {
+			t.Fatal("evaluator called on validation-rejected candidate")
+		}
+		return 85, 11700, nil
+	})
+	if err != nil {
+		t.Fatalf("guided validated search: %v", err)
+	}
+	if evalCalls != 1 || len(rejected) != 1 || best.MicrosPerStep != 85 {
+		t.Fatalf("got evalCalls=%d rejected=%d best=%+v, want 1, 1, 85us", evalCalls, len(rejected), best)
+	}
+	if st := model.Stats(); st.ObservationCount != 1 {
+		t.Fatalf("ObservationCount = %d, want 1 (rejected candidate must not poison Observe)", st.ObservationCount)
+	}
+
+	// If every candidate fails validation under guided search, return RecipeValidationError
+	// with zero cost-model observations and nothing stored.
+	failModel := NewLatencyCostModel(hw)
+	failStore := NewOptimizationRecipeStore()
+	_, err = SearchOptimizationRecipe(req, "cuda:0", OptimizationRecipeSearchConfig{
+		MaxTrials: 4,
+		Seed:      42,
+		Store:     failStore,
+		CostModel: failModel,
+		Validator: func(_, _ *pb.DefineFunctionRequest, _ OptimizationRecipe) error {
+			return errors.New("all invalid")
+		},
+	}, func(*pb.DefineFunctionRequest, OptimizationRecipe) (float64, float64, error) {
+		t.Fatal("evaluator called when all candidates fail validation")
+		return 0, 0, nil
+	})
+	var valErr *RecipeValidationError
+	if !errors.As(err, &valErr) || len(valErr.Rejected) != 4 {
+		t.Fatalf("all-invalid guided search err=%v, want RecipeValidationError with 4 rejected", err)
+	}
+	if st := failModel.Stats(); st.ObservationCount != 0 {
+		t.Fatalf("all-invalid ObservationCount = %d, want 0", st.ObservationCount)
+	}
+	if _, ok := failStore.Get(functionGraphSignature(req), "cuda"); ok {
+		t.Fatal("all-invalid guided search persisted a recipe to store")
+	}
+}
