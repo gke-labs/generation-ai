@@ -170,6 +170,67 @@ def _swiglu_epilogue(gate, up, swiglu_limit, HAS_LIMIT: tl.constexpr):
 
 
 @triton.jit
+def _load_x_i64(ptr, offs, mask, EVEN_K: tl.constexpr):
+    """Loads a packed int64 bfloat16 activation tile with L1/L2 cache retention."""
+    if EVEN_K:
+        return tl.load(ptr + offs, eviction_policy="evict_last")
+    return tl.load(ptr + offs, mask=mask, other=0, eviction_policy="evict_last")
+
+
+@triton.jit
+def _u32_accum_tile(
+    a0, a1, a2, a3, b0, b1, b2, b3,
+    w0, w1, w2, w3,
+    x_i64_ptr, ku64, x_offs, x_mask,
+    s_row, su_row, s_offs, SK,
+    M_ROWS: tl.constexpr, ROW_COUNT: tl.constexpr, BN: tl.constexpr,
+    FUSE_SWIGLU: tl.constexpr, USE_SM100: tl.constexpr, EVEN_K: tl.constexpr,
+):
+    """Accumulates one K-tile of packed u32 FP8 weights against M_ROWS activation rows."""
+    s_vec = _load_vec_f32(s_row, s_offs, SK, EVEN_K, "evict_last")
+    su_vec = _load_vec_f32(su_row, s_offs, SK, EVEN_K, "evict_last") if FUSE_SWIGLU else s_vec
+    s1_vec = su_vec if (FUSE_SWIGLU and BN == 1) else s_vec
+    x0 = _load_x_i64(x_i64_ptr, x_offs, x_mask, EVEN_K)
+    a0 += s_vec * tl.sum(_u32_dot4_bf16(w0, x0, USE_SM100), axis=1)
+    if M_ROWS == 1:
+        if ROW_COUNT >= 2:
+            a1 += s1_vec * tl.sum(_u32_dot4_bf16(w1, x0, USE_SM100), axis=1)
+        if ROW_COUNT >= 4:
+            s23_vec = su_vec if FUSE_SWIGLU else s_vec
+            a2 += s23_vec * tl.sum(_u32_dot4_bf16(w2, x0, USE_SM100), axis=1)
+            a3 += s23_vec * tl.sum(_u32_dot4_bf16(w3, x0, USE_SM100), axis=1)
+    else:
+        if ROW_COUNT >= 2:
+            b0 += s1_vec * tl.sum(_u32_dot4_bf16(w1, x0, USE_SM100), axis=1)
+        x1 = _load_x_i64(x_i64_ptr + ku64, x_offs, x_mask, EVEN_K)
+        a1 += s_vec * tl.sum(_u32_dot4_bf16(w0, x1, USE_SM100), axis=1)
+        if ROW_COUNT >= 2:
+            b1 += s1_vec * tl.sum(_u32_dot4_bf16(w1, x1, USE_SM100), axis=1)
+        if M_ROWS >= 3:
+            x2 = _load_x_i64(x_i64_ptr + 2 * ku64, x_offs, x_mask, EVEN_K)
+            a2 += s_vec * tl.sum(_u32_dot4_bf16(w0, x2, USE_SM100), axis=1)
+            if ROW_COUNT >= 2:
+                b2 += s1_vec * tl.sum(_u32_dot4_bf16(w1, x2, USE_SM100), axis=1)
+        if M_ROWS >= 4:
+            x3 = _load_x_i64(x_i64_ptr + 3 * ku64, x_offs, x_mask, EVEN_K)
+            a3 += s_vec * tl.sum(_u32_dot4_bf16(w0, x3, USE_SM100), axis=1)
+            if ROW_COUNT >= 2:
+                b3 += s1_vec * tl.sum(_u32_dot4_bf16(w1, x3, USE_SM100), axis=1)
+    return a0, a1, a2, a3, b0, b1, b2, b3
+
+
+@triton.jit
+def _store_mrow_col(y_ptr, n0, n64, out, M_ROWS: tl.constexpr):
+    """Stores M_ROWS (2..4) outputs for one column n0 to y_ptr."""
+    M_PAD: tl.constexpr = 2 if M_ROWS == 2 else 4
+    m_offs = tl.arange(0, M_PAD)
+    if M_ROWS == M_PAD:
+        tl.store(y_ptr + m_offs * n64 + n0, out.to(y_ptr.dtype.element_ty))
+    else:
+        tl.store(y_ptr + m_offs * n64 + n0, out.to(y_ptr.dtype.element_ty), mask=m_offs < M_ROWS)
+
+
+@triton.jit
 def fp8_block_matvec_u32_kernel(
     x_i64_ptr, w_i32_ptr, s_ptr, bias_ptr, y_ptr, N, K, SK,
     BLOCK_N_SCALE: tl.constexpr, BLOCK_K_SCALE: tl.constexpr,
@@ -180,15 +241,18 @@ def fp8_block_matvec_u32_kernel(
     swiglu_limit=0.0,
     FUSE_SWIGLU: tl.constexpr = False,
     HAS_LIMIT: tl.constexpr = False,
+    M_ROWS: tl.constexpr = 1,
 ):
-    """Packed int32(FP8) + int64(BF16) M=1 matvec with W-only 2-stage pipelining.
+    """Packed int32(FP8) + int64(BF16) matvec for M_ROWS in 1..4 with W-only 2-stage pipelining.
 
     Viewing four FP8 weights as int32 and four bfloat16 activations as int64 aligns both
     operands to the same (T, V // 4) layout with zero shared-memory layout conversion.
     Multi-tile loops prefetch the next weight tile before loading L1/L2 activations and
     computing the current PTX dot product so cold DRAM loads overlap with arithmetic.
-    When FUSE_SWIGLU is True, weights have shape [2 * N, K] in contiguous [gate; up]
-    layout and the epilogue computes silu(clamp(gate)) * clamp(up) before storing N rows.
+    For M_ROWS in 2..4 (where BN == 1), each loaded weight tile is reused across all
+    M_ROWS activation rows before advancing K. When FUSE_SWIGLU is True, weights have
+    shape [2 * N, K] in contiguous [gate; up] layout and the epilogue computes
+    silu(clamp(gate)) * clamp(up) before storing N rows.
     """
     BK: tl.constexpr = T * V
     V_U32: tl.constexpr = V // 4
@@ -231,6 +295,10 @@ def fp8_block_matvec_u32_kernel(
     a1 = tl.zeros((T,), dtype=tl.float32)
     a2 = tl.zeros((T,), dtype=tl.float32)
     a3 = tl.zeros((T,), dtype=tl.float32)
+    b0 = tl.zeros((T,), dtype=tl.float32)
+    b1 = tl.zeros((T,), dtype=tl.float32)
+    b2 = tl.zeros((T,), dtype=tl.float32)
+    b3 = tl.zeros((T,), dtype=tl.float32)
 
     if SINGLE_TILE:
         tm = (t_offs < k_chunks)[:, None]
@@ -238,20 +306,11 @@ def fp8_block_matvec_u32_kernel(
         w1 = _load_u32_w(w1_base, v1, wu_offs, tm, EVEN_K, EVEN_N) if ROW_COUNT >= 2 else w0
         w2 = _load_u32_w(w2_base, v2, wu_offs, tm, EVEN_K, EVEN_N) if ROW_COUNT >= 4 else w0
         w3 = _load_u32_w(w3_base, v3, wu_offs, tm, EVEN_K, EVEN_N) if ROW_COUNT >= 4 else w0
-        if EVEN_K:
-            x_v = tl.load(x_i64_ptr + wu_offs, eviction_policy="evict_last")
-        else:
-            x_v = tl.load(x_i64_ptr + wu_offs, mask=tm, other=0, eviction_policy="evict_last")
-        s_vec = _load_vec_f32(s_row, s0_offs, SK, EVEN_K, "evict_last")
-        su_vec = _load_vec_f32(su_row, s0_offs, SK, EVEN_K, "evict_last") if FUSE_SWIGLU else s_vec
-        a0 = s_vec * tl.sum(_u32_dot4_bf16(w0, x_v, USE_SM100), axis=1)
-        if ROW_COUNT >= 2:
-            s1_vec = su_vec if (FUSE_SWIGLU and BN == 1) else s_vec
-            a1 = s1_vec * tl.sum(_u32_dot4_bf16(w1, x_v, USE_SM100), axis=1)
-        if ROW_COUNT >= 4:
-            s23_vec = su_vec if FUSE_SWIGLU else s_vec
-            a2 = s23_vec * tl.sum(_u32_dot4_bf16(w2, x_v, USE_SM100), axis=1)
-            a3 = s23_vec * tl.sum(_u32_dot4_bf16(w3, x_v, USE_SM100), axis=1)
+        a0, a1, a2, a3, b0, b1, b2, b3 = _u32_accum_tile(
+            a0, a1, a2, a3, b0, b1, b2, b3, w0, w1, w2, w3,
+            x_i64_ptr, ku64, wu_offs, tm, s_row, su_row, s0_offs, SK,
+            M_ROWS, ROW_COUNT, BN, FUSE_SWIGLU, USE_SM100, EVEN_K,
+        )
     else:
         # Caller guarantees K > BK whenever SINGLE_TILE is False, so k_full_end >= BK.
         k_full_end = (K // BK) * BK
@@ -270,21 +329,11 @@ def fp8_block_matvec_u32_kernel(
             w1_nxt = _load_u32_w(w1_base, v1, w_nxt_offs, dummy, True, EVEN_N) if ROW_COUNT >= 2 else w0_nxt
             w2_nxt = _load_u32_w(w2_base, v2, w_nxt_offs, dummy, True, EVEN_N) if ROW_COUNT >= 4 else w0_nxt
             w3_nxt = _load_u32_w(w3_base, v3, w_nxt_offs, dummy, True, EVEN_N) if ROW_COUNT >= 4 else w0_nxt
-            x_cur = tl.load(x_i64_ptr + w_cur_offs, eviction_policy="evict_last")
-            s_cur = tl.load(s_row + s_cur_offs, eviction_policy="evict_last").to(tl.float32)
-            su_cur = (
-                tl.load(su_row + s_cur_offs, eviction_policy="evict_last").to(tl.float32)
-                if FUSE_SWIGLU
-                else s_cur
+            a0, a1, a2, a3, b0, b1, b2, b3 = _u32_accum_tile(
+                a0, a1, a2, a3, b0, b1, b2, b3, w0_cur, w1_cur, w2_cur, w3_cur,
+                x_i64_ptr, ku64, w_cur_offs, dummy, s_row, su_row, s_cur_offs, SK,
+                M_ROWS, ROW_COUNT, BN, FUSE_SWIGLU, USE_SM100, True,
             )
-            a0 += s_cur * tl.sum(_u32_dot4_bf16(w0_cur, x_cur, USE_SM100), axis=1)
-            if ROW_COUNT >= 2:
-                s1_cur = su_cur if (FUSE_SWIGLU and BN == 1) else s_cur
-                a1 += s1_cur * tl.sum(_u32_dot4_bf16(w1_cur, x_cur, USE_SM100), axis=1)
-            if ROW_COUNT >= 4:
-                s23_cur = su_cur if FUSE_SWIGLU else s_cur
-                a2 += s23_cur * tl.sum(_u32_dot4_bf16(w2_cur, x_cur, USE_SM100), axis=1)
-                a3 += s23_cur * tl.sum(_u32_dot4_bf16(w3_cur, x_cur, USE_SM100), axis=1)
             w0_cur, w1_cur, w2_cur, w3_cur = w0_nxt, w1_nxt, w2_nxt, w3_nxt
 
         k_last = (K if EVEN_K else k_full_end) - BK
@@ -297,80 +346,85 @@ def fp8_block_matvec_u32_kernel(
             w1_t = _load_u32_w(w1_base, v1, w_t_offs, tm, False, EVEN_N) if ROW_COUNT >= 2 else w0_t
             w2_t = _load_u32_w(w2_base, v2, w_t_offs, tm, False, EVEN_N) if ROW_COUNT >= 4 else w0_t
             w3_t = _load_u32_w(w3_base, v3, w_t_offs, tm, False, EVEN_N) if ROW_COUNT >= 4 else w0_t
-        x_last = tl.load(x_i64_ptr + w_last_offs, eviction_policy="evict_last")
-        s_last = tl.load(s_row + s_last_offs, eviction_policy="evict_last").to(tl.float32)
-        su_last = (
-            tl.load(su_row + s_last_offs, eviction_policy="evict_last").to(tl.float32)
-            if FUSE_SWIGLU
-            else s_last
+        a0, a1, a2, a3, b0, b1, b2, b3 = _u32_accum_tile(
+            a0, a1, a2, a3, b0, b1, b2, b3, w0_cur, w1_cur, w2_cur, w3_cur,
+            x_i64_ptr, ku64, w_last_offs, dummy, s_row, su_row, s_last_offs, SK,
+            M_ROWS, ROW_COUNT, BN, FUSE_SWIGLU, USE_SM100, True,
         )
-        a0 += s_last * tl.sum(_u32_dot4_bf16(w0_cur, x_last, USE_SM100), axis=1)
-        if ROW_COUNT >= 2:
-            s1_last = su_last if (FUSE_SWIGLU and BN == 1) else s_last
-            a1 += s1_last * tl.sum(_u32_dot4_bf16(w1_cur, x_last, USE_SM100), axis=1)
-        if ROW_COUNT >= 4:
-            s23_last = su_last if FUSE_SWIGLU else s_last
-            a2 += s23_last * tl.sum(_u32_dot4_bf16(w2_cur, x_last, USE_SM100), axis=1)
-            a3 += s23_last * tl.sum(_u32_dot4_bf16(w3_cur, x_last, USE_SM100), axis=1)
         if not EVEN_K:
             s_t_offs = (k_full_end // BLOCK_K_SCALE) + s0_offs
-            x_t = tl.load(x_i64_ptr + w_t_offs, mask=tm, other=0, eviction_policy="evict_last")
-            s_t = _load_vec_f32(s_row, s_t_offs, SK, False, "evict_last")
-            su_t = _load_vec_f32(su_row, s_t_offs, SK, False, "evict_last") if FUSE_SWIGLU else s_t
-            a0 += s_t * tl.sum(_u32_dot4_bf16(w0_t, x_t, USE_SM100), axis=1)
-            if ROW_COUNT >= 2:
-                s1_t = su_t if (FUSE_SWIGLU and BN == 1) else s_t
-                a1 += s1_t * tl.sum(_u32_dot4_bf16(w1_t, x_t, USE_SM100), axis=1)
-            if ROW_COUNT >= 4:
-                s23_t = su_t if FUSE_SWIGLU else s_t
-                a2 += s23_t * tl.sum(_u32_dot4_bf16(w2_t, x_t, USE_SM100), axis=1)
-                a3 += s23_t * tl.sum(_u32_dot4_bf16(w3_t, x_t, USE_SM100), axis=1)
+            a0, a1, a2, a3, b0, b1, b2, b3 = _u32_accum_tile(
+                a0, a1, a2, a3, b0, b1, b2, b3, w0_t, w1_t, w2_t, w3_t,
+                x_i64_ptr, ku64, w_t_offs, tm, s_row, su_row, s_t_offs, SK,
+                M_ROWS, ROW_COUNT, BN, FUSE_SWIGLU, USE_SM100, False,
+            )
 
-    if FUSE_SWIGLU:
-        if BN == 1:
-            gate, up = tl.split(tl.sum(tl.join(a0, a1), axis=0))
+    if M_ROWS == 1:
+        if FUSE_SWIGLU:
+            if BN == 1:
+                gate, up = tl.split(tl.sum(tl.join(a0, a1), axis=0))
+                if EVEN_N or (n0 < N):
+                    if HAS_BIAS:
+                        gate += tl.load(bias_ptr + n0).to(tl.float32)
+                        up += tl.load(bias_ptr + n0 + n64).to(tl.float32)
+                    out = _swiglu_epilogue(gate, up, swiglu_limit, HAS_LIMIT)
+                    tl.store(y_ptr + n0, out.to(y_ptr.dtype.element_ty))
+            else:
+                gu = tl.sum(tl.reshape(tl.join(tl.join(a0, a1), tl.join(a2, a3)), (T, 4)), axis=0)
+                gate, up = tl.split(tl.reshape(gu, (2, 2)))
+                n_offs = n0 + tl.arange(0, 2)
+                if HAS_BIAS:
+                    gate += _load_vec_f32(bias_ptr, n_offs, N, EVEN_N, "")
+                    up += _load_vec_f32(bias_ptr + n64, n_offs, N, EVEN_N, "")
+                out = _swiglu_epilogue(gate, up, swiglu_limit, HAS_LIMIT)
+                if EVEN_N:
+                    tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty))
+                else:
+                    tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty), mask=n_offs < N)
+        elif BN == 1:
+            out = tl.sum(a0, axis=0)
             if EVEN_N or (n0 < N):
                 if HAS_BIAS:
-                    gate += tl.load(bias_ptr + n0).to(tl.float32)
-                    up += tl.load(bias_ptr + n0 + n64).to(tl.float32)
-                out = _swiglu_epilogue(gate, up, swiglu_limit, HAS_LIMIT)
+                    out += tl.load(bias_ptr + n0).to(tl.float32)
                 tl.store(y_ptr + n0, out.to(y_ptr.dtype.element_ty))
-        else:
-            gu = tl.sum(tl.reshape(tl.join(tl.join(a0, a1), tl.join(a2, a3)), (T, 4)), axis=0)
-            gate, up = tl.split(tl.reshape(gu, (2, 2)))
+        elif BN == 2:
+            out = tl.sum(tl.join(a0, a1), axis=0)
             n_offs = n0 + tl.arange(0, 2)
             if HAS_BIAS:
-                gate += _load_vec_f32(bias_ptr, n_offs, N, EVEN_N, "")
-                up += _load_vec_f32(bias_ptr + n64, n_offs, N, EVEN_N, "")
-            out = _swiglu_epilogue(gate, up, swiglu_limit, HAS_LIMIT)
+                out += _load_vec_f32(bias_ptr, n_offs, N, EVEN_N, "")
             if EVEN_N:
                 tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty))
             else:
                 tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty), mask=n_offs < N)
-    elif BN == 1:
-        out = tl.sum(a0, axis=0)
+        else:
+            out = tl.sum(tl.reshape(tl.join(tl.join(a0, a2), tl.join(a1, a3)), (T, 4)), axis=0)
+            n_offs = n0 + tl.arange(0, 4)
+            if HAS_BIAS:
+                out += _load_vec_f32(bias_ptr, n_offs, N, EVEN_N, "")
+            if EVEN_N:
+                tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty))
+            else:
+                tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty), mask=n_offs < N)
+    elif not FUSE_SWIGLU:
+        out = tl.sum(tl.join(a0, a1), axis=0) if M_ROWS == 2 else _reduce_4(a0, a1, a2, a3, T)
         if EVEN_N or (n0 < N):
             if HAS_BIAS:
                 out += tl.load(bias_ptr + n0).to(tl.float32)
-            tl.store(y_ptr + n0, out.to(y_ptr.dtype.element_ty))
-    elif BN == 2:
-        out = tl.sum(tl.join(a0, a1), axis=0)
-        n_offs = n0 + tl.arange(0, 2)
-        if HAS_BIAS:
-            out += _load_vec_f32(bias_ptr, n_offs, N, EVEN_N, "")
-        if EVEN_N:
-            tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty))
-        else:
-            tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty), mask=n_offs < N)
+            _store_mrow_col(y_ptr, n0, n64, out, M_ROWS)
     else:
-        out = tl.sum(tl.reshape(tl.join(tl.join(a0, a2), tl.join(a1, a3)), (T, 4)), axis=0)
-        n_offs = n0 + tl.arange(0, 4)
-        if HAS_BIAS:
-            out += _load_vec_f32(bias_ptr, n_offs, N, EVEN_N, "")
-        if EVEN_N:
-            tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty))
+        if M_ROWS == 2:
+            ab = tl.reshape(_reduce_4(a0, b0, a1, b1, T), (2, 2))
         else:
-            tl.store(y_ptr + n_offs, out.to(y_ptr.dtype.element_ty), mask=n_offs < N)
+            v0 = tl.reshape(tl.join(tl.join(a0, a2), tl.join(a1, a3)), (T, 4))
+            v1 = tl.reshape(tl.join(tl.join(b0, b2), tl.join(b1, b3)), (T, 4))
+            ab = tl.reshape(tl.sum(tl.reshape(tl.join(v0, v1), (T, 8)), axis=0), (4, 2))
+        gate, up = tl.split(ab)
+        if EVEN_N or (n0 < N):
+            if HAS_BIAS:
+                gate += tl.load(bias_ptr + n0).to(tl.float32)
+                up += tl.load(bias_ptr + n0 + n64).to(tl.float32)
+            out = _swiglu_epilogue(gate, up, swiglu_limit, HAS_LIMIT)
+            _store_mrow_col(y_ptr, n0, n64, out, M_ROWS)
 
 
 @triton.jit
