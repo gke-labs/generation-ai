@@ -31,7 +31,8 @@ from . import plan
 
 _LOG = logging.getLogger(__name__)
 _SYMM_MEM_MAX_BYTES: int = 256 * 1024
-# PyTorch's CUDA two_shot_all_reduce_ kernel dispatches only bfloat16 and float32.
+_SYMM_MEM_ONE_SHOT_MAX_BYTES: int = 32 * 1024
+# PyTorch's CUDA symmetric-memory all-reduce kernels dispatch only bfloat16 and float32.
 _SYMM_MEM_DTYPES: frozenset[torch.dtype] = frozenset({torch.bfloat16, torch.float32})
 _L2_PREFETCH_NUM_CTAS: int = 16
 
@@ -170,7 +171,7 @@ def _reset_symm_mem_locked() -> None:
 
 def _log_symm_mem_fallback(group_name: str, exc: Exception) -> None:
     _LOG.warning(
-        "PyTorch symmetric-memory two_shot_all_reduce_ failed for TP group %s: %s. "
+        "PyTorch symmetric-memory all-reduce failed for TP group %s: %s. "
         "Falling back to _c10d_functional.all_reduce. "
         "Symmetric memory requires distinct CUDA device indices per rank, such as "
         "--device=cuda:<rank> without per-process CUDA_VISIBLE_DEVICES masking.",
@@ -203,6 +204,25 @@ def _is_capturing_cuda() -> bool:
 def _c10d_all_reduce_sum(x: torch.Tensor, group_name: str) -> torch.Tensor:
     c10d: Any = getattr(torch.ops, "_c10d_functional")
     return cast(torch.Tensor, c10d.wait_tensor(c10d.all_reduce(x.contiguous(), "sum", group_name)))
+
+
+def _symm_mem_one_shot_max_bytes() -> int:
+    return max(0, _env_int("VXPU_TP_SYMM_MEM_ONE_SHOT_MAX_BYTES", "", _SYMM_MEM_ONE_SHOT_MAX_BYTES))
+
+
+def _has_symm_mem_one_shot() -> bool:
+    symm_ops: Any = getattr(torch.ops, "symm_mem", None)
+    return symm_ops is not None and hasattr(symm_ops, "one_shot_all_reduce")
+
+
+def _use_symm_mem_one_shot(nbytes: int) -> bool:
+    max_bytes = _symm_mem_one_shot_max_bytes()
+    return max_bytes > 0 and nbytes <= max_bytes and _has_symm_mem_one_shot()
+
+
+def _symm_mem_one_shot_all_reduce(slot: torch.Tensor, group_name: str) -> torch.Tensor:
+    symm_ops: Any = getattr(torch.ops, "symm_mem")
+    return cast(torch.Tensor, symm_ops.one_shot_all_reduce(slot, "sum", group_name))
 
 
 def _symm_mem_two_shot_all_reduce_(slot: torch.Tensor, group_name: str) -> None:
@@ -286,14 +306,20 @@ def _launch_l2_prefetch(tensor: torch.Tensor) -> None:
     ops.l2_prefetch(tensor, _L2_PREFETCH_NUM_CTAS)
 
 
-def _try_symm_mem_all_reduce_sum_into(
+def _run_symm_mem_all_reduce_sum(
     x: torch.Tensor,
     group_name: str,
-    consume: Callable[[torch.Tensor], tuple[torch.Tensor, ...]],
+    consume: Callable[[torch.Tensor, bool], tuple[torch.Tensor, ...]],
     prefetch_w0: torch.Tensor | None = None,
     prefetch_w1: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...] | None:
-    """Runs two_shot_all_reduce_ on the cached symmetric slot and passes the slot directly to consume."""
+    """Runs symmetric-memory all-reduce on the cached slot and invokes consume.
+
+    Uses one_shot_all_reduce for payloads up to VXPU_TP_SYMM_MEM_ONE_SHOT_MAX_BYTES
+    when the op is available, passing in_place=False because one_shot_all_reduce
+    returns a fresh tensor. Falls back to in-place two_shot_all_reduce_ with
+    in_place=True otherwise.
+    """
     if (
         not _is_cuda_tensor(x)
         or x.dtype not in _SYMM_MEM_DTYPES
@@ -306,6 +332,7 @@ def _try_symm_mem_all_reduce_sum_into(
     if cached is None:
         return None
     buf, symm_stream = cached
+    use_one_shot = _use_symm_mem_one_shot(x.nbytes)
     prefetch = tuple(
         w
         for w in (prefetch_w0, prefetch_w1)
@@ -326,13 +353,17 @@ def _try_symm_mem_all_reduce_sum_into(
                 side_stream = _get_prefetch_stream(x.device)
                 side_stream.wait_stream(main_stream)
             try:
-                _symm_mem_two_shot_all_reduce_(slot, group_name)
+                if use_one_shot:
+                    out = _symm_mem_one_shot_all_reduce(slot, group_name)
+                else:
+                    _symm_mem_two_shot_all_reduce_(slot, group_name)
+                    out = slot
                 reduced = True
                 if side_stream is not None:
                     with torch.cuda.stream(side_stream):
                         for w in prefetch:
                             _launch_l2_prefetch(w)
-                return consume(slot)
+                return consume(out, not use_one_shot)
             finally:
                 if side_stream is not None and main_stream is not None:
                     main_stream.wait_stream(side_stream)
@@ -362,17 +393,35 @@ def _try_symm_mem_all_reduce_sum_into(
         return None
 
 
+def _try_symm_mem_all_reduce_sum_into(
+    x: torch.Tensor,
+    group_name: str,
+    consume: Callable[[torch.Tensor], tuple[torch.Tensor, ...]],
+    prefetch_w0: torch.Tensor | None = None,
+    prefetch_w1: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, ...] | None:
+    """Runs symmetric-memory all-reduce and passes the reduced tensor directly to consume."""
+    return _run_symm_mem_all_reduce_sum(
+        x,
+        group_name,
+        lambda reduced, _in_place: consume(reduced),
+        prefetch_w0=prefetch_w0,
+        prefetch_w1=prefetch_w1,
+    )
+
+
 def _try_symm_mem_all_reduce_sum(
     x: torch.Tensor,
     group_name: str,
     prefetch_w0: torch.Tensor | None = None,
     prefetch_w1: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Runs two_shot_all_reduce_ on the cached symmetric buffer and clones the slot before returning."""
-    outs = _try_symm_mem_all_reduce_sum_into(
+    """Runs symmetric-memory all-reduce and returns an unaliased reduced tensor."""
+    # one_shot_all_reduce returns a fresh tensor, whereas two_shot_all_reduce_ mutates the reused slot.
+    outs = _run_symm_mem_all_reduce_sum(
         x,
         group_name,
-        lambda slot: (slot.clone(),),
+        lambda reduced, in_place: (reduced.clone(),) if in_place else (reduced,),
         prefetch_w0=prefetch_w0,
         prefetch_w1=prefetch_w1,
     )
@@ -468,10 +517,9 @@ def all_reduce_sum_into(
 ) -> tuple[torch.Tensor, ...]:
     """Sums x across active TP ranks and passes the reduced tensor directly to consume.
 
-    When symmetric-memory all-reduce is active on CUDA, consumes the cached
-    symmetric buffer slot in place without cloning it. Falls back to c10d
-    all-reduce (or x directly when single-rank) when symmetric memory is
-    unavailable.
+    When symmetric-memory all-reduce is active on CUDA, passes the reduced tensor
+    directly to consume without cloning it. Falls back to c10d all-reduce (or x
+    directly when single-rank) when symmetric memory is unavailable.
     """
     if x.is_meta:
         return consume(x)
