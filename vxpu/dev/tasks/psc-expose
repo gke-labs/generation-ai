@@ -1,0 +1,795 @@
+#!/bin/bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Publish a GKE-hosted vxpu-router Service over Private Service Connect (PSC)
+# and bind a PSC endpoint to it in a consumer GCP project.
+
+set -euo pipefail
+
+SCRIPT_NAME="$(basename "$0")"
+readonly SCRIPT_NAME
+
+die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+info() { printf '%s\n' "$*"; }
+require_tool() { command -v "$1" >/dev/null 2>&1 || die "$1 is required on PATH"; }
+
+format_cmd() {
+  local out="" arg escaped
+  local safe_re='^[a-zA-Z0-9_./:@=+-]+$'
+  for arg in "$@"; do
+    if [[ -n "${out}" ]]; then
+      out+=" "
+    fi
+    if [[ "${arg}" =~ ${safe_re} ]]; then
+      out+="${arg}"
+    else
+      escaped="${arg//\'/\'\\\'\'}"
+      out+="'${escaped}'"
+    fi
+  done
+  printf '%s' "${out}"
+}
+
+print_dry_run() { printf '[dry-run] %s\n' "$(format_cmd "$@")"; }
+
+reject_multiline() {
+  if [[ "$2" == *$'\n'* || "$2" == *$'\r'* ]]; then
+    die "$1 must not contain newlines"
+  fi
+}
+
+validate_positive_int() {
+  reject_multiline "$1" "$2"
+  [[ "$2" =~ ^[1-9][0-9]*$ ]] || die "$1 must be a positive integer (got '$2')"
+}
+
+validate_project_id() {
+  reject_multiline "$1" "$2"
+  local re='^([a-z0-9]([a-z0-9.-]*[a-z0-9])?:)?[a-z0-9]([a-z0-9-]*[a-z0-9])?$'
+  [[ "$2" =~ ${re} ]] || die "$1 has invalid project identifier '$2'"
+}
+
+validate_dns_label() {
+  reject_multiline "$1" "$2"
+  local re='^[a-z0-9]([a-z0-9-]*[a-z0-9])?$'
+  [[ "${#2}" -le 63 && "$2" =~ ${re} ]] || die "$1 must be a valid DNS label name (got '$2')"
+}
+
+validate_gce_name() {
+  reject_multiline "$1" "$2"
+  local re='^[a-z]([a-z0-9-]*[a-z0-9])?$'
+  [[ "${#2}" -le 63 && "$2" =~ ${re} ]] || die "$1 must be a valid GCE resource name (got '$2')"
+}
+
+validate_service_attachment_uri() {
+  reject_multiline "--service-attachment" "$1"
+  local re='^(https://www\.googleapis\.com/compute/v1/)?projects/[^/[:space:]]+/regions/[^/[:space:]]+/serviceAttachments/[^/[:space:]]+$'
+  [[ "$1" =~ ${re} ]] || die "--service-attachment must match projects/<project>/regions/<region>/serviceAttachments/<name> (got '$1')"
+}
+
+normalize_gce_url() { printf '%s' "${1#https://www.googleapis.com/compute/v1/}"; }
+
+normalize_bool() {
+  case "$1" in
+    true|True|TRUE) printf 'true' ;;
+    *)              printf 'false' ;;
+  esac
+}
+
+# Compare a GCE resource field (full URL or short name) against a requested
+# value (short name, projects/... path, or full URL).
+gce_resource_matches() {
+  local actual expected
+  actual="$(normalize_gce_url "$1")"
+  expected="$(normalize_gce_url "$2")"
+  if [[ "${expected}" == */* ]]; then
+    [[ "${actual}" == "${expected}" ]]
+  else
+    [[ "${actual##*/}" == "${expected}" ]]
+  fi
+}
+
+is_not_found_error() {
+  local msg="$1"
+  [[ "${msg}" == *"was not found"* || "${msg}" == *"(NotFound)"* || "${msg}" == *"NOT_FOUND"* || "${msg}" =~ (HTTP|status|code)[^0-9]*404([^0-9]|$) ]]
+}
+
+# Run a lookup command (gcloud describe / kubectl get). Returns 0 with stdout
+# in LOOKUP_STDOUT when found, returns 1 on genuine 404/NotFound, or dies with
+# stderr on any other failure (auth, IAM, network, missing CRD).
+run_optional_lookup() {
+  local err_file rc=0 err_msg
+  err_file="$(mktemp)"
+  LOOKUP_STDOUT=""
+  if LOOKUP_STDOUT="$("$@" 2>"${err_file}")"; then
+    rm -f "${err_file}"
+    return 0
+  else
+    rc=$?
+  fi
+  err_msg="$(<"${err_file}")"
+  rm -f "${err_file}"
+  if is_not_found_error "${err_msg}"; then
+    return 1
+  fi
+  die "command failed (exit ${rc}): $(format_cmd "$@")${err_msg:+: ${err_msg}}"
+}
+
+build_kubectl_cmd() {
+  KUBECTL_CMD=(kubectl)
+  if [[ -n "${KUBECONFIG_PATH}" ]]; then
+    KUBECTL_CMD+=("--kubeconfig=${KUBECONFIG_PATH}")
+  fi
+  if [[ -n "${KUBE_CONTEXT}" ]]; then
+    KUBECTL_CMD+=("--context=${KUBE_CONTEXT}")
+  fi
+}
+
+render_selector_yaml() {
+  local selector="$1"
+  reject_multiline "--router-selector" "${selector}"
+  [[ -n "${selector}" ]] || die "--router-selector must not be empty"
+  [[ "${selector}" != *, ]] || die "--router-selector must not end with a trailing comma"
+
+  local entry key val
+  local label_key_re='^([a-z0-9]([a-z0-9.-]*[a-z0-9])?/)?[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$'
+  local label_val_re='^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$'
+  local IFS=','
+  local -a entries=()
+  read -r -a entries <<< "${selector}"
+
+  for entry in "${entries[@]}"; do
+    [[ "${entry}" == *=* ]] || die "--router-selector entry '${entry}' must use key=value syntax"
+    key="${entry%%=*}"
+    val="${entry#*=}"
+    [[ "${key}" =~ ${label_key_re} ]] || die "--router-selector key '${key}' is not a valid Kubernetes label key"
+    [[ "${val}" =~ ${label_val_re} ]] || die "--router-selector value '${val}' is not a valid Kubernetes label value"
+    printf '    %s: "%s"\n' "${key}" "${val}"
+  done
+}
+
+render_allow_list_yaml() {
+  local projects_csv="$1" connection_limit="$2"
+  reject_multiline "--accept-projects" "${projects_csv}"
+  [[ -n "${projects_csv}" ]] || die "--accept-projects must not be empty"
+  [[ "${projects_csv}" != *, ]] || die "--accept-projects must not end with a trailing comma"
+
+  local raw trimmed count=0
+  local IFS=','
+  local -a items=()
+  read -r -a items <<< "${projects_csv}"
+
+  for raw in "${items[@]}"; do
+    trimmed="${raw#"${raw%%[![:space:]]*}"}"
+    trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+    [[ -n "${trimmed}" ]] || die "--accept-projects contains an empty entry"
+    validate_project_id "--accept-projects" "${trimmed}"
+    printf '    - project: "%s"\n      connectionLimit: %s\n' "${trimmed}" "${connection_limit}"
+    count=$((count + 1))
+  done
+  [[ "${count}" -gt 0 ]] || die "--accept-projects must specify at least one project"
+}
+
+render_publish_manifests() {
+  local selector_yaml="$1" connection_preference="$2" allow_list_yaml="$3"
+  cat <<EOF
+apiVersion: v1
+kind: Service
+metadata:
+  name: ${SERVICE_NAME}
+  namespace: ${NAMESPACE}
+  annotations:
+    networking.gke.io/load-balancer-type: "Internal"
+spec:
+  type: LoadBalancer
+  selector:
+${selector_yaml}
+  ports:
+    - name: grpc
+      protocol: TCP
+      port: 50051
+      targetPort: 50051
+EOF
+  if [[ "${EXPOSE_MGMT}" -eq 1 ]]; then
+    cat <<EOF
+    - name: management
+      protocol: TCP
+      port: 8081
+      targetPort: 8081
+EOF
+  fi
+  cat <<EOF
+---
+apiVersion: networking.gke.io/v1
+kind: ServiceAttachment
+metadata:
+  name: ${ATTACHMENT_NAME}
+  namespace: ${NAMESPACE}
+spec:
+  connectionPreference: ${connection_preference}
+  natSubnets:
+    - ${NAT_SUBNET}
+  proxyProtocol: false
+EOF
+  if [[ -n "${allow_list_yaml}" ]]; then
+    printf '  consumerAllowList:\n%s\n' "${allow_list_yaml}"
+  fi
+  cat <<EOF
+  resourceRef:
+    kind: Service
+    name: ${SERVICE_NAME}
+EOF
+}
+
+delete_gcloud_resource() {
+  local label="$1" project="$2" region="$3" name="$4"
+  shift 4
+  local -a describe_cmd=(gcloud compute "$@" describe "${name}" "--project=${project}" "--region=${region}")
+  local -a delete_cmd=(gcloud compute "$@" delete "${name}" "--project=${project}" "--region=${region}" "--quiet")
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    print_dry_run "${describe_cmd[@]}"
+    info "# If present:"
+    print_dry_run "${delete_cmd[@]}"
+    return 0
+  fi
+  if run_optional_lookup "${describe_cmd[@]}"; then
+    info "Deleting ${label} ${name} in ${project}/${region}..."
+    "${delete_cmd[@]}"
+  else
+    info "${label} ${name} is already absent in ${project}/${region}."
+  fi
+}
+
+usage() {
+  case "${1:-main}" in
+    main)
+      cat <<EOF
+Usage: ${SCRIPT_NAME} <subcommand> [flags]
+
+Publish a GKE-hosted vxpu-router Service over Private Service Connect (PSC)
+and bind a PSC endpoint in a consumer GCP project.
+
+Subcommands: publish, bind, status, cleanup, help.
+Run '${SCRIPT_NAME} <subcommand> --help' for subcommand flags.
+EOF
+      ;;
+    publish)
+      cat <<EOF
+Usage: ${SCRIPT_NAME} publish --producer-project PROJECT --region REGION (--accept-projects P1,P2 | --accept-all) [flags]
+
+Expose vxpu-router (port 50051 gRPC by default) via an internal LoadBalancer
+Service and GKE networking.gke.io/v1 ServiceAttachment.
+
+Flags:
+  --producer-project PROJECT     Producer GCP project ID (required).
+  --region REGION                GCP region (required).
+  --accept-projects PROJECTS     Comma-separated consumer project IDs/numbers (ACCEPT_MANUAL).
+  --accept-all                   Accept all consumers automatically (ACCEPT_AUTOMATIC).
+  --connection-limit N           Per-project connection limit (default: 10).
+  --network NETWORK              Producer VPC network (default: default).
+  --nat-subnet SUBNET            PRIVATE_SERVICE_CONNECT NAT subnet (default: vxpu-psc-nat).
+  --nat-subnet-cidr CIDR         NAT subnet CIDR when creating (default: 10.250.0.0/24).
+  --namespace NAMESPACE          Kubernetes namespace (default: default).
+  --router-selector SELECTOR     Pod label selector (default: app=vxpu-router).
+  --service-name NAME            Internal LoadBalancer Service name (default: vxpu-router-ilb).
+  --attachment-name NAME         GKE ServiceAttachment name (default: vxpu-router-psc).
+  --expose-management-ui         Also expose unauthenticated management UI port 8081.
+  --kubeconfig PATH              Kubeconfig path forwarded to kubectl.
+  --context CONTEXT              Kubeconfig context forwarded to kubectl.
+  --wait-timeout SECONDS         Seconds to wait for ServiceAttachment URL and ILB IP (default: 300).
+  --dry-run                      Print commands and manifests without mutating cloud resources.
+EOF
+      ;;
+    bind)
+      cat <<EOF
+Usage: ${SCRIPT_NAME} bind --consumer-project PROJECT --region REGION --service-attachment URI [flags]
+
+Reserve an internal static IP (GCE_ENDPOINT) and create a PSC forwarding rule.
+
+Flags:
+  --consumer-project PROJECT     Consumer GCP project ID (required).
+  --region REGION                GCP region (required).
+  --service-attachment URI       Target projects/<project>/regions/<region>/serviceAttachments/<name> (required).
+  --network NETWORK              Consumer VPC network (default: default).
+  --subnet SUBNET                Consumer subnet for the reserved IP (default: default).
+  --endpoint-name NAME           PSC forwarding rule name (default: vxpu-router-psc-endpoint).
+  --address-name NAME            Reserved internal IP name (default: <endpoint-name>-ip).
+  --global-access                Pass --allow-psc-global-access for cross-region VPC access.
+  --dry-run                      Print gcloud commands without mutating cloud resources.
+EOF
+      ;;
+    status)
+      cat <<EOF
+Usage: ${SCRIPT_NAME} status [--producer-project PROJECT ...] [--consumer-project PROJECT --region REGION ...] [flags]
+
+Inspect producer ServiceAttachment state, consumer PSC endpoint state, or both.
+Producer flags: --producer-project, --namespace, --service-name, --attachment-name, --kubeconfig, --context.
+Consumer flags: --consumer-project, --region, --endpoint-name. Common: --dry-run.
+EOF
+      ;;
+    cleanup)
+      cat <<EOF
+Usage: ${SCRIPT_NAME} cleanup [--consumer-project PROJECT --region REGION ...] [--producer-project PROJECT ...] [flags]
+
+Idempotently delete consumer PSC resources and/or producer ServiceAttachment
+and ILB Service (leaving the NAT subnet intact unless --delete-nat-subnet is set).
+Consumer flags: --consumer-project, --region, --endpoint-name, --address-name.
+Producer flags: --producer-project, --namespace, --service-name, --attachment-name,
+                --delete-nat-subnet, --nat-subnet, --kubeconfig, --context. Common: --dry-run.
+EOF
+      ;;
+    *) die "unknown subcommand: $1" ;;
+  esac
+}
+
+parse_flags() {
+  local subcmd="$1"
+  shift
+  PRODUCER_PROJECT="" CONSUMER_PROJECT="" REGION=""
+  NETWORK="default" SUBNET="default"
+  NAT_SUBNET="vxpu-psc-nat" NAT_SUBNET_CIDR="10.250.0.0/24"
+  NAMESPACE="default" ROUTER_SELECTOR="app=vxpu-router"
+  SERVICE_NAME="vxpu-router-ilb" ATTACHMENT_NAME="vxpu-router-psc"
+  ACCEPT_PROJECTS="" CONNECTION_LIMIT="10" ACCEPT_ALL=0 EXPOSE_MGMT=0
+  SERVICE_ATTACHMENT="" ENDPOINT_NAME="vxpu-router-psc-endpoint" ADDRESS_NAME=""
+  GLOBAL_ACCESS=0 DELETE_NAT_SUBNET=0
+  KUBECONFIG_PATH="" KUBE_CONTEXT="" WAIT_TIMEOUT="300" DRY_RUN=0
+
+  local allowed
+  case "${subcmd}" in
+    publish) allowed="|producer-project|region|network|nat-subnet|nat-subnet-cidr|namespace|router-selector|service-name|attachment-name|accept-projects|connection-limit|accept-all|expose-management-ui|kubeconfig|context|wait-timeout|dry-run|" ;;
+    bind)    allowed="|consumer-project|region|service-attachment|network|subnet|endpoint-name|address-name|global-access|dry-run|" ;;
+    status)  allowed="|producer-project|consumer-project|region|namespace|service-name|attachment-name|endpoint-name|kubeconfig|context|dry-run|" ;;
+    cleanup) allowed="|producer-project|consumer-project|region|namespace|service-name|attachment-name|endpoint-name|address-name|nat-subnet|delete-nat-subnet|kubeconfig|context|dry-run|" ;;
+  esac
+
+  local -a normalized=()
+  local arg
+  for arg in "$@"; do
+    if [[ "${arg}" == --*=* ]]; then
+      normalized+=("${arg%%=*}" "${arg#*=}")
+    else
+      normalized+=("${arg}")
+    fi
+  done
+  set -- "${normalized[@]+"${normalized[@]}"}"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help) usage "${subcmd}"; exit 0 ;;
+    esac
+    local flag_name="${1#--}"
+    if [[ "$1" != --* || "${allowed}" != *"|${flag_name}|"* ]]; then
+      die "unknown argument for ${subcmd}: $1"
+    fi
+    case "$1" in
+      --accept-all)           ACCEPT_ALL=1; shift ;;
+      --expose-management-ui) EXPOSE_MGMT=1; shift ;;
+      --global-access)        GLOBAL_ACCESS=1; shift ;;
+      --delete-nat-subnet)    DELETE_NAT_SUBNET=1; shift ;;
+      --dry-run)              DRY_RUN=1; shift ;;
+      *)
+        [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 requires a value"
+        case "$1" in
+          --producer-project)   PRODUCER_PROJECT="$2" ;;
+          --consumer-project)   CONSUMER_PROJECT="$2" ;;
+          --region)             REGION="$2" ;;
+          --network)            NETWORK="$2" ;;
+          --subnet)             SUBNET="$2" ;;
+          --nat-subnet)         NAT_SUBNET="$2" ;;
+          --nat-subnet-cidr)    NAT_SUBNET_CIDR="$2" ;;
+          --namespace)          NAMESPACE="$2" ;;
+          --router-selector)    ROUTER_SELECTOR="$2" ;;
+          --service-name)       SERVICE_NAME="$2" ;;
+          --attachment-name)    ATTACHMENT_NAME="$2" ;;
+          --accept-projects)    ACCEPT_PROJECTS="$2" ;;
+          --connection-limit)   CONNECTION_LIMIT="$2" ;;
+          --service-attachment) SERVICE_ATTACHMENT="$2" ;;
+          --endpoint-name)      ENDPOINT_NAME="$2" ;;
+          --address-name)       ADDRESS_NAME="$2" ;;
+          --kubeconfig)         KUBECONFIG_PATH="$2" ;;
+          --context)            KUBE_CONTEXT="$2" ;;
+          --wait-timeout)       WAIT_TIMEOUT="$2" ;;
+        esac
+        shift 2
+        ;;
+    esac
+  done
+}
+
+cmd_publish() {
+  parse_flags publish "$@"
+  [[ -n "${PRODUCER_PROJECT}" ]] || die "--producer-project is required"
+  [[ -n "${REGION}" ]] || die "--region is required"
+  validate_project_id "--producer-project" "${PRODUCER_PROJECT}"
+  validate_dns_label "--region" "${REGION}"
+  reject_multiline "--network" "${NETWORK}"
+  reject_multiline "--nat-subnet-cidr" "${NAT_SUBNET_CIDR}"
+  validate_gce_name "--nat-subnet" "${NAT_SUBNET}"
+  validate_dns_label "--namespace" "${NAMESPACE}"
+  validate_dns_label "--service-name" "${SERVICE_NAME}"
+  validate_dns_label "--attachment-name" "${ATTACHMENT_NAME}"
+  validate_positive_int "--connection-limit" "${CONNECTION_LIMIT}"
+  validate_positive_int "--wait-timeout" "${WAIT_TIMEOUT}"
+  if [[ "${ACCEPT_ALL}" -eq 1 && -n "${ACCEPT_PROJECTS}" ]]; then
+    die "cannot combine --accept-projects and --accept-all"
+  fi
+  if [[ "${ACCEPT_ALL}" -eq 0 && -z "${ACCEPT_PROJECTS}" ]]; then
+    die "specify --accept-projects <project1,project2> or --accept-all"
+  fi
+
+  local selector_yaml connection_preference="ACCEPT_MANUAL" allow_list_yaml="" manifests
+  selector_yaml="$(render_selector_yaml "${ROUTER_SELECTOR}")"
+  if [[ "${ACCEPT_ALL}" -eq 1 ]]; then
+    connection_preference="ACCEPT_AUTOMATIC"
+  else
+    allow_list_yaml="$(render_allow_list_yaml "${ACCEPT_PROJECTS}" "${CONNECTION_LIMIT}")"
+  fi
+  manifests="$(render_publish_manifests "${selector_yaml}" "${connection_preference}" "${allow_list_yaml}")"
+  build_kubectl_cmd
+
+  local -a subnet_describe_cmd=(gcloud compute networks subnets describe "${NAT_SUBNET}" "--project=${PRODUCER_PROJECT}" "--region=${REGION}" "--format=value[separator=|](purpose,network)")
+  local -a subnet_create_cmd=(gcloud compute networks subnets create "${NAT_SUBNET}" "--project=${PRODUCER_PROJECT}" "--region=${REGION}" "--network=${NETWORK}" "--range=${NAT_SUBNET_CIDR}" "--purpose=PRIVATE_SERVICE_CONNECT")
+  local -a kubectl_apply_cmd=("${KUBECTL_CMD[@]}" apply -f -)
+  local -a sa_url_cmd=("${KUBECTL_CMD[@]}" -n "${NAMESPACE}" get serviceattachment "${ATTACHMENT_NAME}" "-o=jsonpath={.status.serviceAttachmentURL}")
+  local -a ilb_ip_cmd=("${KUBECTL_CMD[@]}" -n "${NAMESPACE}" get service "${SERVICE_NAME}" "-o=jsonpath={.status.loadBalancer.ingress[0].ip}")
+
+  local example_consumer="<consumer-project>"
+  if [[ -n "${ACCEPT_PROJECTS}" ]]; then
+    example_consumer="${ACCEPT_PROJECTS%%,*}"
+    example_consumer="${example_consumer#"${example_consumer%%[![:space:]]*}"}"
+    example_consumer="${example_consumer%"${example_consumer##*[![:space:]]}"}"
+  fi
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    info "# Step 1: Ensure PRIVATE_SERVICE_CONNECT NAT subnet exists"
+    print_dry_run "${subnet_describe_cmd[@]}"
+    info "# If missing:"
+    print_dry_run "${subnet_create_cmd[@]}"
+    info ""
+    info "# Step 2: Apply internal LoadBalancer Service and GKE ServiceAttachment"
+    print_dry_run "${kubectl_apply_cmd[@]}"
+    info "${manifests}"
+    info ""
+    info "# Step 3: Wait for ServiceAttachment URL and internal LoadBalancer IP"
+    print_dry_run "${sa_url_cmd[@]}"
+    print_dry_run "${ilb_ip_cmd[@]}"
+    info ""
+    info "# Example consumer bind command once published:"
+    info "${SCRIPT_NAME} bind --consumer-project ${example_consumer} --region ${REGION} --service-attachment projects/${PRODUCER_PROJECT}/regions/${REGION}/serviceAttachments/<generated-name>"
+    return 0
+  fi
+
+  require_tool gcloud
+  require_tool kubectl
+
+  if run_optional_lookup "${subnet_describe_cmd[@]}"; then
+    local existing_purpose existing_network
+    IFS='|' read -r existing_purpose existing_network <<< "${LOOKUP_STDOUT}"
+    if [[ "${existing_purpose}" != "PRIVATE_SERVICE_CONNECT" ]]; then
+      die "subnet ${NAT_SUBNET} exists in ${PRODUCER_PROJECT}/${REGION} with purpose '${existing_purpose}', expected PRIVATE_SERVICE_CONNECT"
+    fi
+    if ! gce_resource_matches "${existing_network}" "${NETWORK}"; then
+      die "subnet ${NAT_SUBNET} exists in ${PRODUCER_PROJECT}/${REGION} on network '${existing_network}', expected '${NETWORK}'"
+    fi
+    info "NAT subnet ${NAT_SUBNET} already exists in ${PRODUCER_PROJECT}/${REGION}."
+  else
+    info "Creating PRIVATE_SERVICE_CONNECT NAT subnet ${NAT_SUBNET} (${NAT_SUBNET_CIDR}) in ${PRODUCER_PROJECT}/${REGION}..."
+    "${subnet_create_cmd[@]}"
+  fi
+
+  info "Applying internal LoadBalancer Service '${SERVICE_NAME}' and ServiceAttachment '${ATTACHMENT_NAME}' in namespace '${NAMESPACE}'..."
+  info "${manifests}" | "${kubectl_apply_cmd[@]}"
+
+  info "Waiting up to ${WAIT_TIMEOUT}s for ServiceAttachment URL and internal LoadBalancer IP..."
+  local deadline=$((SECONDS + WAIT_TIMEOUT)) attachment_url="" ilb_ip=""
+  while true; do
+    if run_optional_lookup "${sa_url_cmd[@]}"; then
+      attachment_url="${LOOKUP_STDOUT}"
+    fi
+    if run_optional_lookup "${ilb_ip_cmd[@]}"; then
+      ilb_ip="${LOOKUP_STDOUT}"
+    fi
+    if [[ -n "${attachment_url}" && -n "${ilb_ip}" ]]; then
+      break
+    fi
+    if [[ "${SECONDS}" -ge "${deadline}" ]]; then
+      die "timed out after ${WAIT_TIMEOUT}s waiting for ServiceAttachment URL (got '${attachment_url}') and ILB IP (got '${ilb_ip}')"
+    fi
+    sleep 5
+  done
+
+  local attachment_uri
+  attachment_uri="$(normalize_gce_url "${attachment_url}")"
+  info ""
+  info "Published vxpu-router over Private Service Connect:"
+  info "  Internal LB IP:     ${ilb_ip}"
+  info "  ServiceAttachment:  ${attachment_uri}"
+  info ""
+  info "Run in the consumer project:"
+  info "  ${SCRIPT_NAME} bind --consumer-project ${example_consumer} --region ${REGION} --service-attachment ${attachment_uri}"
+}
+
+cmd_bind() {
+  parse_flags bind "$@"
+  [[ -n "${CONSUMER_PROJECT}" ]] || die "--consumer-project is required"
+  [[ -n "${REGION}" ]] || die "--region is required"
+  [[ -n "${SERVICE_ATTACHMENT}" ]] || die "--service-attachment is required"
+  validate_project_id "--consumer-project" "${CONSUMER_PROJECT}"
+  validate_dns_label "--region" "${REGION}"
+  validate_service_attachment_uri "${SERVICE_ATTACHMENT}"
+  reject_multiline "--network" "${NETWORK}"
+  reject_multiline "--subnet" "${SUBNET}"
+  validate_gce_name "--endpoint-name" "${ENDPOINT_NAME}"
+  [[ -n "${ADDRESS_NAME}" ]] || ADDRESS_NAME="${ENDPOINT_NAME}-ip"
+  validate_gce_name "--address-name" "${ADDRESS_NAME}"
+
+  local -a addr_describe_cmd=(gcloud compute addresses describe "${ADDRESS_NAME}" "--project=${CONSUMER_PROJECT}" "--region=${REGION}" "--format=value[separator=|](purpose,subnetwork)")
+  local -a addr_create_cmd=(gcloud compute addresses create "${ADDRESS_NAME}" "--project=${CONSUMER_PROJECT}" "--region=${REGION}" "--subnet=${SUBNET}" "--purpose=GCE_ENDPOINT")
+  local -a fwd_describe_cmd=(gcloud compute forwarding-rules describe "${ENDPOINT_NAME}" "--project=${CONSUMER_PROJECT}" "--region=${REGION}" "--format=value[separator=|](target,allowPscGlobalAccess,network)")
+  # PSC endpoints require omitting --load-balancing-scheme.
+  local -a fwd_create_cmd=(gcloud compute forwarding-rules create "${ENDPOINT_NAME}" "--project=${CONSUMER_PROJECT}" "--region=${REGION}" "--network=${NETWORK}" "--address=${ADDRESS_NAME}" "--target-service-attachment=${SERVICE_ATTACHMENT}")
+  if [[ "${GLOBAL_ACCESS}" -eq 1 ]]; then
+    fwd_create_cmd+=("--allow-psc-global-access")
+  fi
+  local -a fwd_status_cmd=(gcloud compute forwarding-rules describe "${ENDPOINT_NAME}" "--project=${CONSUMER_PROJECT}" "--region=${REGION}" "--format=value[separator=|](IPAddress,pscConnectionStatus)")
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    info "# Step 1: Reserve internal static IP for PSC endpoint"
+    print_dry_run "${addr_describe_cmd[@]}"
+    info "# If missing:"
+    print_dry_run "${addr_create_cmd[@]}"
+    info ""
+    info "# Step 2: Create PSC endpoint forwarding rule"
+    print_dry_run "${fwd_describe_cmd[@]}"
+    info "# If missing:"
+    print_dry_run "${fwd_create_cmd[@]}"
+    info ""
+    info "# Step 3: Inspect endpoint IP and PSC connection status"
+    print_dry_run "${fwd_status_cmd[@]}"
+    info ""
+    info "# Example client endpoint once ACCEPTED:"
+    info "  VXPU_SERVER=<endpoint-ip>:50051"
+    return 0
+  fi
+
+  require_tool gcloud
+
+  if run_optional_lookup "${addr_describe_cmd[@]}"; then
+    local existing_purpose existing_subnet
+    IFS='|' read -r existing_purpose existing_subnet <<< "${LOOKUP_STDOUT}"
+    if [[ "${existing_purpose}" != "GCE_ENDPOINT" ]]; then
+      die "address ${ADDRESS_NAME} exists in ${CONSUMER_PROJECT}/${REGION} with purpose '${existing_purpose}', expected GCE_ENDPOINT"
+    fi
+    if ! gce_resource_matches "${existing_subnet}" "${SUBNET}"; then
+      die "address ${ADDRESS_NAME} exists in ${CONSUMER_PROJECT}/${REGION} in subnet '${existing_subnet}', expected '${SUBNET}'"
+    fi
+    info "Reserved IP ${ADDRESS_NAME} already exists in ${CONSUMER_PROJECT}/${REGION}."
+  else
+    info "Reserving internal IP ${ADDRESS_NAME} in subnet ${SUBNET} (${CONSUMER_PROJECT}/${REGION})..."
+    "${addr_create_cmd[@]}"
+  fi
+
+  if run_optional_lookup "${fwd_describe_cmd[@]}"; then
+    local existing_target existing_global existing_network want_global="false"
+    IFS='|' read -r existing_target existing_global existing_network <<< "${LOOKUP_STDOUT}"
+    if [[ "${GLOBAL_ACCESS}" -eq 1 ]]; then
+      want_global="true"
+    fi
+    existing_global="$(normalize_bool "${existing_global}")"
+    if ! gce_resource_matches "${existing_target}" "${SERVICE_ATTACHMENT}"; then
+      die "forwarding rule ${ENDPOINT_NAME} exists in ${CONSUMER_PROJECT}/${REGION} targeting '${existing_target}', expected '${SERVICE_ATTACHMENT}'"
+    fi
+    if [[ "${existing_global}" != "${want_global}" ]]; then
+      die "forwarding rule ${ENDPOINT_NAME} exists in ${CONSUMER_PROJECT}/${REGION} with allowPscGlobalAccess=${existing_global}, expected ${want_global}"
+    fi
+    if ! gce_resource_matches "${existing_network}" "${NETWORK}"; then
+      die "forwarding rule ${ENDPOINT_NAME} exists in ${CONSUMER_PROJECT}/${REGION} on network '${existing_network}', expected '${NETWORK}'"
+    fi
+    info "PSC forwarding rule ${ENDPOINT_NAME} already exists in ${CONSUMER_PROJECT}/${REGION}."
+  else
+    info "Creating PSC forwarding rule ${ENDPOINT_NAME} in ${CONSUMER_PROJECT}/${REGION}..."
+    "${fwd_create_cmd[@]}"
+  fi
+
+  local status_line endpoint_ip psc_status
+  status_line="$("${fwd_status_cmd[@]}")"
+  IFS='|' read -r endpoint_ip psc_status <<< "${status_line}"
+
+  info ""
+  info "Bound PSC endpoint '${ENDPOINT_NAME}':"
+  info "  Endpoint IP:         ${endpoint_ip}"
+  info "  pscConnectionStatus: ${psc_status}"
+  if [[ "${psc_status}" != "ACCEPTED" ]]; then
+    info "  Note: Connection is '${psc_status}'. Ensure ${CONSUMER_PROJECT} is listed in the producer ServiceAttachment consumerAllowList (or use ACCEPT_AUTOMATIC)."
+  fi
+  info ""
+  info "Client endpoint (from the consumer VPC):"
+  info "  export VXPU_SERVER=${endpoint_ip}:50051"
+}
+
+cmd_status() {
+  parse_flags status "$@"
+  if [[ -z "${PRODUCER_PROJECT}" && -z "${CONSUMER_PROJECT}" ]]; then
+    die "specify --producer-project and/or --consumer-project"
+  fi
+  if [[ -n "${PRODUCER_PROJECT}" ]]; then
+    validate_project_id "--producer-project" "${PRODUCER_PROJECT}"
+    validate_dns_label "--namespace" "${NAMESPACE}"
+    validate_dns_label "--service-name" "${SERVICE_NAME}"
+    validate_dns_label "--attachment-name" "${ATTACHMENT_NAME}"
+  fi
+  if [[ -n "${CONSUMER_PROJECT}" ]]; then
+    validate_project_id "--consumer-project" "${CONSUMER_PROJECT}"
+    [[ -n "${REGION}" ]] || die "--region is required when --consumer-project is specified"
+    validate_dns_label "--region" "${REGION}"
+    validate_gce_name "--endpoint-name" "${ENDPOINT_NAME}"
+  fi
+
+  if [[ -n "${PRODUCER_PROJECT}" ]]; then
+    build_kubectl_cmd
+    local -a svc_cmd=("${KUBECTL_CMD[@]}" -n "${NAMESPACE}" get service "${SERVICE_NAME}" "-o=jsonpath={.status.loadBalancer.ingress[0].ip}")
+    local -a sa_url_cmd=("${KUBECTL_CMD[@]}" -n "${NAMESPACE}" get serviceattachment "${ATTACHMENT_NAME}" "-o=jsonpath={.status.serviceAttachmentURL}")
+    local -a sa_endpoints_cmd=("${KUBECTL_CMD[@]}" -n "${NAMESPACE}" get serviceattachment "${ATTACHMENT_NAME}" '-o=jsonpath={range .status.consumerForwardingRules[*]}{.forwardingRuleURL}{"|"}{.status}{"\n"}{end}')
+
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      info "# Producer status (${PRODUCER_PROJECT})"
+      print_dry_run "${svc_cmd[@]}"
+      print_dry_run "${sa_url_cmd[@]}"
+      print_dry_run "${sa_endpoints_cmd[@]}"
+    else
+      require_tool kubectl
+      local ilb_status="<not found>" sa_status="<not found>" sa_endpoints=""
+      if run_optional_lookup "${svc_cmd[@]}"; then
+        ilb_status="${LOOKUP_STDOUT:-<pending>}"
+      fi
+      if run_optional_lookup "${sa_url_cmd[@]}"; then
+        sa_status="<pending>"
+        if [[ -n "${LOOKUP_STDOUT}" ]]; then
+          sa_status="$(normalize_gce_url "${LOOKUP_STDOUT}")"
+        fi
+        if run_optional_lookup "${sa_endpoints_cmd[@]}"; then
+          sa_endpoints="${LOOKUP_STDOUT}"
+        fi
+      fi
+
+      info "Producer (${PRODUCER_PROJECT}, namespace=${NAMESPACE}):"
+      info "  Service (${SERVICE_NAME}) ILB IP: ${ilb_status}"
+      info "  ServiceAttachment (${ATTACHMENT_NAME}): ${sa_status}"
+      if [[ -n "${sa_endpoints}" ]]; then
+        info "  Connected endpoints:"
+        local ep_url ep_status
+        while IFS='|' read -r ep_url ep_status; do
+          if [[ -n "${ep_url}" ]]; then
+            info "    - ${ep_url} (${ep_status})"
+          fi
+        done <<< "${sa_endpoints}"
+      else
+        info "  Connected endpoints: none"
+      fi
+    fi
+  fi
+
+  if [[ -n "${CONSUMER_PROJECT}" ]]; then
+    local -a consumer_cmd=(gcloud compute forwarding-rules describe "${ENDPOINT_NAME}" "--project=${CONSUMER_PROJECT}" "--region=${REGION}" "--format=value[separator=|](IPAddress,pscConnectionStatus,allowPscGlobalAccess,target)")
+    if [[ -n "${PRODUCER_PROJECT}" ]]; then
+      info ""
+    fi
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      info "# Consumer status (${CONSUMER_PROJECT}/${REGION})"
+      print_dry_run "${consumer_cmd[@]}"
+    else
+      require_tool gcloud
+      info "Consumer (${CONSUMER_PROJECT}/${REGION}):"
+      if run_optional_lookup "${consumer_cmd[@]}"; then
+        local c_ip c_status c_global c_target
+        IFS='|' read -r c_ip c_status c_global c_target <<< "${LOOKUP_STDOUT}"
+        info "  Endpoint (${ENDPOINT_NAME}) IP: ${c_ip}"
+        info "  pscConnectionStatus: ${c_status}"
+        info "  Global access:       $(normalize_bool "${c_global}")"
+        info "  Target attachment:   $(normalize_gce_url "${c_target}")"
+        info "  VXPU_SERVER:         ${c_ip}:50051"
+      else
+        info "  Endpoint (${ENDPOINT_NAME}): <not found>"
+      fi
+    fi
+  fi
+}
+
+cmd_cleanup() {
+  parse_flags cleanup "$@"
+  if [[ -z "${PRODUCER_PROJECT}" && -z "${CONSUMER_PROJECT}" ]]; then
+    die "specify --consumer-project and/or --producer-project"
+  fi
+  if [[ -n "${PRODUCER_PROJECT}" ]]; then
+    validate_project_id "--producer-project" "${PRODUCER_PROJECT}"
+    validate_dns_label "--namespace" "${NAMESPACE}"
+    validate_dns_label "--service-name" "${SERVICE_NAME}"
+    validate_dns_label "--attachment-name" "${ATTACHMENT_NAME}"
+    validate_gce_name "--nat-subnet" "${NAT_SUBNET}"
+  fi
+  if [[ -n "${CONSUMER_PROJECT}" ]]; then
+    validate_project_id "--consumer-project" "${CONSUMER_PROJECT}"
+    [[ -n "${REGION}" ]] || die "--region is required when --consumer-project is specified"
+    validate_dns_label "--region" "${REGION}"
+    validate_gce_name "--endpoint-name" "${ENDPOINT_NAME}"
+    [[ -n "${ADDRESS_NAME}" ]] || ADDRESS_NAME="${ENDPOINT_NAME}-ip"
+    validate_gce_name "--address-name" "${ADDRESS_NAME}"
+  fi
+  if [[ "${DELETE_NAT_SUBNET}" -eq 1 ]]; then
+    [[ -n "${PRODUCER_PROJECT}" ]] || die "--producer-project is required when --delete-nat-subnet is specified"
+    [[ -n "${REGION}" ]] || die "--region is required when --delete-nat-subnet is specified"
+    validate_dns_label "--region" "${REGION}"
+  fi
+
+  # Delete consumer resources before producer resources so the ServiceAttachment
+  # has no attached consumer forwarding rules when it is removed.
+  if [[ -n "${CONSUMER_PROJECT}" ]]; then
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      info "# Consumer cleanup (${CONSUMER_PROJECT}/${REGION})"
+    else
+      require_tool gcloud
+    fi
+    delete_gcloud_resource "PSC forwarding rule" "${CONSUMER_PROJECT}" "${REGION}" "${ENDPOINT_NAME}" forwarding-rules
+    delete_gcloud_resource "Reserved IP" "${CONSUMER_PROJECT}" "${REGION}" "${ADDRESS_NAME}" addresses
+  fi
+
+  if [[ -n "${PRODUCER_PROJECT}" ]]; then
+    build_kubectl_cmd
+    local -a sa_delete_cmd=("${KUBECTL_CMD[@]}" -n "${NAMESPACE}" delete serviceattachment "${ATTACHMENT_NAME}" "--ignore-not-found=true")
+    local -a svc_delete_cmd=("${KUBECTL_CMD[@]}" -n "${NAMESPACE}" delete service "${SERVICE_NAME}" "--ignore-not-found=true")
+
+    if [[ -n "${CONSUMER_PROJECT}" ]]; then
+      info ""
+    fi
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      info "# Producer cleanup (${PRODUCER_PROJECT}, namespace=${NAMESPACE})"
+      print_dry_run "${sa_delete_cmd[@]}"
+      print_dry_run "${svc_delete_cmd[@]}"
+    else
+      require_tool kubectl
+      info "Deleting ServiceAttachment '${ATTACHMENT_NAME}' in namespace '${NAMESPACE}'..."
+      "${sa_delete_cmd[@]}"
+      info "Deleting internal LoadBalancer Service '${SERVICE_NAME}' in namespace '${NAMESPACE}'..."
+      "${svc_delete_cmd[@]}"
+    fi
+
+    if [[ "${DELETE_NAT_SUBNET}" -eq 1 ]]; then
+      if [[ "${DRY_RUN}" -eq 0 ]]; then
+        require_tool gcloud
+      fi
+      delete_gcloud_resource "NAT subnet" "${PRODUCER_PROJECT}" "${REGION}" "${NAT_SUBNET}" networks subnets
+    else
+      info "# Leaving NAT subnet '${NAT_SUBNET}' intact (pass --delete-nat-subnet to remove it)."
+    fi
+  fi
+}
+
+main() {
+  [[ $# -gt 0 ]] || { usage main; exit 1; }
+  local subcmd="$1"
+  shift
+  case "${subcmd}" in
+    -h|--help) usage main ;;
+    help)      usage "${1:-main}" ;;
+    publish)   cmd_publish "$@" ;;
+    bind)      cmd_bind "$@" ;;
+    status)    cmd_status "$@" ;;
+    cleanup)   cmd_cleanup "$@" ;;
+    *)         die "unknown subcommand '${subcmd}' (run '${SCRIPT_NAME} --help' for usage)" ;;
+  esac
+}
+
+main "$@"

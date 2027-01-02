@@ -752,6 +752,10 @@ with the matching `--context`, `-n`, target, and port. If the Service
 does not exist, both fall back to a Pod of the same name. Neither
 creates or recreates the router pod.
 
+To reach `vxpu-router` from workloads in another GCP project without public IPs
+or VPC peering, publish and bind it over Private Service Connect using
+`dev/tasks/psc-expose`; see [docs/psc-expose.md](docs/psc-expose.md).
+
 ## Verified behavior
 
 - Executor logits are bitwise-identical to `from_pretrained` for the
