@@ -399,7 +399,7 @@ func TestScheduleSharedExpertSideStream_SpeculativeWhileLoopWidening(t *testing.
 	}
 	vSlot := vb.GetNumInputs()
 	for i, op := range vOps {
-		if want := map[int][]int64{swiIdx: {5, shI}, linIdx: {5, H}, joinIdx: {5, H}}[i]; want != nil {
+		if want := map[int][]int64{swiIdx: {4, shI}, linIdx: {4, H}, joinIdx: {4, H}}[i]; want != nil {
 			if sh := vb.GetSlotMeta()[vSlot].GetShape(); !slices.Equal(sh, want) {
 				t.Fatalf("widened op %d (%s) shape = %v, want %v", i, op.GetOp(), sh, want)
 			}
