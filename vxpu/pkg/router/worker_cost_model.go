@@ -29,6 +29,7 @@ const (
 	defaultCostAllReduceUs   = 12.0
 	defaultCostAllGatherUs   = 15.0
 	defaultCostOverlapCredit = 3.0
+	defaultCostPrefetchUs    = -1.5
 	minCostHBMGBps           = 10.0
 	maxCostHBMGBps           = 20000.0
 	minCostKernelGapUs       = 0.1
@@ -37,6 +38,8 @@ const (
 	maxCostCollectiveUs      = 2000.0
 	minCostOverlapCreditUs   = 0.0
 	maxCostOverlapCreditUs   = 500.0
+	minCostPrefetchUs        = -500.0
+	maxCostPrefetchUs        = 500.0
 	costModelLearnRate       = 0.35
 	costModelMaxRelativeStep = 0.35
 )
@@ -53,8 +56,12 @@ type CostFeatures struct {
 	AllReduceCount int
 	// AllGatherCount is the number of tensor-parallel all-gather ops across the graph.
 	AllGatherCount int
-	// OverlapCount is the number of side-stream overlapped ops and weight prefetches.
+	// OverlapCount is the number of side-stream overlapped compute ops across the graph.
 	OverlapCount int
+	// PrefetchCount is the number of tensor-parallel all-reduce ops with L2 weight prefetches.
+	PrefetchCount int
+	// PrefetchBytes is the total prefetched weight traffic in bytes across all L2 weight prefetches.
+	PrefetchBytes int64
 }
 
 // CostModelParams holds calibrated hardware latency parameters for a LatencyCostModel.
@@ -67,8 +74,11 @@ type CostModelParams struct {
 	AllReduceUs float64
 	// AllGatherUs is the calibrated latency per tensor-parallel all-gather in microseconds.
 	AllGatherUs float64
-	// OverlapCreditUs is the calibrated latency credit per overlapped op or prefetch in microseconds.
+	// OverlapCreditUs is the calibrated latency credit per side-stream overlapped compute op in microseconds.
 	OverlapCreditUs float64
+	// PrefetchCostUs is the calibrated latency delta per L2-prefetching all-reduce op in microseconds.
+	// Negative values model a net L2 hit speedup, and positive values model a net stall.
+	PrefetchCostUs float64
 }
 
 // CostModelStats reports the calibrated parameters and running prediction error of a LatencyCostModel.
@@ -116,6 +126,7 @@ func DefaultCostModelParams(hw RooflineHardware) CostModelParams {
 		AllReduceUs:      defaultCostAllReduceUs,
 		AllGatherUs:      defaultCostAllGatherUs,
 		OverlapCreditUs:  defaultCostOverlapCredit,
+		PrefetchCostUs:   defaultCostPrefetchUs,
 	})
 }
 
@@ -142,11 +153,11 @@ func extractCostFeaturesWithRoofline(req *pb.DefineFunctionRequest, r FunctionRo
 		return CostFeatures{}
 	}
 	out := CostFeatures{HBMBytes: r.HBMBytes, ComputeTimeUs: r.ComputeTimeMs * 1000}
-	walkCostOpCounts(req.GetOps(), 0, &out)
+	walkCostOpCounts(req.GetOps(), req.GetSlotMeta(), 0, &out)
 	return out
 }
 
-func walkCostOpCounts(ops []*pb.FunctionOp, depth int, out *CostFeatures) {
+func walkCostOpCounts(ops []*pb.FunctionOp, slotMeta []*pb.SlotMeta, depth int, out *CostFeatures) {
 	if depth > maxSubgraphDepth {
 		return
 	}
@@ -157,12 +168,14 @@ func walkCostOpCounts(ops []*pb.FunctionOp, depth int, out *CostFeatures) {
 		if wl := op.GetWhileLoop(); wl != nil {
 			if body := wl.GetBody(); body != nil {
 				var sub CostFeatures
-				walkCostOpCounts(body.GetOps(), depth+1, &sub)
+				walkCostOpCounts(body.GetOps(), body.GetSlotMeta(), depth+1, &sub)
 				iters := max(int64(wl.GetFixedIterations()), 1)
 				out.KernelCount = satAddCount(out.KernelCount, sub.KernelCount, iters)
 				out.AllReduceCount = satAddCount(out.AllReduceCount, sub.AllReduceCount, iters)
 				out.AllGatherCount = satAddCount(out.AllGatherCount, sub.AllGatherCount, iters)
 				out.OverlapCount = satAddCount(out.OverlapCount, sub.OverlapCount, iters)
+				out.PrefetchCount = satAddCount(out.PrefetchCount, sub.PrefetchCount, iters)
+				out.PrefetchBytes = satAddInt64(out.PrefetchBytes, satMulInt64(sub.PrefetchBytes, iters))
 			}
 			continue
 		}
@@ -176,44 +189,81 @@ func walkCostOpCounts(ops []*pb.FunctionOp, depth int, out *CostFeatures) {
 		case TPAllGatherOp:
 			out.AllGatherCount = satAddCount(out.AllGatherCount, 1, 1)
 		}
-		out.OverlapCount = satAddCount(out.OverlapCount, opOverlapCount(op), 1)
+		if opHasSideStreamOverlap(op) {
+			out.OverlapCount = satAddCount(out.OverlapCount, 1, 1)
+		}
+		if hasPrefetch, prefetchBytes := opPrefetch(op, slotMeta); hasPrefetch {
+			out.PrefetchCount = satAddCount(out.PrefetchCount, 1, 1)
+			out.PrefetchBytes = satAddInt64(out.PrefetchBytes, prefetchBytes)
+		}
 	}
 }
 
-func opOverlapCount(op *pb.FunctionOp) int {
-	var side, w0, w1 bool
+func opHasSideStreamOverlap(op *pb.FunctionOp) bool {
 	for _, kw := range op.GetKwargs() {
-		switch kw.GetName() {
-		case "side_stream":
-			v, ok := argBool(kw.GetValue())
-			side = side || (ok && v)
-		case "prefetch_w0":
-			w0 = w0 || !isNoneArg(kw.GetValue())
-		case "prefetch_w1":
-			w1 = w1 || !isNoneArg(kw.GetValue())
+		if kw.GetName() == "side_stream" {
+			if v, ok := argBool(kw.GetValue()); ok && v {
+				return true
+			}
 		}
 	}
 	args := op.GetArgs()
 	boolAt := func(i int) bool { v, ok := argBool(args[i]); return ok && v }
 	switch op.GetOp() {
 	case hcMixesWorkerOp, fp8BlockLinearSwiGLUWorkerOp:
-		side = side || (len(args) > 7 && boolAt(7))
+		return len(args) > 7 && boolAt(7)
 	case fp8BlockLinearWorkerOp:
-		side = side || (len(args) > 6 && boolAt(6))
-	case TPAllReduceSumOp:
-		w0 = w0 || (len(args) > 1 && !isNoneArg(args[1]))
-		w1 = w1 || (len(args) > 2 && !isNoneArg(args[2]))
-	case tpAllReduceHCPostPreRMSNormWorkerOp:
-		w0 = w0 || (len(args) > 8 && !isNoneArg(args[8]))
-		w1 = w1 || (len(args) > 9 && !isNoneArg(args[9]))
+		return len(args) > 6 && boolAt(6)
+	default:
+		return false
 	}
-	n := 0
-	for _, on := range [3]bool{side, w0, w1} {
-		if on {
-			n++
+}
+
+func opPrefetch(op *pb.FunctionOp, slotMeta []*pb.SlotMeta) (bool, int64) {
+	var w0, w1 *pb.OpArg
+	args := op.GetArgs()
+	switch op.GetOp() {
+	case TPAllReduceSumOp:
+		if len(args) > 1 && !isNoneArg(args[1]) {
+			w0 = args[1]
+		}
+		if len(args) > 2 && !isNoneArg(args[2]) {
+			w1 = args[2]
+		}
+	case tpAllReduceHCPostPreRMSNormWorkerOp:
+		if len(args) > 8 && !isNoneArg(args[8]) {
+			w0 = args[8]
+		}
+		if len(args) > 9 && !isNoneArg(args[9]) {
+			w1 = args[9]
+		}
+	default:
+		return false, 0
+	}
+	for _, kw := range op.GetKwargs() {
+		switch kw.GetName() {
+		case "prefetch_w0":
+			if !isNoneArg(kw.GetValue()) {
+				w0 = kw.GetValue()
+			}
+		case "prefetch_w1":
+			if !isNoneArg(kw.GetValue()) {
+				w1 = kw.GetValue()
+			}
 		}
 	}
-	return n
+	if w0 == nil && w1 == nil {
+		return false, 0
+	}
+	var total int64
+	for _, arg := range [2]*pb.OpArg{w0, w1} {
+		if slot, ok := argSlot(arg); ok {
+			if nbytes, okB := slotMetaBytes(slotMetaAt(slotMeta, slot)); okB && nbytes > 0 {
+				total = satAddInt64(total, nbytes)
+			}
+		}
+	}
+	return true, total
 }
 
 // Predict estimates per-step execution latency in microseconds for features.
@@ -250,11 +300,17 @@ func (m *LatencyCostModel) Observe(features CostFeatures, measuredUs float64) {
 		}
 	}
 	sOverlap := max(p.OverlapCreditUs, 1.0)
+	sPrefetch := max(math.Abs(p.PrefetchCostUs), p.AllReduceUs)
 	cKernel := float64(max(features.KernelCount, 0)) * p.KernelGapUs
 	cAR := float64(max(features.AllReduceCount, 0)) * p.AllReduceUs
 	cAG := float64(max(features.AllGatherCount, 0)) * p.AllGatherUs
 	cOverlap := -float64(max(features.OverlapCount, 0)) * sOverlap
-	denom := cMem*cMem + cKernel*cKernel + cAR*cAR + cAG*cAG + cOverlap*cOverlap
+	cPrefetch := float64(max(features.PrefetchCount, 0)) * sPrefetch
+	if overflow, transferUs := prefetchOverflow(features, p); overflow > 0 {
+		cMem += transferUs
+		cAR -= float64(features.PrefetchCount) * p.AllReduceUs
+	}
+	denom := cMem*cMem + cKernel*cKernel + cAR*cAR + cAG*cAG + cOverlap*cOverlap + cPrefetch*cPrefetch
 	if denom <= 1e-12 || math.IsNaN(denom) || math.IsInf(denom, 0) {
 		return
 	}
@@ -277,6 +333,7 @@ func (m *LatencyCostModel) Observe(features CostFeatures, measuredUs float64) {
 	p.AllReduceUs += p.AllReduceUs * rel(cAR)
 	p.AllGatherUs += p.AllGatherUs * rel(cAG)
 	p.OverlapCreditUs += sOverlap * rel(cOverlap)
+	p.PrefetchCostUs += sPrefetch * rel(cPrefetch)
 	m.params = clampCostModelParams(p)
 }
 
@@ -341,6 +398,18 @@ func (c *CostModelCalibrator) Stats(hardwareKey string) (CostModelStats, bool) {
 	return model.Stats(), true
 }
 
+func prefetchOverflow(f CostFeatures, p CostModelParams) (overflowUs, transferUs float64) {
+	if f.PrefetchCount <= 0 || f.PrefetchBytes <= 0 || p.EffectiveHBMGBps <= 0 {
+		return 0, 0
+	}
+	transferUs = float64(f.PrefetchBytes) / (p.EffectiveHBMGBps * 1e3)
+	windowUs := float64(f.PrefetchCount) * p.AllReduceUs
+	if transferUs <= windowUs {
+		return 0, transferUs
+	}
+	return transferUs - windowUs, transferUs
+}
+
 func predictLatencyUs(f CostFeatures, p CostModelParams) float64 {
 	var memUs, computeUs float64
 	if f.HBMBytes > 0 && p.EffectiveHBMGBps > 0 {
@@ -350,10 +419,13 @@ func predictLatencyUs(f CostFeatures, p CostModelParams) float64 {
 		computeUs = f.ComputeTimeUs
 	}
 	baseUs := max(memUs, computeUs)
+	overflowUs, _ := prefetchOverflow(f, p)
 	overheadUs := float64(max(f.KernelCount, 0))*p.KernelGapUs +
 		float64(max(f.AllReduceCount, 0))*p.AllReduceUs +
 		float64(max(f.AllGatherCount, 0))*p.AllGatherUs -
-		float64(max(f.OverlapCount, 0))*p.OverlapCreditUs
+		float64(max(f.OverlapCount, 0))*p.OverlapCreditUs +
+		float64(max(f.PrefetchCount, 0))*p.PrefetchCostUs +
+		overflowUs
 	return max(baseUs+overheadUs, baseUs*0.5, 0)
 }
 
@@ -363,6 +435,7 @@ func clampCostModelParams(p CostModelParams) CostModelParams {
 	p.AllReduceUs = clampFloat(p.AllReduceUs, minCostCollectiveUs, maxCostCollectiveUs)
 	p.AllGatherUs = clampFloat(p.AllGatherUs, minCostCollectiveUs, maxCostCollectiveUs)
 	p.OverlapCreditUs = clampFloat(p.OverlapCreditUs, minCostOverlapCreditUs, maxCostOverlapCreditUs)
+	p.PrefetchCostUs = clampFloat(p.PrefetchCostUs, minCostPrefetchUs, maxCostPrefetchUs)
 	return p
 }
 
