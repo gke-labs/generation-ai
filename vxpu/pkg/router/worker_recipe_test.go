@@ -131,6 +131,66 @@ func TestOptimizationRecipe_CustomOrderAndFailClosed(t *testing.T) {
 	}
 }
 
+func TestOptimizationRecipe_ExportAndParseUntrustedJSON(t *testing.T) {
+	emptyStore := NewOptimizationRecipeStore()
+	emptyData, err := emptyStore.ExportJSON()
+	if err != nil || string(emptyData) != "[]\n" {
+		t.Fatalf("empty ExportJSON = (%q, %v), want (%q, nil)", string(emptyData), err, "[]\n")
+	}
+	if got, err := ParseUntrustedRecipesJSON(emptyData); err != nil || len(got) != 0 {
+		t.Fatalf("ParseUntrustedRecipesJSON(empty) = (%+v, %v), want empty", got, err)
+	}
+
+	req := testRecipeReq(101, 102)
+	fp := functionGraphSignature(req)
+	store := NewOptimizationRecipeStore()
+	orig := OptimizationRecipe{
+		GraphFingerprint: fp,
+		Device:           "cuda",
+		Steps: []OptimizationStep{
+			{Rule: fusedAddRMSNormRuleName, Enabled: true},
+			{Rule: horizontalMMRuleName, Enabled: false, Params: map[string]string{"note": "disabled"}},
+		},
+		TokensPerSec:  120.5,
+		MicrosPerStep: 8300,
+	}
+	if err := store.Put(orig); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	exported, err := store.ExportJSON()
+	if err != nil {
+		t.Fatalf("ExportJSON: %v", err)
+	}
+	imported, err := ParseUntrustedRecipesJSON(exported)
+	if err != nil {
+		t.Fatalf("ParseUntrustedRecipesJSON: %v", err)
+	}
+	want := orig
+	want.TokensPerSec, want.MicrosPerStep = 0, 0
+	if len(imported) != 1 || !reflect.DeepEqual(imported[0], want) {
+		t.Fatalf("imported = %+v, want [%+v]", imported, want)
+	}
+	if stored, ok := store.Get(fp, "cuda"); !ok || !reflect.DeepEqual(stored, orig) {
+		t.Fatalf("store mutated after export/import: got (%v, %+v)", ok, stored)
+	}
+
+	portable, err := ParseUntrustedRecipesJSON([]byte(`[{"graph_fingerprint":" ","device":" CUDA:1 ","steps":[{"rule":" fused_add_rmsnorm ","enabled":true}],"tokens_per_sec":99999,"micros_per_step":0.1}]`))
+	if err != nil || len(portable) != 1 || portable[0].GraphFingerprint != "" || portable[0].Device != "cuda" ||
+		portable[0].Steps[0].Rule != fusedAddRMSNormRuleName || portable[0].TokensPerSec != 0 || portable[0].MicrosPerStep != 0 {
+		t.Fatalf("portable ParseUntrustedRecipesJSON = (%+v, %v)", portable, err)
+	}
+
+	for _, bad := range []string{
+		`[{"graph_fingerprint":"abc","device":"cuda","steps":[],"extra":1}]`,
+		`[] {}`,
+		`{}`,
+	} {
+		if _, err := ParseUntrustedRecipesJSON([]byte(bad)); err == nil {
+			t.Fatalf("ParseUntrustedRecipesJSON(%s) succeeded, want error", bad)
+		}
+	}
+}
+
 func TestDefineFunction_OptimizationRecipeStore(t *testing.T) {
 	ctx := t.Context()
 	srv, worker, client, sid := newTestPlanFeedbackRouter(t)

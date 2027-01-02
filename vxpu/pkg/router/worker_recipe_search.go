@@ -53,6 +53,9 @@ type OptimizationRecipeSearchConfig struct {
 	Hardware RooflineHardware
 	// HardwareKey selects the model entry in Calibrator and defaults to the normalized target device when empty.
 	HardwareKey string
+	// SeedRecipes lists untrusted candidate recipes to verify and evaluate in the starting search pool.
+	// Search skips incompatible or invalid seeds, ignores their claimed metrics, and checks every valid seed with ApplyOptimizationRecipe, Validator, and the evaluator.
+	SeedRecipes []OptimizationRecipe
 }
 
 type recipeCandidate struct {
@@ -105,6 +108,8 @@ type recipeSearchRunner struct {
 // subsets and orderings for req on device, verifies each candidate with
 // ApplyOptimizationRecipe and optional numerical validation, evaluates unique
 // rewritten graphs via eval, and returns the best measured OptimizationRecipe.
+// When SeedRecipes is non-empty, it verifies compatible seeds and includes
+// them in the starting candidate pool while ignoring claimed metrics.
 // When CostModel or Calibrator is configured, it ranks valid rewritten
 // candidates by predicted latency, evaluates the lowest predicted-latency
 // candidate at each step, and calls Observe after every valid measurement to
@@ -162,18 +167,20 @@ func SearchOptimizationRecipe(req *pb.DefineFunctionRequest, device string, cfg 
 	return runner.best, nil
 }
 
-func (r *recipeSearchRunner) buildCandidate(steps []OptimizationStep) (recipeCandidate, []*pb.FunctionRewriteRuleInfo, bool) {
+func (r *recipeSearchRunner) buildCandidate(steps []OptimizationStep, recordErr bool) (recipeCandidate, []*pb.FunctionRewriteRuleInfo, bool) {
 	key := enabledRulesKey(steps)
 	if _, dup := r.seenSteps[key]; dup {
 		return recipeCandidate{}, nil, false
 	}
-	r.seenSteps[key] = struct{}{}
-	cand := OptimizationRecipe{GraphFingerprint: r.fp, Device: r.normDev, Steps: slices.Clone(steps)}
+	cand := OptimizationRecipe{GraphFingerprint: r.fp, Device: r.normDev, Steps: cloneOptimizationSteps(steps)}
 	rewritten, summary, err := ApplyOptimizationRecipe(r.req, r.normDev, cand)
 	if err != nil {
-		r.lastErr = err
+		if recordErr {
+			r.lastErr = err
+		}
 		return recipeCandidate{}, nil, false
 	}
+	r.seenSteps[key] = struct{}{}
 	graphFP := functionGraphSignature(rewritten)
 	if _, dup := r.seenGraphs[graphFP]; dup {
 		return recipeCandidate{}, summary, false
@@ -184,6 +191,20 @@ func (r *recipeSearchRunner) buildCandidate(steps []OptimizationStep) (recipeCan
 		features = ExtractCostFeatures(rewritten, r.hw)
 	}
 	return recipeCandidate{recipe: cand, rewritten: rewritten, graphFP: graphFP, features: features}, summary, true
+}
+
+func (r *recipeSearchRunner) buildSeedCandidate(seed OptimizationRecipe) (recipeCandidate, []*pb.FunctionRewriteRuleInfo, bool) {
+	if seedDev := normalizeRecipeDevice(seed.Device); seedDev != "" && seedDev != r.normDev {
+		return recipeCandidate{}, nil, false
+	}
+	if seedFP := strings.TrimSpace(seed.GraphFingerprint); seedFP != "" && seedFP != r.fp {
+		return recipeCandidate{}, nil, false
+	}
+	steps := cloneOptimizationSteps(seed.Steps)
+	for i := range steps {
+		steps[i].Rule = strings.TrimSpace(steps[i].Rule)
+	}
+	return r.buildCandidate(steps, false)
 }
 
 func (r *recipeSearchRunner) evaluateCandidate(cand recipeCandidate) {
@@ -213,21 +234,30 @@ func (r *recipeSearchRunner) evaluateCandidate(cand recipeCandidate) {
 func (r *recipeSearchRunner) runGuided(baseSteps []OptimizationStep) {
 	var pool []recipeCandidate
 	addPool := func(steps []OptimizationStep) []*pb.FunctionRewriteRuleInfo {
-		cand, summary, ok := r.buildCandidate(steps)
+		cand, summary, ok := r.buildCandidate(steps, true)
 		if ok {
 			pool = append(pool, cand)
 		}
 		return summary
 	}
 	baseSummary := addPool(baseSteps)
+	fired := firedRuleSet(baseSummary)
+	for _, seed := range r.cfg.SeedRecipes {
+		if cand, summary, ok := r.buildSeedCandidate(seed); ok {
+			pool = append(pool, cand)
+			for rule := range firedRuleSet(summary) {
+				fired[rule] = struct{}{}
+			}
+		}
+	}
 	if len(baseSteps) > 0 {
 		for _, steps := range structuredRecipeCandidates(baseSteps, baseSummary) {
 			addPool(steps)
 		}
-		fired := firedRuleSet(baseSummary)
 		for attempt, maxAttempts := 0, max(r.maxTrials*4, 32); attempt < maxAttempts; attempt++ {
 			if attempt%2 == 0 && len(fired) > 0 && len(pool) > 0 {
-				addPool(sampleFiredSteps(r.rng, pool[r.rng.IntN(len(pool))].recipe.Steps, fired))
+				anchor := completeAnchorSteps(pool[r.rng.IntN(len(pool))].recipe.Steps, baseSteps)
+				addPool(sampleFiredSteps(r.rng, anchor, fired))
 			} else {
 				addPool(sampleRecipeSteps(r.rng, baseSteps, baseSteps, attempt%2 == 0))
 			}
@@ -246,13 +276,21 @@ func (r *recipeSearchRunner) runUnguided(baseSteps []OptimizationStep) {
 		if r.trials >= r.maxTrials {
 			return nil
 		}
-		cand, summary, ok := r.buildCandidate(steps)
+		cand, summary, ok := r.buildCandidate(steps, true)
 		if ok {
 			r.evaluateCandidate(cand)
 		}
 		return summary
 	}
 	baseSummary := tryCandidate(baseSteps)
+	for _, seed := range r.cfg.SeedRecipes {
+		if r.trials >= r.maxTrials {
+			break
+		}
+		if cand, _, ok := r.buildSeedCandidate(seed); ok {
+			r.evaluateCandidate(cand)
+		}
+	}
 	if r.trials < r.maxTrials && len(baseSteps) > 0 {
 		for _, steps := range structuredRecipeCandidates(baseSteps, baseSummary) {
 			tryCandidate(steps)
@@ -260,11 +298,34 @@ func (r *recipeSearchRunner) runUnguided(baseSteps []OptimizationStep) {
 		for attempt, maxAttempts := 0, max(r.maxTrials*4, 32); attempt < maxAttempts && r.trials < r.maxTrials; attempt++ {
 			anchor := baseSteps
 			if r.hasBest && attempt%2 == 0 {
-				anchor = r.best.Steps
+				anchor = completeAnchorSteps(r.best.Steps, baseSteps)
 			}
 			tryCandidate(sampleRecipeSteps(r.rng, anchor, baseSteps, attempt%2 == 0))
 		}
 	}
+}
+
+func completeAnchorSteps(anchor, baseSteps []OptimizationStep) []OptimizationStep {
+	allowed := make(map[string]struct{}, len(baseSteps))
+	for _, st := range baseSteps {
+		allowed[st.Rule] = struct{}{}
+	}
+	present := make(map[string]struct{}, len(anchor))
+	out := make([]OptimizationStep, 0, max(len(anchor), len(baseSteps)))
+	for _, st := range anchor {
+		name := strings.TrimSpace(st.Rule)
+		if _, ok := allowed[name]; !ok {
+			continue
+		}
+		present[name] = struct{}{}
+		out = append(out, OptimizationStep{Rule: name, Enabled: st.Enabled})
+	}
+	for _, st := range baseSteps {
+		if _, ok := present[st.Rule]; !ok {
+			out = append(out, OptimizationStep{Rule: st.Rule, Enabled: false})
+		}
+	}
+	return out
 }
 
 func resolveSearchCostModel(cfg OptimizationRecipeSearchConfig, normDev string) (*LatencyCostModel, RooflineHardware) {
