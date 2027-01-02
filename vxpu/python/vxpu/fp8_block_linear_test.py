@@ -337,6 +337,30 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
         self.assertEqual(gpu_triton_mod.select_u32_tiles(5120, 368, 32, 16, 188), (2, 32, 16, 1, True))
         self.assertIsNone(gpu_triton_mod.select_u32_tiles(130, 195, 128, 128, 188))
         self.assertIsNone(gpu_triton_mod.select_u32_tiles(64, 512, 32, 17, 188))
+        # Multi-row M in 2..4 fixes BN == 1 to keep per-thread registers low and occupancy high.
+        for m_rows in (2, 3, 4):
+            self.assertEqual(
+                gpu_triton_mod.select_u32_tiles(5120, 256, 32, 32, 188, M=m_rows), (1, 16, 16, 1, True)
+            )
+            self.assertEqual(
+                gpu_triton_mod.select_u32_tiles(1664, 5120, 32, 32, 58, M=m_rows), (1, 64, 16, 2, False)
+            )
+            self.assertEqual(
+                gpu_triton_mod.select_u32_tiles(1664, 5120, 32, 32, 188, M=m_rows), (1, 64, 16, 2, False)
+            )
+            self.assertEqual(
+                gpu_triton_mod.select_u32_tiles(5120, 384, 32, 32, 188, M=m_rows), (1, 16, 32, 1, True)
+            )
+            self.assertEqual(
+                gpu_triton_mod.select_u32_tiles(2048, 256, 32, 32, 58, fuse_swiglu=True, M=m_rows),
+                (1, 16, 16, 1, True),
+            )
+            self.assertEqual(
+                gpu_triton_mod.select_u32_tiles(576, 5120, 32, 32, 188, fuse_swiglu=True, M=m_rows),
+                (1, 64, 16, 2, False),
+            )
+        self.assertIsNone(gpu_triton_mod.select_u32_tiles(5120, 256, 32, 32, 58, M=0))
+        self.assertIsNone(gpu_triton_mod.select_u32_tiles(5120, 256, 32, 32, 58, M=5))
 
     def test_selection_context_and_shape_scoped_table(self) -> None:
         """Verifies ops.context formats {rows}x{K}->{N}, stays symbolic-safe, and matches shape tables."""
@@ -456,11 +480,16 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
             ("1x5120->576 bn=128 bk=128", 2e-2),
             ("1x5120->1536 bn=128 bk=128 float16 bias", 5e-3),
             ("2x576->576 bn=32 bk=32 bias", 2e-2),
+            ("2x256->5120 bn=32 bk=32", 2e-2),
+            ("3x384->5121 bn=32 bk=32 bias", 2e-2),
             ("3x2560->1537 bn=32 bk=32 bias", 2e-2),
             ("3x640->1537 bn=128 bk=128 float16 bias", 5e-3),
             ("4x1536->576 bn=32 bk=32 float16 bias", 5e-3),
+            ("4x1536->2048 bn=32 bk=32 bias", 2e-2),
+            ("4x5120->1664 bn=32 bk=32", 2e-2),
             ("4x3072->5120 bn=32 bk=32 bias", 2e-2),
             ("4x4096->4096 bn=128 bk=128 bias", 2e-2),
+            ("2x2x576->5120 bn=32 bk=32 bias", 2e-2),
             ("1x128->64 bn=128 bk=128 bias", 2e-2),
             ("1x128->65 bn=13 bk=128 bias", 2e-2),
             ("1x576->130 bn=128 bk=128 bias", 2e-2),
@@ -557,6 +586,8 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
             "1x1536->2048 bn=32 bk=32",
             "1x5120->1664 bn=32 bk=32 bias",
             "2x1536->576 bn=32 bk=32",
+            "3x576->5121 bn=32 bk=32 bias",
+            "4x5120->1664 bn=32 bk=32 bias",
             "4x3072->5120 bn=32 bk=32",
             "32x256->128 bias",
         ):
@@ -773,6 +804,16 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
             "1x1x256->128 bn=32 bk=32 limit=10",
             "1x195->130 bias limit=10",
             "2x512->256 bn=32 bk=32 limit=10",
+            "2x5120->1152 bn=32 bk=32 bias limit=10",
+            "3x576->1152 bn=32 bk=32 limit=10",
+            "3x2560->1154 bn=32 bk=32 bias limit=10",
+            "4x5120->1152 bn=32 bk=32 limit=10",
+            "4x5120->1152 bn=128 bk=128 bias limit=10",
+            "4x5120->1152 bn=32 bk=32",
+            "4x384->2048 bn=32 bk=32 limit=10",
+            "4x256->2048 bn=32 bk=32 bias limit=10",
+            "2x2x576->1152 bn=32 bk=32 limit=10",
+            "4x195->130 bias limit=10",
             "16x256->128 bias limit=10",
         ):
             x, w, sc, bias, bn, bk, limit = fp8_block_swiglu_mod.inputs(spec, device="cuda", seed=37)
@@ -788,6 +829,24 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
             self.assertEqual(got.dtype, want.dtype, f"dtype mismatch on {spec}")
             tol = 1e-3 if x.dtype == torch.float32 else 2e-2
             torch.testing.assert_close(got, want, rtol=tol, atol=tol, msg=f"mismatch on {spec}")
+
+        # Verify M in 2..4 BF16 takes the fused u32 path without falling back to apply_swiglu_f32.
+        for m_rows in (2, 3, 4):
+            xm, wm, scm, bm, bnm, bkm, limm = fp8_block_swiglu_mod.inputs(
+                f"{m_rows}x5120->1152 bn=32 bk=32 bias limit=10", device="cuda", seed=39
+            )
+            with mock.patch.object(
+                gpu_triton_mod, "apply_swiglu_f32", side_effect=AssertionError("expected fused u32")
+            ):
+                got_m = cast(
+                    torch.Tensor,
+                    ops_mod.call(op, triton_impl.fn, xm, wm, scm, bm, bnm, bkm, limm),
+                )
+            want_m = cast(
+                torch.Tensor,
+                ops_mod.call(op, ref_impl.fn, xm, wm, scm, bm, bnm, bkm, limm),
+            )
+            torch.testing.assert_close(got_m, want_m, rtol=2e-2, atol=2e-2)
 
         x0, w0, sc0, b0, bn0, bk0, lim0 = fp8_block_swiglu_mod.inputs(
             "1x256->128 bn=32 bk=32 limit=10", device="cuda", seed=38
@@ -846,7 +905,9 @@ class FP8BlockLinearKernelTest(unittest.TestCase):
             "1x5120->1152 bn=32 bk=32 limit=10",
             "1x5120->1152 bn=32 bk=32",
             "1x256->128 bn=32 bk=32 bias limit=10",
+            "3x576->1152 bn=32 bk=32 bias limit=10",
             "4x256->128 bn=32 bk=32 limit=10",
+            "4x5120->1152 bn=32 bk=32 limit=10",
         ):
             torch.compiler.reset()
             x, w, sc, bias, bn, bk, limit = fp8_block_swiglu_mod.inputs(spec, device="cuda", seed=43)
